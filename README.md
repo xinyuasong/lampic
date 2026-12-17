@@ -12,6 +12,13 @@ It finds your training code, the dataset key and the eval script on its own and 
 found. Then it replays your code's gripper handling on the recording and says OK, or names the line
 to change. No GPU, no TensorFlow, no training run. Exit codes: `0` OK, `1` mismatch, `2` could not tell.
 
+## Try it without installing
+
+- **In your browser, free:** [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/xinyuasong/lampic/blob/main/notebooks/try-lampic.ipynb)
+  runs the gripper check and the episode audit on example datasets. Type your own dataset name into the box.
+- **With [uv](https://docs.astral.sh/uv/):** `uvx lampic audit lerobot/svla_so100_stacking` runs it without installing anything
+  (add `--from "lampic[video]"` after `uvx` for the camera checks).
+
 ## Audit a whole dataset (`lampic audit`)
 
 `lampic audit` is a pre-training data-quality gate for robot learning datasets. Point it at a LeRobot dataset
