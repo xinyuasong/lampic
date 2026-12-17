@@ -291,11 +291,32 @@ def _overload(ds: Dataset, name: str, j: int, closing: int, spans: dict, gap_min
                     joint=name, value=len(hits) / max(n, 1))]
 
 
+def _off_scale(spans: dict, k) -> bool:
+    """A narrow span is a unit mix-up (0..1 logged in a 0..100 dataset) when its values are an
+    order of magnitude smaller than the typical episode's; a gripper that simply wasn't used sits
+    inside the usual range at its usual size."""
+    mags = [max(abs(lo), abs(hi)) for lo, hi in spans.values()]
+    typ = float(np.median(mags)) if mags else 0.0
+    lo, hi = spans[k]
+    return typ > 0 and max(abs(lo), abs(hi)) < 0.1 * typ
+
+
 def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                   grippers: list[str] | None = None, overload_gap: float = 0.3,
                   overload_s: float = 3.0) -> list[Finding]:
     out: list[Finding] = []
     conv = CONVENTIONS.get(target) if target else None
+    ep0 = next((e for e in ds.episodes if e.state is not None), None)
+    if ep0 is not None and not grippers:
+        named = [n for n in ep0.names.get("observation.state", []) if is_gripper(n)]
+        if len(named) > 4:
+            # dexterous hands: many finger joints that flex together and often barely move; the
+            # one-joint open/close model below would read normal finger use as scale or sign errors
+            out.append(Finding("gripper", "gripper.dexterous", INFO,
+                               f"{len(named)} hand/finger joints found ({', '.join(named[:3])}, ...): looks like "
+                               f"dexterous hands, so the open/close gripper checks are skipped. Pass --gripper NAME "
+                               f"to check one joint as a gripper"))
+            return out
     info = infer(ds, ctx, grippers)
     if not info:
         out.append(Finding("gripper", "gripper.unknown", WARN if conv else INFO,
@@ -308,11 +329,23 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
         typical = float(np.median([w for w in widths.values() if w > 0])) if widths else 0.0
         if typical > 0 and len(widths) >= 4:
             for k, w in widths.items():
-                if w > 0 and (w / typical > 10 or w / typical < 0.1):  # unit mix-ups are 57x (rad/deg) to 100x (0..1/0..100)
+                if w > 0 and w / typical > 10:  # unit mix-ups are 57x (rad/deg) to 100x (0..1/0..100)
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
                                        f"gripper '{name}' spans {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here "
                                        f"but {typical:.3g} wide in a typical episode: this episode uses a different scale",
                                        episode=k, joint=name, value=w / typical))
+                elif w > 0 and w / typical < 0.1 and _off_scale(g["spans"], k):
+                    out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
+                                       f"gripper '{name}' spans {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here, "
+                                       f"far below the {typical:.3g}-wide range of a typical episode and outside it: "
+                                       f"this episode uses a different scale", episode=k, joint=name, value=w / typical))
+                elif w > 0 and w / typical < 0.1:
+                    # usually a gripper that was never used in this episode (one arm of a bimanual
+                    # task, a finger that stayed open), sometimes a smaller unit: not proof either way
+                    out.append(Finding("gripper", "gripper.scale_mixed", INFO,
+                                       f"gripper '{name}' only moves over {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} "
+                                       f"here ({w / typical:.0%} of a typical episode): unused in this episode, or a "
+                                       f"different scale", episode=k, joint=name, value=w / typical))
         if d == 0:
             why = ("no command stream to compare with" if not g["votes"] and all(e.action is None for e in ds.episodes)
                    else f"only {len(g['votes'])} episodes show a grasp (up {g['up']}, down {g['down']})")

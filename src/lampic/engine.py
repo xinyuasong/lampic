@@ -155,8 +155,18 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
             # decoding every frame is most of the run time; an evenly spread sample still measures
             # the dataset's typical camera lag, camera roles and swaps
             pick = sorted({int(round(i)) for i in np.linspace(0, len(vids) - 1, video_episodes)})
+            # also decode episodes where the arm stands still for a long stretch: that is where a
+            # person's hand doing the task (or resetting the scene) shows up on camera
+            idle_share = []
+            for i, ep in enumerate(vids):
+                m = ctx.motion.get(ep.index)
+                if i not in pick and m is not None and len(m):
+                    idle_share.append((float(np.mean(m <= th.moving)), i))
+            extra = [i for sh, i in sorted(idle_share, reverse=True) if sh >= 0.5][:video_episodes]
+            pick = sorted(set(pick) | set(extra))
             findings.append(Finding("video", "video.sampled", INFO,
-                                    f"video decoded for {len(pick)} of {len(vids)} episodes, evenly spread "
+                                    f"video decoded for {len(pick)} of {len(vids)} episodes (evenly spread, plus those where the arm is "
+                                    f"mostly still) "
                                     f"(episodes {', '.join(str(vids[i].index) for i in pick)}); the joint checks cover "
                                     f"all {len(ds.episodes)}. Run with --full-video to check every episode's video",
                                     value=float(len(pick))))
@@ -203,6 +213,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         still = {ei for ei, m in ctx.motion.items() if len(m) and float(np.mean(m > th.idle_deadband)) < 0.1}
         roles, rf = video_checks.check_camera_roles(videos, still_episodes=still)
         findings += rf
+        findings += video_checks.check_scene_change(ds, ctx, videos, th, roles)
         lf, lag = sync.check_lag(ds, ctx, videos, th, roles)
         findings += lf
         checks_run += ["video", "lag"]

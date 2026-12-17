@@ -13,6 +13,7 @@ from .rlds_loader import is_rlds, load_rlds
 from .zarr_loader import is_zarr, load_zarr
 
 HF_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
+HF_SUB = re.compile(r"^([A-Za-z0-9][\w.-]*/[\w.-]+)/([\w./-]+)$")
 
 
 DEFAULT_CACHE = os.path.expanduser("~/.cache/lampic")
@@ -35,6 +36,14 @@ def resolve(source: str, cache_dir: str | None = None, revision: str | None = No
         source = source[len("hf://"):]
     if source.startswith("datasets/"):
         source = source[len("datasets/"):]
+    m = HF_SUB.match(source)
+    if m and not HF_ID.match(source):
+        # ORG/NAME/SUBFOLDER: a LeRobot dataset kept in a subfolder of a bigger repo
+        from .partial import partial_download
+
+        repo, sub = m.group(1), m.group(2).strip("/")
+        local = os.path.join(cache_dir or DEFAULT_CACHE, repo.replace("/", "__"))
+        return partial_download(repo, local, revision, episodes, max_episodes, video, sub)
     if HF_ID.match(source):
         from huggingface_hub import snapshot_download
 

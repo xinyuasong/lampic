@@ -7,8 +7,8 @@ import dataclasses
 import numpy as np
 
 from ..context import Context, is_gripper
-from ..schema import ERROR, WARN, Dataset, Finding
-from ._util import action_is_delta, _corr, _runs, _strip
+from ..schema import ERROR, INFO, WARN, Dataset, Finding
+from ._util import action_is_delta, _corr, _runs, _strip, orientation_channels, paired_spaces
 
 
 def check_schema(ds: Dataset, ctx: Context) -> list[Finding]:
@@ -64,6 +64,12 @@ def _key_swaps(ds: Dataset) -> list[Finding]:
     if not eps:
         return out
     sn, an = eps[0].names["observation.state"], eps[0].names["action"]
+    if not paired_spaces(sn, an):
+        out.append(Finding("schema", "schema.name_order", INFO,
+                           f"action names {an} and observation.state names {sn} describe different things "
+                           f"(e.g. end-effector deltas vs joint positions): checks that pair action[j] with "
+                           f"state[j] are skipped"))
+        return out
     if [_strip(x) for x in sn] != [_strip(x) for x in an]:
         out.append(Finding("schema", "schema.name_order", WARN,
                            f"action names {an} do not match observation.state names {sn} in order"))
@@ -107,14 +113,24 @@ def _key_swaps(ds: Dataset) -> list[Finding]:
                                f"across the dataset, action '{an[j]}' tracks state '{sn[k]}' (r={row[k]:.2f}) "
                                f"rather than state '{sn[j]}' (r={C[j, j]:.2f}): names or motor IDs may be swapped",
                                joint=an[j], value=float(row[k])))
+    inv = {v: j for j, v in ds_map.items()}
     for e in eps:
         Ce = best_match(e.action, e.state)
+        orient = orientation_channels(e.state, sn) | orientation_channels(e.action, an)
         for j in range(D):
             row = np.nan_to_num(Ce[j], nan=-2)
             k = int(np.argmax(row))
             expected = ds_map[j]
             other = Ce[j, expected]
-            if k == expected or row[k] <= 0.8:
+            if k == expected or row[k] <= 0.8 or j in orient or k in orient or expected in orient:
+                continue
+            # the two states move together here (finger synergies, coupled joints): which one the
+            # command follows cannot be told apart
+            if abs(_corr(e.state[:, k], e.state[:, expected])) > 0.9:
+                continue
+            # a real swap is two-way: the command that normally drives state k now drives this one
+            j2 = inv.get(k)
+            if j2 is None or j2 == j or not (np.nan_to_num(Ce[j2, expected], nan=-2) > np.nan_to_num(Ce[j2, k], nan=-2)):
                 continue
             if expected < e.action.shape[1] and abs(_corr(e.action[:, j], e.action[:, k])) > 0.95:
                 # both commands move together (an operator squeezing both grippers at once): when one
@@ -135,9 +151,17 @@ def _key_swaps(ds: Dataset) -> list[Finding]:
 
 def check_nan_inf(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
+    const_inf: dict[tuple[str, str], int] = {}
     for ep in ds.episodes:
         for feat, x in ep.signals.items():
             bad = ~np.isfinite(x)
+            if bad.any() and len(x) > 1:
+                # a channel that is the same +-Inf in every frame is a bound ("no limit"), not a reading
+                ci = [c for c in np.nonzero(bad.all(axis=0))[0] if np.isinf(x[:, c]).all() and len(set(x[:, c])) == 1]
+                for c in ci:
+                    k = (feat, ep.names[feat][c])
+                    const_inf[k] = const_inf.get(k, 0) + 1
+                bad[:, ci] = False
             if bad.any():
                 rows = np.nonzero(bad.any(axis=1))[0]
                 cols = np.nonzero(bad.any(axis=0))[0]
@@ -151,6 +175,14 @@ def check_nan_inf(ds: Dataset, ctx: Context) -> list[Finding]:
                                    f"{'/'.join(kinds)} in {feat} ({int(bad.sum())} values over {len(rows)} frames; joints {', '.join(names)})",
                                    episode=ep.index, frames=(int(rows[0]), int(rows[-1])), joint=names[0],
                                    value=float(bad.sum())))
+    if const_inf:
+        names = sorted({n for _, n in const_inf})
+        feats = sorted({f for f, _ in const_inf})
+        out.append(Finding("integrity", "integrity.constant_inf", WARN,
+                           f"{len(names)} channels of {', '.join(feats)} are +-Inf in every frame "
+                           f"({', '.join(names[:4])}{', ...' if len(names) > 4 else ''}): a bound or 'no limit' setting "
+                           f"stored next to the readings. Drop these channels before computing normalization stats, "
+                           f"or mean/std become Inf/NaN", value=float(len(names))))
     return out
 
 

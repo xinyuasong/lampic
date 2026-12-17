@@ -98,46 +98,173 @@ def _meta_needed(path: str) -> bool:
             or rel.startswith("episodes/"))
 
 
-def partial_download(repo_id: str, local: str, revision, episodes, max_episodes, video: bool = True) -> str:
-    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+def _fetch(repo_id: str, paths: list[str], local: str, revision) -> None:
+    """Download exact files. snapshot_download(allow_patterns=...) lists the WHOLE repo tree first,
+    which takes minutes (and hits rate limits) on repos with 100k+ files, so never use it here."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from huggingface_hub import hf_hub_download
+
+    def one(p):
+        return hf_hub_download(repo_id, p, repo_type="dataset", revision=revision, local_dir=local)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(one, paths))
+
+
+def _subfolders_with_info(repo_files: list[str]) -> list[str]:
+    return sorted({f[: -len("/meta/info.json")] for f in repo_files if f.endswith("/meta/info.json")})
+
+
+def partial_download(repo_id: str, local: str, revision, episodes, max_episodes, video: bool = True,
+                     sub: str = "") -> str:
+    """SUB: a LeRobot dataset kept in a subfolder of the repo (ORG/NAME/SUBFOLDER on the command line)."""
+    from huggingface_hub import HfApi, hf_hub_download
     from huggingface_hub.utils import EntryNotFoundError
 
+    sub = sub.strip("/")
+    pre = (lambda p: f"{sub}/{p}") if sub else (lambda p: p)  # noqa: E731
+    root = os.path.join(local, sub) if sub else local
     api = HfApi()
     try:
         # LeRobot: never list the whole repo (tens of thousands of files on big datasets)
-        hf_hub_download(repo_id, "meta/info.json", repo_type="dataset", revision=revision, local_dir=local)
+        hf_hub_download(repo_id, pre("meta/info.json"), repo_type="dataset", revision=revision, local_dir=local)
     except EntryNotFoundError:
+        if sub:
+            raise FileNotFoundError(f"no meta/info.json in {repo_id}/{sub}")
         repo_files = api.list_repo_files(repo_id, repo_type="dataset", revision=revision)
         need = _episode_files(repo_files, episodes, max_episodes)
-        if not need:  # unknown layout: fall back to the whole repo
-            return snapshot_download(repo_id, repo_type="dataset", local_dir=local, revision=revision)
+        if not need:
+            subs = _subfolders_with_info(repo_files)
+            if len(subs) == 1:
+                return partial_download(repo_id, local, revision, episodes, max_episodes, video, subs[0])
+            if subs:
+                raise FileNotFoundError(
+                    f"{repo_id} holds {len(subs)} LeRobot datasets in subfolders, for example "
+                    f"{', '.join(subs[:5])}. Pass one as {repo_id}/SUBFOLDER, e.g. {repo_id}/{subs[0]}")
+            # unknown layout: never pull a whole large repo just to find out
+            raise FileNotFoundError(
+                f"{repo_id}: no LeRobot meta/info.json, MCAP or HDF5 episodes found among its {len(repo_files)} "
+                f"files. Download it yourself and point lampic at the folder")
         # small sidecar files (metadata.yaml, README, json) help some loaders and cost nothing
         need += [f for f in repo_files if f.lower().endswith((".yaml", ".yml", ".json")) and "/" not in f.strip("/")]
-        snapshot_download(repo_id, repo_type="dataset", local_dir=local, revision=revision, allow_patterns=sorted(set(need)))
+        _fetch(repo_id, sorted(set(need)), local, revision)
         return local
-    meta = [e.path for e in api.list_repo_tree(repo_id, path_in_repo="meta", recursive=True,
-                                               repo_type="dataset", revision=revision)
-            if getattr(e, "size", None) is not None and _meta_needed(e.path)]
-    snapshot_download(repo_id, repo_type="dataset", local_dir=local, revision=revision, allow_patterns=meta)
-    with open(os.path.join(local, "meta", "info.json")) as f:
+    with open(os.path.join(root, "meta", "info.json")) as f:
         info = json.load(f)
-    if str(info.get("codebase_version", "")).startswith("v3"):
-        need = _v3_files(local, info, episodes, max_episodes, video)
+    v3 = str(info.get("codebase_version", "")).startswith("v3")
+    # the metadata files have fixed names; only v3's meta/episodes/ folder needs a (small) listing
+    fixed = [pre(f"meta/{n}") for n in ("stats.json", "tasks.jsonl", "tasks.parquet", "episodes.jsonl",
+                                         "episodes_stats.jsonl")]
+    meta = [p.path for p in api.get_paths_info(repo_id, fixed, repo_type="dataset", revision=revision)]
+    cut = len(sub) + 1 if sub else 0
+    if v3:
+        try:
+            meta += [e.path for e in api.list_repo_tree(repo_id, path_in_repo=pre("meta/episodes"), recursive=True,
+                                                        repo_type="dataset", revision=revision)
+                     if getattr(e, "size", None) is not None and _meta_needed(e.path[cut:])]
+        except EntryNotFoundError:
+            pass
+    _fetch(repo_id, meta, local, revision)
+    if v3:
+        need = _v3_files(root, info, episodes, max_episodes, video)
     else:
         data = set()
-        if not os.path.isfile(os.path.join(local, "meta", "episodes.jsonl")):
-            data = {e.path for e in api.list_repo_tree(repo_id, path_in_repo="data", recursive=True,
-                                                       repo_type="dataset", revision=revision)}
-        need = _v2_files(local, info, data, episodes, max_episodes, video)
-    need = sorted(set(need))
+        if not os.path.isfile(os.path.join(root, "meta", "episodes.jsonl")):
+            data = {e.path[cut:] for e in api.list_repo_tree(repo_id, path_in_repo=pre("data"), recursive=True,
+                                                             repo_type="dataset", revision=revision)}
+        need = _v2_files(root, info, data, episodes, max_episodes, video)
+    need = sorted({pre(p) for p in need})
     # keep only files that exist, so a missing one is reported by the loader, not a failed download
     have: set[str] = set()
     for i in range(0, len(need), 200):
         have |= {p.path for p in api.get_paths_info(repo_id, need[i:i + 200], repo_type="dataset", revision=revision)}
     need = [p for p in need if p in have]
     if need:
-        snapshot_download(repo_id, repo_type="dataset", local_dir=local, revision=revision, allow_patterns=need)
-    return local
+        _fetch(repo_id, need, local, revision)
+    if v3:
+        _v3_chase_stale(api, repo_id, root, info, episodes, max_episodes, revision, pre=pre, local=local)
+    return root
+
+
+def _v3_chase_stale(api, repo_id, root, info, episodes, max_episodes, revision, extra: int = 4,
+                    pre=lambda p: p, local=None) -> None:
+    """Some datasets have a stale data/file_index in meta/episodes: the rows of an episode sit in a
+    later data file than the metadata says. Fetch up to `extra` following data files until every
+    wanted episode is found, so the loader can report the stale index instead of 'no rows'."""
+    import pyarrow.parquet as pq
+
+    wanted = set()
+    for m in glob.glob(os.path.join(root, "meta", "episodes", "*", "*.parquet")):
+        wanted |= {int(e) for e in pq.read_table(m, columns=["episode_index"]).column("episode_index").to_pylist()}
+    wanted = set(_select(sorted(wanted), episodes, max_episodes))
+    tpl = info.get("data_path", "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet")
+    for _ in range(extra):
+        files = sorted(glob.glob(os.path.join(root, "data", "**", "*.parquet"), recursive=True))
+        seen = set()
+        for fp in files:
+            try:
+                seen |= {int(e) for e in pq.read_table(fp, columns=["episode_index"]).column("episode_index").to_pylist()}
+            except Exception:
+                pass
+        if not files or wanted <= seen:
+            return
+        # next file after the last one we have, in the same chunk, then the next chunk
+        last = os.path.relpath(files[-1], root)
+        try:
+            c = int(last.split("chunk-")[1][:3])
+            f = int(last.split("file-")[1][:3])
+        except (IndexError, ValueError):
+            return
+        nxt = [pre(tpl.format(chunk_index=c, file_index=f + 1)), pre(tpl.format(chunk_index=c + 1, file_index=0))]
+        found = [p.path for p in api.get_paths_info(repo_id, nxt, repo_type="dataset", revision=revision)]
+        if not found:
+            return
+        _fetch(repo_id, found[:1], local or root, revision)
+
+
+def _http_get(url: str, dst: str | None = None, tries: int = 5) -> bytes | None:
+    """GET with retries; a file download resumes with a Range request after a cut connection
+    (proxies and flaky links end responses early, which urllib reports as IncompleteRead)."""
+    import http.client
+    import time
+    import urllib.error
+    import urllib.request
+
+    last = None
+    for k in range(tries):
+        try:
+            if dst is None:
+                with urllib.request.urlopen(url, timeout=120) as r:
+                    return r.read()
+            part = dst + ".part"
+            done = os.path.getsize(part) if os.path.isfile(part) else 0
+            req = urllib.request.Request(url, headers={"Range": f"bytes={done}-"} if done else {})
+            with urllib.request.urlopen(req, timeout=120) as r, open(part, "ab" if done else "wb") as f:
+                if done and r.status != 206:  # server ignored the range: start over
+                    f.seek(0)
+                    f.truncate()
+                while True:
+                    b = r.read(1 << 20)
+                    if not b:
+                        break
+                    f.write(b)
+                want = r.headers.get("Content-Range", "").rpartition("/")[2] or r.headers.get("Content-Length")
+            if want and want.isdigit() and os.path.getsize(part) < int(want):
+                raise http.client.IncompleteRead(b"", int(want) - os.path.getsize(part))
+            os.replace(part, dst)
+            return None
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and dst and os.path.isfile(dst + ".part"):  # already complete
+                os.replace(dst + ".part", dst)
+                return None
+            if e.code < 500 and e.code != 429:
+                raise
+            last = e
+        except (http.client.IncompleteRead, ConnectionError, TimeoutError, urllib.error.URLError) as e:
+            last = e
+        time.sleep(min(2 ** k, 20))
+    raise last
 
 
 def gcs_download(url: str, local: str, episodes, max_episodes) -> str:
@@ -154,8 +281,7 @@ def gcs_download(url: str, local: str, episodes, max_episodes) -> str:
            f"{urllib.parse.quote(prefix, safe='')}&fields=items(name,size),nextPageToken")
     names, token = [], None
     while True:
-        with urllib.request.urlopen(api + (f"&pageToken={token}" if token else ""), timeout=60) as r:
-            page = json.load(r)
+        page = json.loads(_http_get(api + (f"&pageToken={token}" if token else "")))
         names += [it["name"] for it in page.get("items", [])]
         token = page.get("nextPageToken")
         if not token:
@@ -171,8 +297,7 @@ def gcs_download(url: str, local: str, episodes, max_episodes) -> str:
         dst = os.path.join(local, os.path.basename(name))
         if not os.path.isfile(dst):
             src = f"https://storage.googleapis.com/{bucket}/{urllib.parse.quote(name)}"
-            urllib.request.urlretrieve(src, dst + ".part")
-            os.replace(dst + ".part", dst)
+            _http_get(src, dst)
         return dst
 
     for n in files:

@@ -236,6 +236,9 @@ def _episode(ex: dict, feats: dict[str, dict], index: int, fps: float, video: bo
             continue
         if spec["dtype"] in ("string", "bool") or short in ("is_first", "is_last", "is_terminal", "discount", "reward"):
             continue
+        shp = [max(x, 1) for x in spec.get("shape") or []]
+        if (len(shp) >= 2 and int(np.prod(shp)) > 64) or int(np.prod(shp or [1])) > 256:
+            continue  # depth maps stored as float tensors, language embeddings: not joint signals
         m = _matrix(ex[k], T)
         if m is None:
             continue

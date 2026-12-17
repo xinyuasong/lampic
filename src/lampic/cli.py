@@ -127,13 +127,29 @@ def _run_audit_cmd(args, log) -> int:
                     video_episodes=None if args.full_video else args.video_episodes,
                     **_check_args(args))
     os.makedirs(args.out, exist_ok=True)
+    dpath = None
+    if getattr(args, "detect", False):
+        if args.no_video:
+            print("lampic: --detect needs video; ignored with --no-video", file=sys.stderr)
+        else:
+            from .vision import name_what_moved
+
+            try:
+                det_doc = name_what_moved(res)
+                dpath = os.path.join(args.out, "detections.json")
+                with open(dpath, "w") as f:
+                    json.dump(det_doc, f)
+            except Exception as e:  # model download or decode failure must not lose the audit
+                print(f"lampic: --detect failed: {type(e).__name__}: {e}", file=sys.stderr)
     qpath = os.path.join(args.out, "quarantine.json")
     hpath = os.path.join(args.out, "autopsy.html")
     doc = quarantine.write(res, qpath, args.source, args.fail_on)
     html_report.write(res, doc, hpath)
 
     s = doc["summary"]
-    if not args.quiet:
+    if getattr(args, "json", False):
+        print(json.dumps(doc, default=str))
+    elif not args.quiet:
         print(f"\n{'PASS' if s['passed'] else 'FAIL'}  {s['episodes_checked']} episodes · "
               f"{s['quarantined']} quarantined ({s['quarantined_pct']}%) · {s['warned']} warned · {s['seconds']} s")
         for key, c in s["checks"].items():
@@ -145,7 +161,7 @@ def _run_audit_cmd(args, log) -> int:
         if doc["quarantine_episodes"]:
             ids = doc["quarantine_episodes"]
             print(f"  quarantine: {ids[:30]}{' ...' if len(ids) > 30 else ''}")
-        print(f"  wrote {qpath}\n  wrote {hpath}")
+        print(f"  wrote {qpath}\n  wrote {hpath}" + (f"\n  wrote {dpath}" if dpath else ""))
     return 0 if s["passed"] else 1
 
 
@@ -292,6 +308,11 @@ def main(argv: list[str] | None = None) -> int:
     a = sub.add_parser("audit", help="check a LeRobot, MCAP, or HDF5 dataset")
     _add_source_args(a)
     a.add_argument("--out", default="lampic-report", help="output folder (quarantine.json, autopsy.html)")
+    a.add_argument("--json", action="store_true",
+                   help="print quarantine.json to stdout instead of the summary (files are still written)")
+    a.add_argument("--detect", action="store_true",
+                   help="where something moves while the arm is still, run an object detector (YOLOX-Tiny, COCO "
+                        "classes: person, car, cup, ...; 20 MB, downloaded once) to name it; writes detections.json")
     a.add_argument("--fail-on", choices=["error", "warn"], default="error")
 
     ex = sub.add_parser("export", help="drop quarantined episodes and write a clean LeRobot v3.0 dataset")

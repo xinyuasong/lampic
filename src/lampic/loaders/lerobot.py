@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 import pyarrow.parquet as pq
 
-from ..schema import ERROR, WARN, Dataset, Episode, Finding, VideoRef
+from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoRef
 
 NON_SIGNAL = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
 
@@ -353,6 +353,9 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
     video_tpl = info.get("video_path", "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4")
 
     table_cache: dict[str, Any] = {}
+    ep_where: dict[int, str] | None = None
+    stale: list[tuple[int, str, str]] = []
+    unchecked: list[int] = []
     out = []
     for i in _select(list(by_ep), episodes, max_episodes):
         r = by_ep[i]
@@ -375,6 +378,25 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
             continue
         ep_col = tbl.column("episode_index").to_numpy()
         sel = np.nonzero(ep_col == i)[0]
+        if not len(sel):
+            # the episode may sit in another data file than meta/episodes says (stale data/file_index)
+            if ep_where is None:
+                ep_where = _episode_file_map(root)
+            alt = ep_where.get(i)
+            if alt and alt != fp:
+                stale.append((i, os.path.relpath(fp, root), os.path.relpath(alt, root)))
+                table_cache.clear()
+                try:
+                    table_cache[alt] = tbl = pq.read_table(alt)
+                except Exception as e:
+                    ds_findings.append(Finding("schema", "schema.unreadable_file", ERROR,
+                                               f"cannot read {os.path.relpath(alt, root)}: {e}", episode=i))
+                    continue
+                ep_col = tbl.column("episode_index").to_numpy()
+                sel = np.nonzero(ep_col == i)[0]
+        if not len(sel) and stale and i not in ep_where and len(ep_where) < len(cands):
+            unchecked.append(i)  # stale index and only part of the data files are here: can't tell
+            continue
         if not len(sel):
             ds_findings.append(Finding("schema", "schema.no_rows", ERROR,
                                        f"episode {i} is listed in meta/episodes but has no rows in "
@@ -411,8 +433,35 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
                     f"rows have global index {int(idx.min())}..{int(idx.max())} but episode metadata says {lo}..{int(hi) - 1}",
                     episode=i))
         out.append(ep)
+    if stale:
+        eg = "; ".join(f"episode {i}: says {a}, rows are in {b}" for i, a, b in stale[:3])
+        ds_findings.append(Finding(
+            "schema", "schema.stale_file_index", WARN,
+            f"meta/episodes points {len(stale)} episodes (episodes {_ranges([s[0] for s in stale])}) at the wrong "
+            f"data file ({eg}). The rows exist, so a full load works, but loading a subset of episodes "
+            f"(LeRobotDataset(episodes=[...])) reads the wrong file. Rewrite data/chunk_index and data/file_index "
+            f"in meta/episodes", value=float(len(stale))))
+    if unchecked:
+        ds_findings.append(Finding(
+            "schema", "schema.not_checked", INFO,
+            f"{len(unchecked)} episodes not checked (episodes {_ranges(unchecked)}): because of the stale file "
+            f"index their rows are in data files that were not downloaded. Audit the full dataset to include them",
+            value=float(len(unchecked))))
     _check_video_segments(out, fps, ds_findings)
     return out
+
+
+def _episode_file_map(root: str) -> dict[int, str]:
+    """episode_index -> local data file holding its rows, reading only that one column of each file."""
+    where: dict[int, str] = {}
+    for fp in sorted(glob.glob(os.path.join(root, "data", "**", "*.parquet"), recursive=True)):
+        try:
+            col = pq.read_table(fp, columns=["episode_index"]).column("episode_index").to_numpy()
+        except Exception:
+            continue
+        for e in np.unique(col):
+            where.setdefault(int(e), fp)
+    return where
 
 
 def _check_video_segments(eps: list[Episode], fps: float, ds_findings: list[Finding]) -> None:

@@ -9,6 +9,9 @@ from dataclasses import dataclass, fields
 class Thresholds:
     # robot motion is measured per frame as mean(|joint change| / that joint's p95 change)
     moving: float = 0.3              # motion above this = robot is moving
+    scene_flow_min: float = 1.0      # px/frame of local optical flow that counts as "something moved"
+    scene_noise_mult: float = 8.0    # ... and this many times the camera's typical still-arm level (p75)
+    scene_min_s: float = 0.3         # total time something must move while the arm is still
     idle_deadband: float = 0.05      # motion below this (smoothed over 0.2 s) = idle
     idle_tail_s: float = 2.0         # leading/trailing idle stretch worth a warning
     idle_tail_frac: float = 0.25     # ... or this fraction of the episode (if >= 0.5 s)

@@ -6,12 +6,38 @@ from __future__ import annotations
 import numpy as np
 
 from ..context import Context, is_gripper
-from ..schema import ERROR, WARN, Dataset, Finding
-from ._util import _corr, _runs, action_is_delta
+from ._util import DELTA_NAME, discrete_channel, orientation_channels
+from ..schema import ERROR, INFO, WARN, Dataset, Finding
+from ._util import _corr, _runs, action_is_delta, paired_spaces
+
+
+def _zero_action_convention(ds: Dataset) -> tuple[bool, int, float]:
+    """All-zero action rows in most episodes (not a rare event) are a convention: a 'no-op' / hold
+    command, as in many delta-action datasets (the reason OpenVLA filters 'no_noops'). Returns
+    (is_convention, episodes with zero rows, share of frames)."""
+    n_eps = n_hit = 0
+    zeros = total = 0
+    for e in ds.episodes:
+        A = e.signals.get("action")
+        if A is None or len(A) < 4:
+            continue
+        z = int(np.all(A == 0, axis=1).sum())
+        n_eps += 1
+        n_hit += z > 0
+        zeros += z
+        total += len(A)
+    share = zeros / total if total else 0.0
+    return (n_eps >= 3 and n_hit >= 0.5 * n_eps and share >= 0.01), n_hit, share
 
 
 def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
+    noop, n_noop, noop_share = _zero_action_convention(ds)
+    if noop:
+        out.append(Finding("spikes", "spikes.noop_actions", INFO,
+                           f"{noop_share:.0%} of action frames are all zeros, in {n_noop} episodes: a 'no-op' / hold "
+                           f"command, not dropped messages. Some recipes drop these frames before training "
+                           f"(OpenVLA's no_noops) so the policy doesn't learn to stand still", value=noop_share))
     for ep in ds.episodes:
         for feat in ("observation.state", "action"):
             X = ep.signals.get(feat)
@@ -22,17 +48,24 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
             # whole frame of exact zeros between non-zero frames: a dropped message
             # (not for velocity commands, where all zeros just means "hold still")
             allzero = np.all(X == 0, axis=1)
-            if feat == "action" and action_is_delta(ds):
+            if feat == "action" and (noop or action_is_delta(ds)):
                 allzero[:] = False
+            if feat == "action" and nm and sum(bool(DELTA_NAME.search(n)) for n in nm) >= len(nm) / 2:
+                allzero[:] = False
+            step = float(np.nanmedian(np.linalg.norm(np.diff(X, axis=0), axis=1))) if len(X) > 2 else 0.0
             for a, b in _runs(allzero):
-                if a > 0 and b < len(X) - 1 and np.any(X[a - 1] != 0) and np.any(X[b + 1] != 0):
+                # a dropped message is a big jump to zero and back; a step/velocity command at zero
+                # ("hold still") is the same size as its normal frame-to-frame changes
+                if (a > 0 and b < len(X) - 1 and np.any(X[a - 1] != 0) and np.any(X[b + 1] != 0)
+                        and min(np.linalg.norm(X[a - 1]), np.linalg.norm(X[b + 1])) > 10 * step):
                     out.append(Finding("spikes", "spikes.zero_frame", ERROR,
                                        f"{feat}: every joint reads exactly 0.0 for {b - a + 1} frame(s) between normal readings (dropped message)",
                                        episode=ep.index, frames=(a, b)))
+            orient = orientation_channels(X, nm)
             for j in range(min(X.shape[1], len(sc))):
                 x = X[:, j]
                 s = sc[j]
-                if s.range <= 1e-9:
+                if s.range <= 1e-9 or j in orient or discrete_channel(x):
                     continue
                 d = np.diff(x)
                 # one or two encoder ticks on a joint that is otherwise still is sensor noise,
@@ -102,6 +135,8 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
         return out
     D = eps[0].state.shape[1]
     sn = eps[0].names["observation.state"]
+    if not paired_spaces(sn, eps[0].names["action"]):
+        return out
     sc = ctx.scales.get("observation.state", [])
     corr = np.full((len(eps), D), np.nan)
     offs = np.full((len(eps), D), np.nan)

@@ -19,13 +19,16 @@ lampic audit ./hdf5_episodes/ --fps 50                        # HDF5, one file p
 lampic audit gs://gresearch/robotics/droid_100/1.0.0 --max-episodes 20   # RLDS, only the shards needed
 lampic audit ./pusht_cchi_v7_replay.zarr --fps 10             # Zarr replay buffer (pip install "lampic[zarr]")
 lampic audit https://real.stanford.edu/umi/data/zarr_datasets/cup_in_the_wild.zarr.zip --max-episodes 8  # 18 GB zip: fetches only the pose arrays it needs
+lampic audit lerobot/svla_so100_stacking --detect            # also name what moved in the picture (person, ...)
+lampic audit ./my_dataset --no-video --json > result.json     # print the quarantine document for CI scripts
 lampic export ./my_dataset --out clean_v3/                    # write only the clean episodes as LeRobot v3.0
 ```
 
 Exit codes: `0` gate passed, `1` gate failed, `2` input could not be read.
 
 Speed: with a Hugging Face id, `--episodes` / `--max-episodes` download only those episodes' files,
-and `--no-video` never downloads videos. Video checks decode an evenly spread sample of 10 episodes
+and `--no-video` never downloads videos. A dataset kept in a subfolder of a bigger repo is named
+`ORG/NAME/SUBFOLDER`. Video checks decode an evenly spread sample of 10 episodes
 by default (`--video-episodes N` to change it, `--full-video` for every episode; use `--full-video`
 before exporting a clean set).
 
@@ -46,6 +49,7 @@ before exporting a clean set).
 | Split risks | the last episodes look unlike the rest (a tail validation split holds out unseen conditions); episodes come in near-identical recording blocks | warn |
 | Spikes | one-to-three-frame glitches, exact-zero encoder dropouts, all-zero frames | error |
 | Video | black or frozen frames while the robot moves, timestamp gaps, frame count vs data rows | error |
+| Scene change | something moves in a fixed camera's picture while the arm stands still: usually a person's hand doing the task or resetting the scene, or someone walking past. With `--detect`, a small object detector (YOLOX-Tiny, COCO classes, Apache-2.0, 20 MB downloaded once) names what moved and writes its tracked boxes per frame to `detections.json` | warn |
 | Command/measured sign | command and measured position moving in opposite directions within an episode | error |
 
 Every threshold is relative to that joint's own behaviour across the dataset, so the same
@@ -75,6 +79,10 @@ model trains on it, and the finding gives the formula.
 - RLDS: images are decoded from the episode records; the rate is not stored in RLDS, so it is
   guessed for known datasets (DROID 15 Hz, Bridge 5 Hz, ...) and otherwise needs `--fps`.
 - Zarr: zarr format 2 only; camera arrays are not decoded yet (video checks are skipped).
+- `--detect` knows the 80 COCO object classes. It has no "hand" class: a hand or arm shows up as
+  "person". It can also call the robot arm a person, so a detection only counts where the pixels
+  inside its box changed while the arm was still. It runs on the CPU, on every third frame of the
+  flagged recordings only.
 
 ## Tests
 

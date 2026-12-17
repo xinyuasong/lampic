@@ -112,6 +112,103 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
     return out
 
 
+def _hold(mask: np.ndarray, k: int) -> np.ndarray:
+    """True only where MASK is true for every frame within +-k (erosion of a 1-D boolean mask)."""
+    if k <= 0 or not len(mask):
+        return mask.copy()
+    c = np.concatenate([[0], np.cumsum(~mask)])
+    i = np.arange(len(mask))
+    lo, hi = np.clip(i - k, 0, len(mask)), np.clip(i + k + 1, 0, len(mask))
+    return (c[hi] - c[lo]) == 0
+
+
+def scene_change_segments(ep, motion: np.ndarray, vf: VideoFeatures, th: Thresholds, thr: float):
+    """Runs of video frames where the arm is still (with half a second of margin) but part of the
+    picture moves: [(first_frame, last_frame, peak_flow)], plus the strict-still mask."""
+    rf = _robot_frame(ep.t, vf.t)
+    still = _hold(motion[rf] <= th.moving, int(round(0.5 * ep.fps)))
+    still[0] = False
+    peak = vf.flow_cells.max(axis=1)
+    hit = still & (peak > thr)
+    segs = []
+    gap = int(round(0.5 * ep.fps))
+    for a, b in _runs(hit):
+        if segs and a - segs[-1][1] <= gap:
+            segs[-1] = (segs[-1][0], b, max(segs[-1][2], float(peak[a:b + 1].max())))
+        else:
+            segs.append((a, b, float(peak[a:b + 1].max())))
+    return segs, still
+
+
+def _mounted(cam: str, roles: dict[str, str] | None) -> bool:
+    """Riding on the arm, judged by how the picture behaves (names lie), else by the name."""
+    if roles and cam in roles:
+        return roles[cam] == "mounted"
+    return camera_role_from_name(cam) == "mounted"
+
+
+def scene_thresholds(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
+                     th: Thresholds, roles: dict[str, str] | None = None) -> dict[str, float]:
+    """Per camera: how much local motion counts as 'something moved', from that camera's own
+    still-arm frames across the dataset (wrist cameras shake more than fixed ones)."""
+    eps = {e.index: e for e in ds.episodes}
+    noise: dict[str, list[np.ndarray]] = {}
+    for ei, vfs in videos.items():
+        ep = eps.get(ei)
+        if ep is None:
+            continue
+        m = ctx.motion.get(ei, np.zeros(ep.length))
+        for vf in vfs:
+            if vf.flow_cells is None or len(vf.t) < 3 or _mounted(vf.camera, roles):
+                continue
+            rf = _robot_frame(ep.t, vf.t)
+            st = _hold(m[rf] <= th.moving, int(round(0.5 * ep.fps)))
+            st[0] = False
+            if st.sum() >= 10:
+                # the 75th percentile is robust to a hand passing through part of the episode
+                noise.setdefault(vf.camera, []).append(float(np.percentile(vf.flow_cells.max(axis=1)[st], 75)))
+    return {cam: max(th.scene_flow_min, th.scene_noise_mult * float(np.median(v))) for cam, v in noise.items()}
+
+
+def check_scene_change(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
+                       th: Thresholds, roles: dict[str, str] | None = None) -> list[Finding]:
+    """Something moves in the picture while the arm stands still: usually a person's hand doing
+    the task or resetting the scene during the recording. The policy then learns from frames where
+    the world changes without the robot causing it."""
+    out: list[Finding] = []
+    eps = {e.index: e for e in ds.episodes}
+    thr = scene_thresholds(ds, ctx, videos, th, roles)
+    for ei, vfs in videos.items():
+        ep = eps.get(ei)
+        if ep is None:
+            continue
+        m = ctx.motion.get(ei, np.zeros(ep.length))
+        for vf in vfs:
+            # a camera riding on the arm shakes with it; only fixed cameras can tell scene from robot
+            if _mounted(vf.camera, roles):
+                continue
+            if vf.camera not in thr or vf.flow_cells is None or len(vf.t) < 3:
+                continue
+            segs, still = scene_change_segments(ep, m, vf, th, thr[vf.camera])
+            total = sum(b - a + 1 for a, b, _ in segs) / ep.fps
+            if total < th.scene_min_s:
+                continue
+            a, b = segs[0][0], segs[-1][1]
+            when = ", ".join(f"{vf.t[x]:.1f}-{vf.t[y]:.1f} s" for x, y, _ in segs[:3]) + (" ..." if len(segs) > 3 else "")
+            whole = still.mean() > 0.9
+            out.append(Finding(
+                "video", "video.scene_change", WARN,
+                f"{vf.camera}: something other than the robot moves in the picture for {total:.1f} s "
+                f"({when}) while the arm is {'still for the whole recording' if whole else 'still'}. "
+                f"Usually a person's hand doing the task or resetting the scene, or someone walking past: the policy sees the world "
+                f"change without the robot causing it. Trim those frames or drop the recording "
+                f"(run with --detect to name what moved)",
+                episode=ei, camera=vf.camera, frames=(int(a), int(b)),
+                value=float(max(p for _, _, p in segs)),
+                thumbs=_thumbs(vf, [a, (a + b) // 2, b])))
+    return out
+
+
 def camera_sees_motion(ctx: Context, videos: dict[int, list[VideoFeatures]], ds: Dataset,
                        th: Thresholds) -> dict[str, bool]:
     """A camera 'sees motion' if its picture almost never repeats exactly while the robot moves.
