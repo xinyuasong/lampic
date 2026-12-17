@@ -336,4 +336,37 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
                     f"rows have global index {int(idx.min())}..{int(idx.max())} but episode metadata says {lo}..{int(hi) - 1}",
                     episode=i))
         out.append(ep)
+    _check_video_segments(out, fps, ds_findings)
     return out
+
+
+def _check_video_segments(eps: list[Episode], fps: float, ds_findings: list[Finding]) -> None:
+    """v3 packs many episodes into one mp4 and finds each by from/to timestamps. A segment whose
+    length disagrees with the episode's rows, or that overlaps another episode's segment, makes
+    LeRobot decode the wrong frames without any error (an edit that shifts both timestamps by a
+    whole number of frames passes its timestamp tolerance check)."""
+    tol = 1.5 / fps
+    by_file: dict[tuple[str, str], list[tuple[float, float, int]]] = {}
+    for ep in eps:
+        n = len(ep.t)
+        for v in ep.videos:
+            if v.kind != "mp4" or v.to_ts is None:
+                continue
+            span = v.to_ts - v.from_ts
+            if v.from_ts < -tol or abs(span - n / fps) > tol:
+                ds_findings.append(Finding(
+                    "schema", "schema.video_span", ERROR,
+                    f"camera {v.key}: episode {ep.index} has {n} rows ({n / fps:.2f} s) but its video segment is "
+                    f"{v.from_ts:.3f}..{v.to_ts:.3f} s ({span:.2f} s): the metadata points at the wrong part of "
+                    f"{os.path.basename(v.path)}", episode=ep.index, camera=v.key))
+            by_file.setdefault((v.key, v.path), []).append((v.from_ts, v.to_ts, ep.index))
+    for (key, path), segs in by_file.items():
+        segs.sort()
+        for (a0, a1, ea), (b0, b1, eb) in zip(segs, segs[1:]):
+            if b0 < a1 - 0.5 / fps:
+                for e, other in ((ea, eb), (eb, ea)):
+                    ds_findings.append(Finding(
+                        "schema", "schema.video_overlap", ERROR,
+                        f"camera {key}: episode {e}'s video segment overlaps episode {other}'s in "
+                        f"{os.path.basename(path)} ({a0:.2f}..{a1:.2f} s vs {b0:.2f}..{b1:.2f} s): one of them "
+                        f"decodes the other's frames", episode=e, camera=key))

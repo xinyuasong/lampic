@@ -9,7 +9,7 @@ go into training, and writes:
 - `autopsy.html`: a single-file report with the evidence (joint plots, frame thumbnails, lag chart)
 
 ```bash
-pip install -e .
+pip install lampic
 lampic audit lerobot/svla_so101_pickplace --out report/
 lampic audit ./my_dataset --target openvla                    # check gripper convention against the model you will train
 lampic audit ./my_dataset --norm-stats norm_stats.json        # check OpenPI norm stats against the data
@@ -25,12 +25,16 @@ Exit codes: `0` gate passed, `1` gate failed, `2` input could not be read.
 | Check | What it catches | Severity |
 |-------|-----------------|----------|
 | Gripper convention | which way each episode closes the gripper, read from the physics (the command keeps pushing while the jaws are stalled on an object); episodes recorded the other way round; mixed scales; with `--target`, a dataset that closes the opposite way to OpenVLA, LIBERO, DROID or OpenPI ALOHA, with the formula to fix it | error |
-| Normalisation blow-ups | replays the LeRobot and OpenPI quantile formulas on every frame: joints where q01 and q99 are so close that normal motion maps to hundreds (or past FP16 range); stale `norm_stats.json`; collapsed quantiles | error / warn |
+| Normalisation blow-ups | replays the LeRobot and OpenPI quantile formulas on every frame: joints where q01 and q99 are so close that normal motion maps to hundreds (or past FP16 range); stale `norm_stats.json`; collapsed quantiles; a constant joint that FP16 normalisation turns into NaN; with `--norm-stats`, stats a checkpoint will use (OpenPI `norm_stats.json`, LeRobot `stats.json`, a LeRobot policy's normaliser `.safetensors` or its checkpoint folder) that do not match this data | error / warn |
 | Camera-to-joint lag (ms) | per episode and camera: brightness-normalised optical flow on the arm's own image region, cross-correlated with joint speed; flicker and moving backgrounds do not count as motion | warn / error |
 | Camera role swap | wrist and fixed cameras told apart by how much of the image changes; a whole dataset whose `wrist` key holds the fixed view (or the reverse) | error |
 | Schema / key swaps | missing or mis-shaped columns, frame_index/timestamp breaks, action channel tracking the wrong state channel | error |
 | NaN/Inf, frozen encoders | non-finite values; a joint stuck on one value for 1 s or more while its command moves | error |
-| Idle stretches | leading/trailing stretches where nothing moves; episodes that are mostly idle | warn / error |
+| Idle stretches | leading/trailing stretches where nothing moves; episodes that are mostly idle; a dataset where most frames are idle | warn / error |
+| Stats file | features with no entry in `stats.json`, missing quantile keys, stats computed on other episodes than the ones here, gaps in episode numbering | error / warn |
+| Episode metadata | lengths and row ranges that disagree with the rows; LeRobot v3 video segments whose span does not match the episode or that overlap another episode's (LeRobot then decodes the wrong frames without an error) | error |
+| Gripper overload | the command keeps squeezing well past a gripper stalled on an object for seconds | warn |
+| Split risks | the last episodes look unlike the rest (a tail validation split holds out unseen conditions); episodes come in near-identical recording blocks | warn |
 | Spikes | one-to-three-frame glitches, exact-zero encoder dropouts, all-zero frames | error |
 | Video | black or frozen frames while the robot moves, timestamp gaps, frame count vs data rows | error |
 | Command/measured sign | command and measured position moving in opposite directions within an episode | error |
@@ -57,7 +61,13 @@ Gripper conventions (`--target`) were read from each project's source code:
 
 ## Tests
 
-`pytest tests` builds a synthetic LeRobot dataset with planted faults (one per episode) and checks
+```bash
+git clone https://github.com/xinyuasong/lampic.git && cd lampic
+pip install -e ".[dev]"
+pytest tests
+```
+
+The tests build a synthetic LeRobot dataset with planted faults (one per episode) and checks
 that each is found in the right episode and that clean episodes are not quarantined.
 
 ## Live supervision (`lampic watch`)

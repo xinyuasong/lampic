@@ -19,12 +19,16 @@ Codes (family "flat"):
                          warn   beyond +-10
   flat.quantile_collapse warn   q99 - q01 under 1% of the joint's full range: rare moves get squashed
   flat.zscore_blowup     warn   mean/std normalisation sends some frames past 50 sigma
-  flat.norm_stats_stale  error  a supplied OpenPI norm_stats.json does not match this data
+  flat.norm_stats_stale  error  supplied stats (OpenPI norm_stats.json, a LeRobot stats.json, or the
+                                normaliser saved in a LeRobot policy checkpoint) do not match this data
 """
 
 from __future__ import annotations
 
+import glob
 import json
+import os
+import struct
 
 import numpy as np
 
@@ -66,6 +70,66 @@ def load_openpi_norm_stats(path: str) -> dict[str, dict[str, np.ndarray]]:
     return out
 
 
+_STATS = ("mean", "std", "q01", "q99")
+_ST_DTYPES = {"F64": "<f8", "F32": "<f4", "F16": "<f2", "I64": "<i8", "I32": "<i4"}
+
+
+def _read_safetensors(path: str) -> dict[str, np.ndarray]:
+    """Minimal safetensors reader (8-byte header length, JSON header, raw little-endian data)."""
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        head = json.loads(f.read(n))
+        base = 8 + n
+        out = {}
+        for k, v in head.items():
+            if k == "__metadata__":
+                continue
+            a, b = v["data_offsets"]
+            f.seek(base + a)
+            raw = f.read(b - a)
+            if v["dtype"] == "BF16":
+                arr = (np.frombuffer(raw, "<u2").astype(np.uint32) << 16).view(np.float32)
+            elif v["dtype"] in _ST_DTYPES:
+                arr = np.frombuffer(raw, _ST_DTYPES[v["dtype"]])
+            else:
+                continue
+            out[k] = arr.astype(np.float64).reshape(v["shape"]) if v["shape"] else arr.astype(np.float64)
+    return out
+
+
+def _from_flat(flat: dict[str, np.ndarray]) -> dict[str, dict[str, np.ndarray]]:
+    """'observation.state.mean' (LeRobot processor files) or
+    'normalize_inputs.buffer_observation_state.mean' (older LeRobot policy weights)."""
+    out: dict[str, dict[str, np.ndarray]] = {}
+    for k, v in flat.items():
+        feat, _, stat = k.rpartition(".")
+        if stat not in _STATS or not feat:
+            continue
+        if ".buffer_" in feat or feat.startswith("buffer_"):
+            feat = feat.split("buffer_", 1)[1]
+            feat = {"observation_state": "observation.state"}.get(feat, feat)
+        out.setdefault(feat, {})[stat] = v.reshape(-1)
+    return out
+
+
+def load_norm_stats(path: str) -> dict[str, dict[str, np.ndarray]]:
+    """Stats a model will normalise with: an OpenPI norm_stats.json, a LeRobot meta/stats.json, a
+    LeRobot normaliser .safetensors, or a checkpoint folder holding one of those."""
+    if os.path.isdir(path):
+        found = (sorted(glob.glob(os.path.join(path, "**", "norm_stats.json"), recursive=True))
+                 or sorted(glob.glob(os.path.join(path, "**", "*normalizer_processor.safetensors"), recursive=True))
+                 or sorted(glob.glob(os.path.join(path, "**", "model.safetensors"), recursive=True)))
+        if not found:
+            raise ValueError(f"no norm_stats.json, *normalizer_processor.safetensors or model.safetensors under {path}")
+        path = found[0]
+    if path.endswith(".safetensors"):
+        st = _from_flat(_read_safetensors(path))
+        if not st:
+            raise ValueError(f"{path} holds no normalisation stats (keys ending in .mean/.std/.q01/.q99)")
+        return st
+    return load_openpi_norm_stats(path)
+
+
 def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> list[Finding]:
     out: list[Finding] = []
     for feat in FEATS:
@@ -83,13 +147,22 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
             if mx - mn <= 1e-9:
                 continue                      # a constant joint normalises to a constant: harmless
             q01, q99 = (float(q) for q in np.percentile(v, [1, 99]))
+            dmean, dsd = float(v.mean()), float(v.std())
+            if "mean" in ext and "std" in ext and j < len(ext["mean"]) and j < len(ext["std"]) and dsd > 1e-9:
+                em, es = float(ext["mean"][j]), float(ext["std"][j])
+                if np.isfinite(em) and np.isfinite(es) and abs(em - dmean) > 0.25 * dsd or not (0.67 < (es + 1e-12) / dsd < 1.5):
+                    out.append(Finding("flat", "flat.norm_stats_stale", ERROR,
+                                       f"{feat} '{name}': supplied stats have mean {em:.4g}, std {es:.4g}; this data "
+                                       f"gives mean {dmean:.4g}, std {dsd:.4g}. A model normalised with them sees this "
+                                       f"joint shifted by {abs(em - dmean) / max(es, 1e-9):.2g} of its std. Recompute the "
+                                       f"stats, or train on data like the checkpoint's", joint=name, value=em - dmean))
             # the stats a supplied OpenPI file would use instead
             if "q01" in ext and "q99" in ext and j < len(ext["q01"]):
                 e01, e99 = float(ext["q01"][j]), float(ext["q99"][j])
                 tol = 0.05 * max(q99 - q01, 1e-6 * max(1.0, abs(q99)))
                 if abs(e01 - q01) > tol or abs(e99 - q99) > tol:
                     out.append(Finding("flat", "flat.norm_stats_stale", ERROR,
-                                       f"{feat} '{name}': norm_stats.json has q01..q99 = {e01:.4g}..{e99:.4g}, "
+                                       f"{feat} '{name}': supplied stats have q01..q99 = {e01:.4g}..{e99:.4g}, "
                                        f"this data gives {q01:.4g}..{q99:.4g}. Recompute the stats for this dataset",
                                        joint=name, value=e99 - e01))
                 q01, q99 = e01, e99

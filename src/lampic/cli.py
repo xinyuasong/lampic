@@ -54,7 +54,7 @@ def _add_source_args(sp: argparse.ArgumentParser) -> None:
                     help="model you will train: check the gripper direction and range against its convention")
     sp.add_argument("--gripper", action="append", default=None, metavar="NAME",
                     help="state joint name (or index) that is a gripper, if not named so")
-    sp.add_argument("--norm-stats", metavar="FILE", help="OpenPI norm_stats.json to check against the data")
+    sp.add_argument("--norm-stats", metavar="FILE", help="stats a model will normalise with: OpenPI norm_stats.json, LeRobot stats.json, a LeRobot normaliser .safetensors, or a checkpoint folder")
     sp.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="override a threshold")
     sp.add_argument("--quiet", action="store_true")
 
@@ -80,10 +80,10 @@ def _load_source(args, log):
 
 def _check_args(args) -> dict:
     """Options for the headline checks, passed to run_audit()."""
-    from .checks.norm import load_openpi_norm_stats
+    from .checks.norm import load_norm_stats
 
     return {"target": args.target, "grippers": args.gripper,
-            "norm_stats": load_openpi_norm_stats(args.norm_stats) if args.norm_stats else None}
+            "norm_stats": load_norm_stats(args.norm_stats) if args.norm_stats else None}
 
 
 def _run_audit_cmd(args, log) -> int:
@@ -180,7 +180,7 @@ def _run_export_cmd(args, log) -> int:
 
 
 def _run_watch(args: argparse.Namespace) -> int:
-    from .checks.norm import load_openpi_norm_stats
+    from .checks.norm import load_norm_stats
     from .config import Thresholds, apply_overrides
     from .live import LiveSupervisor, OperatorUI, run_lerobot_record_wrapped, watch_folder, write_shift_report
 
@@ -205,7 +205,7 @@ def _run_watch(args: argparse.Namespace) -> int:
         video=not args.no_video,
         target=args.target,
         grippers=args.gripper,
-        norm_stats=load_openpi_norm_stats(args.norm_stats) if args.norm_stats else None,
+        norm_stats=load_norm_stats(args.norm_stats) if args.norm_stats else None,
         fail_on=args.fail_on,
     )
     ui = None if args.quiet else OperatorUI(
@@ -294,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="model you will train: check the gripper direction and range against its convention")
     w.add_argument("--gripper", action="append", default=None, metavar="NAME",
                    help="state joint name (or index) that is a gripper, if not named so")
-    w.add_argument("--norm-stats", metavar="FILE", help="OpenPI norm_stats.json to check against the data")
+    w.add_argument("--norm-stats", metavar="FILE", help="stats a model will normalise with: OpenPI norm_stats.json, LeRobot stats.json, a LeRobot normaliser .safetensors, or a checkpoint folder")
     w.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="override a threshold")
     w.add_argument("--quiet", action="store_true")
 

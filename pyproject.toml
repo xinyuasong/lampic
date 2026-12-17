@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "lampic"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pre-training data-quality gate for robot learning datasets (LeRobot, MCAP, HDF5)"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
   "numpy>=1.24",
@@ -20,6 +21,12 @@ dependencies = [
   "h5py>=3.10",
   "rich>=13",
 ]
+
+
+[project.urls]
+Homepage = "https://github.com/xinyuasong/lampic"
+Source = "https://github.com/xinyuasong/lampic"
+Issues = "https://github.com/xinyuasong/lampic/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "ruff>=0.4"]

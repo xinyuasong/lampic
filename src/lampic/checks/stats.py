@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..context import Context
-from ..schema import ERROR, WARN, Dataset, Finding
+from ..schema import ERROR, INFO, WARN, Dataset, Finding
 
 
 def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
@@ -69,8 +69,9 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
 
 
 def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: float = 2.0,
-               min_tail_frac: float = 0.25) -> list[Finding]:
+               min_tail_frac: float = 0.25, max_idle_share: float = 0.5) -> list[Finding]:
     out = []
+    n_idle = n_all = 0
     for ep in ds.episodes:
         m = ctx.motion.get(ep.index)
         if m is None or ep.length < 5:
@@ -87,6 +88,8 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
         idle = ms < deadband
         n = ep.length
         frac_idle = float(idle.mean())
+        n_idle += int(idle.sum())
+        n_all += len(idle)
         if frac_idle > 0.9:
             out.append(Finding("idle", "idle.dead_episode", ERROR,
                                f"robot is still for {100 * frac_idle:.0f}% of the episode: nothing was demonstrated",
@@ -100,6 +103,15 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
                 out.append(Finding("idle", f"idle.{name}", WARN,
                                    f"{name} idle stretch of {secs:.1f} s ({100 * L / n:.0f}% of the episode) inside the dead-band",
                                    episode=ep.index, frames=rng, value=float(secs)))
+    if n_all:
+        share = n_idle / n_all
+        warn = share > max_idle_share
+        out.append(Finding("idle", "idle.share", WARN if warn else INFO,
+                           f"{100 * share:.0f}% of all frames show neither robot nor command moving"
+                           + (f" (more than {100 * max_idle_share:.0f}%): a policy trained on this mostly sees "
+                              f"'stay still' and can learn to output near-zero actions. Trim idle stretches "
+                              f"(`lampic export` drops quarantined episodes) or weight moving frames"
+                              if warn else ""), value=share))
     return out
 
 
