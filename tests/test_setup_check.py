@@ -70,11 +70,42 @@ CLIP_ONLY = "tf.clip_by_value(gripper_action, 0, 1)"
 EXTRA_FLIP = "        action = invert_gripper_action(action)\n"
 
 
-def fake_openvla(root, grip=STOCK, extra=""):
+CONFIGS = '''from prismatic.vla.datasets.rlds.oxe.utils import ActionEncoding
+
+OXE_DATASET_CONFIGS = {
+    "libero_10_no_noops": {"image_obs_keys": {"primary": "image"}, "action_encoding": ActionEncoding.EEF_POS},
+}
+'''
+MATERIALIZE = '''def make_oxe_dataset_kwargs(dataset_name):
+    dataset_kwargs = deepcopy(OXE_DATASET_CONFIGS[dataset_name])
+    if dataset_kwargs["action_encoding"] is ActionEncoding.EEF_POS:
+        dataset_kwargs["absolute_action_mask"] = [False] * 6 + [True]
+        dataset_kwargs["action_normalization_mask"] = [True] * 6 + [{NORM}]
+    return dataset_kwargs
+'''
+TOKENIZER = '''import numpy as np
+
+
+class ActionTokenizer:
+    def __init__(self, tokenizer, bins: int = 256, min_action: int = -1, max_action: int = 1) -> None:
+        self.min_action, self.max_action = min_action, max_action
+
+    def __call__(self, action):
+        action = np.clip(action, a_min=float(self.min_action), a_max=float(self.max_action))
+        return action
+'''
+
+
+def fake_openvla(root, grip=STOCK, extra="", config=True, norm_gripper=False):
     files = {"prismatic/vla/datasets/rlds/oxe/transforms.py": TRANSFORMS.replace("{GRIP}", grip),
              "prismatic/vla/datasets/rlds/utils/data_utils.py": DATA_UTILS,
              "experiments/robot/robot_utils.py": ROBOT_UTILS,
              "experiments/robot/libero/run_libero_eval.py": EVAL.replace("{EXTRA}", extra)}
+    if config:
+        files.update({"prismatic/vla/datasets/rlds/oxe/configs.py": CONFIGS,
+                      "prismatic/vla/datasets/rlds/oxe/materialize.py": MATERIALIZE.replace("{NORM}",
+                                                                                            str(norm_gripper)),
+                      "prismatic/vla/action_tokenizer.py": TOKENIZER})
     for rel, text in files.items():
         p = os.path.join(root, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -175,3 +206,66 @@ def test_openvla_oft_style_copy_helpers(libero_like, tmp_path):
         f.write(ROBOT_UTILS_OFT)
     r = check_openvla(libero_like, repo, "libero_10_no_noops", env="libero")
     assert r.status == "ok" and r.data["robot_close"] == 1, r.lines
+
+
+NO_CLIP = "invert_gripper_actions(gripper_action)"             # 1 - x on -1..1 gives 0..2
+SHIFTED = "invert_gripper_actions(tf.clip_by_value(gripper_action, 0, 1)) + 1"   # 1..2
+
+
+def test_range_0_to_2_clipped_by_tokenizer_is_ok(libero_like, tmp_path):
+    """Removing the clip: 0..2 reaches training, the gripper is not normalized, the action tokenizer
+    clips it to -1..1, so the model sees 0..1 and the robot gets the right command on every clear frame."""
+    r = check_openvla(libero_like, fake_openvla(tmp_path, grip=NO_CLIP), "libero_10_no_noops", env="libero")
+    assert r.status == "ok", r.lines
+    rng = next(ln for ln in r.lines if ln.startswith("range"))
+    assert "does not normalize" in rng and "clips to -1..1" in rng and rng.endswith("..1")
+    assert r.data["frame_agreement"]["token"] >= 0.95
+
+
+def test_range_squeezed_by_clip_is_caught(libero_like, tmp_path):
+    r = check_openvla(libero_like, fake_openvla(tmp_path, grip=SHIFTED), "libero_10_no_noops", env="libero")
+    assert r.status == "mismatch" and r.lines[-1].startswith("verdict    GRIPPER LOST"), r.lines
+    assert "can't tell them apart" in r.fixes[0]
+
+
+def test_range_normalized_gripper_still_breaks_eval(libero_like, tmp_path):
+    """Normalizing the gripper saves training (the model sees -1..1), but unnormalized outputs are 1..2 and
+    the eval code's normalize_gripper_action assumes 0..1, so the robot is always sent 'open'."""
+    r = check_openvla(libero_like, fake_openvla(tmp_path, grip=SHIFTED, norm_gripper=True),
+                      "libero_10_no_noops", env="libero")
+    assert "normalizes the gripper" in next(ln for ln in r.lines if ln.startswith("range"))
+    assert r.status == "mismatch" and r.lines[-1].startswith("verdict    GRIPPER WRONG at deploy"), r.lines
+    assert r.fixes[0].startswith("experiments/robot/libero/run_libero_eval.py:7: the eval code turns")
+
+
+def test_range_without_readable_config_is_unknown(libero_like, tmp_path):
+    r = check_openvla(libero_like, fake_openvla(tmp_path, grip=NO_CLIP, config=False),
+                      "libero_10_no_noops", env="libero")
+    assert r.status == "unknown" and r.lines[-1].startswith("verdict    CANNOT TELL"), r.lines
+
+
+def test_fix_blames_the_code_when_the_recording_follows_the_note(libero_like, flipped, tmp_path):
+    r = check_openvla(libero_like, fake_openvla(tmp_path / "a", grip=CLIP_ONLY), "libero_10_no_noops")
+    assert "follows the transform's own note" in r.fixes[0]
+    r = check_openvla(flipped, fake_openvla(tmp_path / "b"), "libero_10_no_noops")
+    assert "The recording is fine" in r.fixes[0]
+
+
+def test_cli_checks_repo_and_key_before_any_download(tmp_path, capsys):
+    # an HF id that would need the network: the checks must fail first, without downloading
+    assert main(["setup-check", "someone/not-downloaded", "--repo", str(tmp_path / "nope"),
+                 "--key", "libero_10_no_noops"]) == 2
+    assert "does not exist" in capsys.readouterr().err
+    repo = fake_openvla(tmp_path / "repo")
+    assert main(["setup-check", "someone/not-downloaded", "--repo", repo, "--key", "libero_typo"]) == 2
+    assert "not in OXE_STANDARDIZATION_TRANSFORMS" in capsys.readouterr().err
+
+
+def test_hf_rlds_folder_picked_by_key():
+    from lampic.loaders.partial import _rlds_dirs
+
+    files = ["README.md"] + [f"{n}/1.0.0/{f}" for n in ("libero_10_no_noops", "libero_goal_no_noops")
+                             for f in ("features.json", "dataset_info.json", "x-train.tfrecord-00000-of-00002")]
+    assert _rlds_dirs(files) == ["libero_10_no_noops/1.0.0", "libero_goal_no_noops/1.0.0"]
+    hit = [d for d in _rlds_dirs(files) if "libero_10_no_noops" in d.split("/")]
+    assert hit == ["libero_10_no_noops/1.0.0"]

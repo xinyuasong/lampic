@@ -123,9 +123,61 @@ LANCE_MSG = ("{name} stores its episodes in Lance format (.lance tables), which 
              "Convert it to LeRobot parquet + MP4 first, or point lampic at the original LeRobot copy")
 
 
+def _rlds_dirs(files: list[str]) -> list[str]:
+    """Folders that hold a TFDS/RLDS dataset: features.json next to .tfrecord shards."""
+    from .rlds_loader import SHARD
+
+    feats = {f.rsplit("/", 1)[0] if "/" in f else "" for f in files if f.rsplit("/", 1)[-1] == "features.json"}
+    shards = {f.rsplit("/", 1)[0] if "/" in f else "" for f in files if SHARD.search(f)}
+    return sorted(feats & shards)
+
+
+def hf_rlds_download(repo_id: str, files: list[str], local: str, revision, episodes, max_episodes,
+                     hint: str | None = None) -> str:
+    """RLDS kept on Hugging Face (openvla/modified_libero_rlds: libero_10_no_noops/1.0.0/*.tfrecord-*):
+    pick the one dataset folder (HINT, e.g. setup-check's --key, picks among several), fetch
+    features.json + dataset_info.json, then shards in order until the wanted episodes are in."""
+    from huggingface_hub import hf_hub_download
+
+    from .rlds_loader import SHARD, iter_records
+
+    dirs = _rlds_dirs(files)
+    if len(dirs) > 1 and hint:
+        hit = [d for d in dirs if hint in d.split("/")]
+        dirs = hit or dirs
+    if len(dirs) > 1:
+        names = sorted({d.split("/")[0] for d in dirs})
+        raise FileNotFoundError(
+            f"{repo_id} holds {len(dirs)} RLDS datasets, for example {', '.join(names[:6])}. "
+            f"Pass one as {repo_id}/NAME, e.g. {repo_id}/{names[0]}")
+    d = dirs[0]
+    pre = (lambda n: f"{d}/{n}") if d else (lambda n: n)  # noqa: E731
+    shards = sorted((f for f in files if SHARD.search(f) and f.rsplit("/", 1)[0] == d),
+                    key=lambda f: ("-train." not in f.rsplit("/", 1)[-1], f.rsplit("/", 1)[-1]))
+
+    def fetch(name: str) -> str:
+        return hf_hub_download(repo_id, name, repo_type="dataset", revision=revision, local_dir=local)
+
+    for n in ("features.json", "dataset_info.json"):
+        if pre(n) in files:
+            fetch(pre(n))
+    need = None
+    if max_episodes is not None:
+        need = max_episodes
+    if episodes is not None:
+        need = max(episodes) + 1 if need is None else max(need, max(episodes) + 1)
+    have = 0
+    for n in shards:
+        if need is not None and have >= need:
+            break
+        have += sum(1 for _ in iter_records(fetch(n)))
+    return os.path.join(local, d) if d else local
+
+
 def partial_download(repo_id: str, local: str, revision, episodes, max_episodes, video: bool = True,
-                     sub: str = "") -> str:
-    """SUB: a LeRobot dataset kept in a subfolder of the repo (ORG/NAME/SUBFOLDER on the command line)."""
+                     sub: str = "", hint: str | None = None) -> str:
+    """SUB: a LeRobot dataset kept in a subfolder of the repo (ORG/NAME/SUBFOLDER on the command line).
+    HINT: picks among several RLDS datasets in one repo (setup-check passes its --key)."""
     from huggingface_hub import HfApi, hf_hub_download
     from huggingface_hub.utils import EntryNotFoundError
 
@@ -138,13 +190,23 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
         hf_hub_download(repo_id, pre("meta/info.json"), repo_type="dataset", revision=revision, local_dir=local)
     except EntryNotFoundError:
         if sub:
-            raise FileNotFoundError(f"no meta/info.json in {repo_id}/{sub}")
+            try:
+                under = [e.path for e in api.list_repo_tree(repo_id, path_in_repo=sub, recursive=True,
+                                                            repo_type="dataset", revision=revision)
+                         if getattr(e, "size", None) is not None]
+            except EntryNotFoundError:
+                raise FileNotFoundError(f"{repo_id} has no folder {sub!r}") from None
+            if _rlds_dirs(under):
+                return hf_rlds_download(repo_id, under, local, revision, episodes, max_episodes, hint)
+            raise FileNotFoundError(f"no meta/info.json or RLDS .tfrecord shards in {repo_id}/{sub}")
         repo_files = api.list_repo_files(repo_id, repo_type="dataset", revision=revision)
+        if _rlds_dirs(repo_files) and not _episode_files(repo_files, episodes, max_episodes):
+            return hf_rlds_download(repo_id, repo_files, local, revision, episodes, max_episodes, hint)
         need = _episode_files(repo_files, episodes, max_episodes)
         if not need:
             subs = _subfolders_with_info(repo_files)
             if len(subs) == 1:
-                return partial_download(repo_id, local, revision, episodes, max_episodes, video, subs[0])
+                return partial_download(repo_id, local, revision, episodes, max_episodes, video, subs[0], hint)
             if subs:
                 raise FileNotFoundError(
                     f"{repo_id} holds {len(subs)} LeRobot datasets in subfolders, for example "

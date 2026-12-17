@@ -86,7 +86,8 @@ def _load_source(args, log):
     t0 = time.time()
     eps = _parse_episodes(args.episodes)
     path = resolve(args.source, cache_dir=args.cache_dir, revision=args.revision,
-                   episodes=eps, max_episodes=args.max_episodes, video=not args.no_video)
+                   episodes=eps, max_episodes=args.max_episodes, video=not args.no_video,
+                   hint=getattr(args, "key", None))
     ds = load(
         path,
         episodes=eps,
@@ -111,18 +112,28 @@ def _check_args(args) -> dict:
 
 def _run_setup_check_cmd(args, log) -> int:
     """0 = this setup handles the recording, 1 = mismatch, 2 = could not tell."""
-    from .setupcheck.check import check_openvla
+    from .setupcheck.check import check_openvla, open_openvla
 
     args.no_video = True
     args.full_video = False
     if args.max_episodes is None and not args.episodes:
         args.max_episodes = 20
+    try:  # the checkout and the key first: no download for a typo
+        open_openvla(args.repo, args.key, args.env)
+    except KeyError as ex:
+        print(f"lampic setup-check: {ex.args[0]}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, OSError, ValueError, SyntaxError) as ex:
+        print(f"lampic setup-check: {ex}", file=sys.stderr)
+        return 2
     try:
         ds, _ = _load_source(args, log)
         r = check_openvla(ds, args.repo, args.key, env=args.env, explicit_gripper=args.gripper)
     except (FileNotFoundError, OSError, ValueError) as ex:
         print(f"lampic setup-check: {ex}", file=sys.stderr)
         return 2
+    if r.status == "unknown" and not (r.lines and r.lines[-1].startswith("verdict")):
+        r.lines.append("verdict    CANNOT TELL: see the line above")
     if args.json:
         print(json.dumps({"status": r.status, "lines": r.lines, "fixes": r.fixes, "data": r.data}, indent=2,
                          default=float))

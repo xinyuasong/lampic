@@ -20,7 +20,8 @@ DEFAULT_CACHE = os.path.expanduser("~/.cache/lampic")
 
 
 def resolve(source: str, cache_dir: str | None = None, revision: str | None = None,
-            episodes: list[int] | None = None, max_episodes: int | None = None, video: bool = True) -> str:
+            episodes: list[int] | None = None, max_episodes: int | None = None, video: bool = True,
+            hint: str | None = None) -> str:
     """Return a local path for SOURCE, downloading a Hugging Face dataset id if needed.
 
     With EPISODES or MAX_EPISODES, only the metadata and the data/video files those episodes
@@ -43,7 +44,7 @@ def resolve(source: str, cache_dir: str | None = None, revision: str | None = No
 
         repo, sub = m.group(1), m.group(2).strip("/")
         local = os.path.join(cache_dir or DEFAULT_CACHE, repo.replace("/", "__"))
-        return partial_download(repo, local, revision, episodes, max_episodes, video, sub)
+        return partial_download(repo, local, revision, episodes, max_episodes, video, sub, hint)
     if HF_ID.match(source):
         from huggingface_hub import snapshot_download
 
@@ -55,7 +56,7 @@ def resolve(source: str, cache_dir: str | None = None, revision: str | None = No
                                      ignore_patterns=skip)
         from .partial import partial_download
 
-        return partial_download(source, local, revision, episodes, max_episodes, video)
+        return partial_download(source, local, revision, episodes, max_episodes, video, hint=hint)
     raise FileNotFoundError(f"{source!r} is not a local path or a Hugging Face dataset id")
 
 

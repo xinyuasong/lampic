@@ -58,10 +58,11 @@ train      line 830: gripper_action = invert_gripper_actions(tf.clip_by_value(gr
 model      pretrained OpenVLA uses 0 = close, 1 = open (openvla prismatic/vla/datasets/rlds/utils/data_utils.py rel2abs_gripper_actions: '0 = closed; 1 = open')
 deploy     experiments/robot/libero/run_libero_eval.py:220 action = normalize_gripper_action(action, binarize=True); experiments/robot/libero/run_libero_eval.py:225 action = invert_gripper_action(action)
            -> when the demonstrator closed, the robot is sent -1; when open, 1. The libero env closes at 1 (openvla experiments/robot/robot_utils.py invert_gripper_action: '-1 = open, +1 = close')
+frames     the robot gets the demonstrator's open/close on 0% (token head) of 5,444 frames where the demonstrator's gripper is clearly open or closed
 verdict    GRIPPER FLIPPED: the model learns it backwards and the robot opens when the demonstrator closed
 
 fix:
-  prismatic/vla/datasets/rlds/oxe/transforms.py:830: the model would learn the gripper backwards (closing taught as 1; OpenVLA's convention is 0 = close). Flip it there: invert_gripper_actions(...) gives 1 - x. The transform's own note says: '# gripper action is in -1 (open)...1 (close) --> clip to 0...1, flip --> +1 = open, 0 = close', which this recording does not follow
+  prismatic/vla/datasets/rlds/oxe/transforms.py:830: the model would learn the gripper backwards (closing taught as 1; OpenVLA's convention is 0 = close). The recording is fine: the transform's own note ('# gripper action is in -1 (open)...1 (close) --> clip to 0...1, flip --> +1 = open, 0 = close') expects the other convention. Train it under a key whose transform passes this gripper through instead of flipping it
   end to end the robot opens when the demonstrator closed: fix the train transform above
 ```
 
@@ -72,6 +73,12 @@ stop on the object while the command keeps squeezing.
 - `--key` is the dataset name your training config uses (an entry of `OXE_STANDARDIZATION_TRANSFORMS`).
 - `--env libero` also checks the eval script's deploy lines. Leave it out to check training only.
 - `--json` prints the result for scripts. Exit codes: `0` OK, `1` mismatch, `2` could not tell.
+- The recording can be a LeRobot dataset, a local RLDS folder, or RLDS kept on Hugging Face
+  (`openvla/modified_libero_rlds`: `--key` picks the dataset folder). Only the first few shards are downloaded.
+- If the gripper reaches training outside 0..1, it reads your config's `action_normalization_mask` and
+  the action tokenizer's clip, then replays the eval code on every frame. It fails when the model can't
+  tell open from closed or the robot gets the wrong command, and says "could not tell" (exit 2) when
+  it can't read your normalization settings.
 - Supported now: OpenVLA and OpenVLA-OFT (and forks that keep their file layout). Not yet: OpenPI, LeRobot.
 - It replays only plain array code (clip, concat, where, sign, arithmetic and the OpenVLA gripper
   helpers). Anything else, for example `tf.py_function`, stops with "could not replay" and exit
