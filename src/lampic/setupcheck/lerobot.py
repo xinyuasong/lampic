@@ -474,16 +474,41 @@ def check_lerobot(
     )
     cameras_missing = [s for s in camera_slots if s in missing or s in dup_targets]
     if len(camera_slots) >= 2 and not cameras_missing:
-        if skip_video:
+        inv_embedded = {v: k for k, v in policy.embedded_rename_map.items()}
+        inv_active = {v: k for k, v in active_map.items()}
+        train_slot_to_cam = {s: inv_embedded.get(s, s) for s in camera_slots}
+        eval_slot_to_cam = {s: inv_active.get(s, s) for s in camera_slots}
+        same_cam_keys = (
+            rename_map is not None
+            and bool(policy.embedded_rename_map)
+            and set(eval_slot_to_cam.values()) == set(train_slot_to_cam.values())
+        )
+        diff_slots = [s for s in camera_slots if eval_slot_to_cam[s] != train_slot_to_cam[s]]
+
+        if same_cam_keys and diff_slots:
+            swapped_short = ", ".join(_short_slot(s) for s in diff_slots)
+            corr_json = json.dumps(policy.embedded_rename_map)
+            r.data["corrected_rename_map"] = dict(policy.embedded_rename_map)
+            r.data["rename_map_contradicts_checkpoint"] = True
+            for s in camera_slots:
+                r.lines.append(
+                    f"cameras    {_short_slot(s)}: checkpoint policy_preprocessor.json uses "
+                    f"{_short_slot(train_slot_to_cam[s])}, --rename-map gives {_short_slot(eval_slot_to_cam[s])}"
+                )
+            r.lines.append(
+                f"cameras    CAMERAS SWAPPED on {swapped_short} "
+                f"(--rename-map disagrees with checkpoint policy_preprocessor.json; no video needed)"
+            )
+            r.fixes.append(f"Use --rename_map '{corr_json}'")
+            mismatches.append(
+                f"CAMERAS SWAPPED on {swapped_short} (--rename-map disagrees with checkpoint policy_preprocessor.json)"
+            )
+        elif skip_video:
             r.lines.append('cameras    not checked: needs the video extra (pip install "lampic[video]"), '
                            'or --no-video was passed')
         else:
             train_ds_cam = policy.train_dataset_id or dataset
             train_cam_rev = policy.train_dataset_revision if policy.train_dataset_id else revision
-            inv_embedded = {v: k for k, v in policy.embedded_rename_map.items()}
-            inv_active = {v: k for k, v in active_map.items()}
-            train_slot_to_cam = {s: inv_embedded.get(s, s) for s in camera_slots}
-            eval_slot_to_cam = {s: inv_active.get(s, s) for s in camera_slots}
 
             try:
                 total_eps = int(ds_info.get("total_episodes") or n_episodes)

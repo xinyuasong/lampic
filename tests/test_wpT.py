@@ -153,3 +153,22 @@ def test_wpT_camera_scoring_swapped_vs_small_margin():
         slots[:2], t_ch2, t_img2, cams[:2], e_ch2, e_img2, {slots[0]: cams[0], slots[1]: cams[1]},
     )
     assert r_amb["verdict"] == "ambiguous"
+
+
+def test_wpT_rename_map_disagrees_with_checkpoint_no_video_needed(tmp_path):
+    ds = _make_fake_dataset(tmp_path / "ds", tasks=["OpenDrawer"])
+    pol = _make_fake_policy(tmp_path / "pol", train_ds=ds)
+    swapped = {
+        "observation.images.robot0_agentview_left": "observation.images.camera1",
+        "observation.images.robot0_eye_in_hand": "observation.images.camera2",
+        "observation.images.robot0_agentview_right": "observation.images.camera3",
+    }
+    # No video files exist in tmp_path/ds; must still catch the swap directly from policy_preprocessor.json
+    res = check_lerobot(ds, pol, rename_map=swapped, skip_video=False)
+    assert res.status == "mismatch"
+    assert res.data.get("rename_map_contradicts_checkpoint") is True
+    verdict = next(ln for ln in res.lines if ln.startswith("verdict"))
+    assert "CAMERAS SWAPPED" in verdict
+    assert "camera2" in verdict and "camera3" in verdict
+    assert "policy_preprocessor.json" in verdict
+    assert any("--rename_map" in f for f in res.fixes)
