@@ -472,6 +472,7 @@ rows:
     command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa"]
     expected_exit: 0
     expected_verdict_prefix: "OK:"
+    expected_contains: ["not checked: task text"]
 
   - id: wpT-robocasa-right-wrist-swapped
     group: wpT
@@ -511,6 +512,7 @@ rows:
     command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa", "--eval-prompt", "OpenDrawer"]
     expected_exit: 0
     expected_verdict_prefix: "OK:"
+    expected_not_contains: ["not checked"]
 
   - id: wpT-robocasa-missing-inputs
     group: wpT

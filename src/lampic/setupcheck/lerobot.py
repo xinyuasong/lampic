@@ -348,6 +348,7 @@ def check_lerobot(
 
     mismatches: list[str] = []
     unknowns: list[str] = []
+    checked: list[str] = []
 
     # 1. Inputs after renaming (missing / extra / duplicate targets)
     ds_info = _load_info_json(dataset, revision=revision)
@@ -394,6 +395,7 @@ def check_lerobot(
         mismatches.append(f"INPUT MISMATCH ({msg})")
     else:
         r.lines.append(f"inputs     all {len(expected_keys)} policy inputs present after renaming")
+        checked.append("inputs")
 
     # 2. Task text check
     train_ds_for_tasks = policy.train_dataset_id or dataset
@@ -458,6 +460,7 @@ def check_lerobot(
                     f"closest: {first['closest_train_task']!r})"
                 )
             else:
+                checked.append("task text")
                 sample = eval_prompts[0]
                 r.lines.append(
                     f"tasks      OK: {sample!r} (from {eval_source}) matches training task "
@@ -554,6 +557,7 @@ def check_lerobot(
                         f"(cost {cam_res['curr_cost']:.1f} vs {cam_res['best_cost']:.1f})"
                     )
                 else:
+                    checked.append("cameras")
                     r.lines.append(
                         f"cameras    OK: current mapping is best "
                         f"(cost {cam_res['curr_cost']:.1f}, next best {cam_res['second_cost']:.1f})"
@@ -573,5 +577,12 @@ def check_lerobot(
         r.lines.append("verdict    CANNOT TELL: " + "; ".join(unknowns))
     else:
         r.status = "ok"
-        r.lines.append("verdict    OK: inputs, cameras, and task text match the policy's training setup")
+        what = ", ".join(checked[:-1]) + (" and " if len(checked) > 1 else "") + checked[-1] if checked else "nothing"
+        not_checked = [n for n in ("inputs", "cameras", "task text") if n not in checked]
+        note = ""
+        if not_checked:
+            hints = {"task text": "pass --eval-prompt or --eval-dataset", "cameras": "needs 2+ cameras and video",
+                     "inputs": "see above"}
+            note = " (not checked: " + "; ".join(f"{n}, {hints[n]}" for n in not_checked) + ")"
+        r.lines.append(f"verdict    OK: {what} match the policy's training setup{note}")
     return r
