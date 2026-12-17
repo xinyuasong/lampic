@@ -128,10 +128,37 @@ stop on the object while the command keeps squeezing.
   the action tokenizer's clip, then replays the eval code on every frame. It fails when the model can't
   tell open from closed or the robot gets the wrong command, and says "could not tell" (exit 2) when
   it can't read your normalization settings.
-- Supported now: OpenVLA and OpenVLA-OFT (and forks that keep their file layout). Not yet: OpenPI, LeRobot.
+- Supported now: OpenVLA and OpenVLA-OFT (and forks that keep their file layout) for the gripper, and
+  LeRobot policies for task text and cameras (below). Not yet: OpenPI, GR00T.
+- On OpenVLA-OFT, a gripper that reaches the L1 head outside 0..1 gets "OK, 1 warning" when the eval
+  code's open/close threshold sits far from the middle of what the model was taught. `--strict` turns
+  warnings into exit 1.
 - It replays only plain array code (clip, concat, where, sign, arithmetic and the OpenVLA gripper
   helpers). Anything else, for example `tf.py_function`, stops with "could not replay" and exit
   code 2 rather than guessing.
+
+### LeRobot policies: task text and cameras
+
+A LeRobot checkpoint can score near 0% in eval while the robot still moves the right way, because
+eval sends it inputs it never saw in training. `--stack lerobot` reads the checkpoint (no torch, no GPU)
+and the dataset, and checks three things:
+
+```bash
+lampic setup-check lerobot/robocasa_target_human_unified --stack lerobot \
+    --policy lerobot/smolvla_robocasa --eval-prompt "open the right drawer"
+```
+
+- **Task text.** The prompt eval sends (`--eval-prompt TEXT`, or `--eval-dataset ID` for all of a
+  dataset's tasks) against the task names the policy was trained on. "open the right drawer" against
+  training tasks like `OpenDrawer` gives TASK TEXT MISMATCH and names the closest training task.
+- **Cameras.** Which camera feeds which input slot after your `--rename-map` (default: the map stored
+  in the checkpoint), compared with training from the video itself (a wrist camera's picture changes
+  far more than a fixed one's). A swap gives CAMERAS SWAPPED and a corrected `--rename_map` to paste.
+  Two fixed cameras (left vs right) are harder to tell apart; when the margin is small it says
+  "could not tell".
+- **Inputs.** Every input the policy expects is there after renaming, with none missing or doubled.
+
+The verdict names only what it checked: without a prompt it says the task text was not checked.
 
 ## Every check, in plain words
 
@@ -140,6 +167,8 @@ stop on the object while the command keeps squeezing.
 - **Gripper backwards for your setup.** Replays your dataset transform and your eval script on the
   recording. Catches a model taught to close when it should open, and a robot sent the wrong command
   at deploy time. Prints the file and line, and an edit to paste. Says "could not tell" rather than guess.
+- **Eval sends what training never saw** (`--stack lerobot`). Task text that matches no training task,
+  cameras swapped between input slots, inputs missing after renaming.
 
 **On the dataset alone** (`lampic audit`: LeRobot, MCAP, HDF5, RLDS, Zarr)
 

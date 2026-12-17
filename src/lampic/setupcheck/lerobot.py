@@ -475,7 +475,8 @@ def check_lerobot(
     cameras_missing = [s for s in camera_slots if s in missing or s in dup_targets]
     if len(camera_slots) >= 2 and not cameras_missing:
         if skip_video:
-            r.lines.append("cameras    skipped (--no-video)")
+            r.lines.append('cameras    not checked: needs the video extra (pip install "lampic[video]"), '
+                           'or --no-video was passed')
         else:
             train_ds_cam = policy.train_dataset_id or dataset
             train_cam_rev = policy.train_dataset_revision if policy.train_dataset_id else revision
@@ -581,7 +582,7 @@ def check_lerobot(
         not_checked = [n for n in ("inputs", "cameras", "task text") if n not in checked]
         note = ""
         if not_checked:
-            hints = {"task text": "pass --eval-prompt or --eval-dataset", "cameras": "needs 2+ cameras and video",
+            hints = {"task text": "pass --eval-prompt or --eval-dataset", "cameras": 'needs pip install "lampic[video]" and 2+ cameras',
                      "inputs": "see above"}
             note = " (not checked: " + "; ".join(f"{n}, {hints[n]}" for n in not_checked) + ")"
         r.lines.append(f"verdict    OK: {what} match the policy's training setup{note}")

@@ -300,6 +300,7 @@ def _run_setup_check_cmd(args, log) -> int:
                 eval_dataset=args.eval_dataset,
                 revision=args.revision,
                 n_episodes=args.max_episodes or 6,
+                skip_video=bool(args.no_video) or not _have_video(),
             )
         except ModuleNotFoundError:
             raise
@@ -780,6 +781,8 @@ def _main(argv: list[str] | None = None) -> int:
     sc.add_argument("--revision", help="Hugging Face dataset revision")
     sc.add_argument("--cache-dir", help="where Hugging Face downloads go (default ~/.cache/lampic)")
     sc.add_argument("--strict", action="store_true", help="exit 1 on setup-check warnings")
+    sc.add_argument("--no-video", action="store_true",
+                    help="--stack lerobot: skip the camera check (it needs the [video] extra)")
     sc.add_argument("--json", action="store_true", help="print the result as JSON")
     sc.add_argument("--quiet", action="store_true")
 
