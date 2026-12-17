@@ -37,6 +37,46 @@ and `--no-video` never downloads videos. A dataset kept in a subfolder of a bigg
 by default (`--video-episodes N` to change it, `--full-video` for every episode; use `--full-video`
 before exporting a clean set).
 
+## Check a recording against your own training code (`lampic setup-check`)
+
+A gripper convention is not right or wrong on its own: what matters is whether your loader and your
+eval code convert it. `setup-check` reads your checkout of the training code, replays its gripper
+handling on the recording, and says whether the model is taught the gripper the right way round and
+whether the robot gets the right command at deploy time. When something is off, it names the file
+and line to change. No training run, no GPU, no TensorFlow.
+
+```bash
+git clone https://github.com/openvla/openvla.git    # or openvla-oft, or your own fork with your changes
+lampic setup-check lerobot/LIBERO_10-Cosmos3 --repo ./openvla --key libero_10_no_noops --env libero
+```
+
+```
+setup      OpenVLA, dataset key 'libero_10_no_noops': prismatic/vla/datasets/rlds/oxe/transforms.py:921 -> libero_dataset_transform (line 827)
+recording  the gripper command 'gripper_0' closes at 0 and opens at 1 (read from 15 grasps where the fingers stop on the object)
+train      line 830: gripper_action = invert_gripper_actions(tf.clip_by_value(gripper_action, 0, 1))
+           -> the model is taught 1 while the demonstrator closes, 0 while open
+model      pretrained OpenVLA uses 0 = close, 1 = open (openvla prismatic/vla/datasets/rlds/utils/data_utils.py rel2abs_gripper_actions: '0 = closed; 1 = open')
+deploy     experiments/robot/libero/run_libero_eval.py:220 action = normalize_gripper_action(action, binarize=True); experiments/robot/libero/run_libero_eval.py:225 action = invert_gripper_action(action)
+           -> when the demonstrator closed, the robot is sent -1; when open, 1. The libero env closes at 1 (openvla experiments/robot/robot_utils.py invert_gripper_action: '-1 = open, +1 = close')
+verdict    GRIPPER FLIPPED: the model learns it backwards and the robot opens when the demonstrator closed
+
+fix:
+  prismatic/vla/datasets/rlds/oxe/transforms.py:830: the model would learn the gripper backwards (closing taught as 1; OpenVLA's convention is 0 = close). Flip it there: invert_gripper_actions(...) gives 1 - x. The transform's own note says: '# gripper action is in -1 (open)...1 (close) --> clip to 0...1, flip --> +1 = open, 0 = close', which this recording does not follow
+  end to end the robot opens when the demonstrator closed: fix the train transform above
+```
+
+The same command on `physical-intelligence/libero` (the same LIBERO demonstrations, recorded with
+-1 = open, +1 = close) passes. Which way a recording closes is read from the physics: the fingers
+stop on the object while the command keeps squeezing.
+
+- `--key` is the dataset name your training config uses (an entry of `OXE_STANDARDIZATION_TRANSFORMS`).
+- `--env libero` also checks the eval script's deploy lines. Leave it out to check training only.
+- `--json` prints the result for scripts. Exit codes: `0` OK, `1` mismatch, `2` could not tell.
+- Supported now: OpenVLA and OpenVLA-OFT (and forks that keep their file layout). Not yet: OpenPI, LeRobot.
+- It replays only plain array code (clip, concat, where, sign, arithmetic and the OpenVLA gripper
+  helpers). Anything else, for example `tf.py_function`, stops with "could not replay" and exit
+  code 2 rather than guessing.
+
 ## What it catches that a training run will not tell you
 
 | Check | What it catches | Severity |

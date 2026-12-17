@@ -9,6 +9,8 @@
     lampic watch <folder> [--out DIR] [--beep] [--no-prompt] [--no-video] [--target ...]
     lampic watch --record [--out DIR] [--beep] -- <lerobot-record args...>
 
+    lampic setup-check <path-or-hf-id> --stack openvla --repo PATH --key DATASET_KEY [--env libero]
+
 Exit codes: 0 = gate passed / export succeeded, 1 = gate failed (quarantined episodes or
 dataset errors), 2 = could not read or write the input.
 """
@@ -105,6 +107,32 @@ def _check_args(args) -> dict:
 
     return {"target": args.target, "grippers": args.gripper,
             "norm_stats": load_norm_stats(args.norm_stats) if args.norm_stats else None}
+
+
+def _run_setup_check_cmd(args, log) -> int:
+    """0 = this setup handles the recording, 1 = mismatch, 2 = could not tell."""
+    from .setupcheck.check import check_openvla
+
+    args.no_video = True
+    args.full_video = False
+    if args.max_episodes is None and not args.episodes:
+        args.max_episodes = 20
+    try:
+        ds, _ = _load_source(args, log)
+        r = check_openvla(ds, args.repo, args.key, env=args.env, explicit_gripper=args.gripper)
+    except (FileNotFoundError, OSError, ValueError) as ex:
+        print(f"lampic setup-check: {ex}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"status": r.status, "lines": r.lines, "fixes": r.fixes, "data": r.data}, indent=2,
+                         default=float))
+    else:
+        print("\n".join(r.lines))
+        if r.fixes:
+            print("\nfix:")
+            for f in r.fixes:
+                print(f"  {f}")
+    return {"ok": 0, "mismatch": 1}.get(r.status, 2)
 
 
 def _run_audit_cmd(args, log) -> int:
@@ -390,6 +418,22 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="override a threshold")
     w.add_argument("--quiet", action="store_true")
 
+    sc = sub.add_parser("setup-check", help="will this recording train correctly with this exact training setup? "
+                                            "Replays your training and eval code's gripper handling on the recording")
+    sc.add_argument("source")
+    sc.add_argument("--stack", choices=["openvla"], default="openvla", help="training stack (only openvla for now)")
+    sc.add_argument("--repo", required=True, help="your checkout of the training code (e.g. a clone of openvla)")
+    sc.add_argument("--key", required=True, help="the dataset key your training config uses, e.g. libero_10_no_noops")
+    sc.add_argument("--env", choices=["libero"], help="also check the eval script for this env (what the robot gets)")
+    sc.add_argument("--episodes", help="e.g. 0-49,60")
+    sc.add_argument("--max-episodes", type=int, help="episodes to read (default 20)")
+    sc.add_argument("--gripper", action="append", default=None, metavar="NAME",
+                    help="state joint name (or index) that is a gripper, if not named so")
+    sc.add_argument("--revision", help="Hugging Face dataset revision")
+    sc.add_argument("--cache-dir", help="where Hugging Face downloads go (default ~/.cache/lampic)")
+    sc.add_argument("--json", action="store_true", help="print the result as JSON")
+    sc.add_argument("--quiet", action="store_true")
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     record_args: list[str] = []
     if raw_argv[:1] == ["watch"] and "--" in raw_argv:
@@ -403,6 +447,11 @@ def main(argv: list[str] | None = None) -> int:
     log = (lambda *x: None) if args.quiet else (lambda *x: print(*x, file=sys.stderr, flush=True))
     if args.cmd == "audit":
         return _run_audit_cmd(args, log)
+    if args.cmd == "setup-check":
+        for k in ("state_topic", "action_topic", "fps"):
+            setattr(args, k, None)
+        args.mcap_time = "log"
+        return _run_setup_check_cmd(args, log)
     return _run_export_cmd(args, log)
 
 
