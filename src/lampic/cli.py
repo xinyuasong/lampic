@@ -241,42 +241,7 @@ def _ask_closes(name: str, lo: float, hi: float) -> float | None:
     return None
 
 
-def _run_setup_check_cmd(args, log) -> int:
-    """0 = this setup handles the recording, 1 = mismatch, 2 = could not tell."""
-    from .setupcheck.check import check_openvla, open_openvla
-
-    args.no_video = True
-    args.full_video = False
-    # a clean first screen: no Hugging Face download bars or sign-in nags
-    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-    try:
-        from huggingface_hub.utils import logging as hf_logging
-
-        hf_logging.set_verbosity_error()
-    except Exception:
-        pass
-    if args.max_episodes is None and not args.episodes:
-        args.max_episodes = 20
-    detected: list[str] = []
-    try:  # the checkout and the key first: no download for a typo
-        args.repo, args.key, args.env = _detect_setup(args, detected)
-        open_openvla(args.repo, args.key, args.env)
-        _check_hf_exists(args.source, args.revision)
-    except KeyError as ex:
-        _err(f"lampic setup-check: {ex.args[0]}")
-        return 2
-    except (FileNotFoundError, OSError, ValueError, SyntaxError) as ex:
-        _err(f"lampic setup-check: {ex}")
-        return 2
-    if detected and not args.json:
-        print("\n".join(detected), flush=True)
-    try:
-        ds, _ = _load_source(args, log)
-        r = check_openvla(ds, args.repo, args.key, env=args.env, explicit_gripper=args.gripper,
-                          closes_at=args.closes_at, ask=_ask_closes if _interactive(args) else None)
-    except (FileNotFoundError, OSError, ValueError) as ex:
-        _err(f"lampic setup-check: {ex}")
-        return 2
+def _emit_setup_result(r, args, detected: list[str]) -> int:
     if r.status == "unknown" and not (r.lines and r.lines[-1].startswith("verdict")):
         r.lines.append("verdict    CANNOT TELL: lampic stopped before it could judge (please report this)")
     if args.json:
@@ -301,6 +266,73 @@ def _run_setup_check_cmd(args, log) -> int:
     if getattr(args, "strict", False) and r.status == "ok" and r.warnings:
         return 1
     return {"ok": 0, "mismatch": 1}.get(r.status, 2)
+
+
+def _run_setup_check_cmd(args, log) -> int:
+    """0 = this setup handles the recording, 1 = mismatch, 2 = could not tell."""
+    from .setupcheck.check import check_openvla, open_openvla
+
+    # a clean first screen: no Hugging Face download bars or sign-in nags
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    try:
+        from huggingface_hub.utils import logging as hf_logging
+
+        hf_logging.set_verbosity_error()
+    except Exception:
+        pass
+
+    if args.stack == "lerobot":
+        from .setupcheck.lerobot import check_lerobot, parse_rename_map
+
+        if not args.policy:
+            _err("lampic setup-check: --policy is required with --stack lerobot")
+            return 2
+        if args.eval_prompt is not None and args.eval_dataset is not None:
+            _err("lampic setup-check: pass either --eval-prompt or --eval-dataset, not both")
+            return 2
+        try:
+            rmap = parse_rename_map(args.rename_map)
+            r = check_lerobot(
+                args.source,
+                args.policy,
+                rename_map=rmap,
+                eval_prompt=args.eval_prompt,
+                eval_dataset=args.eval_dataset,
+                revision=args.revision,
+                n_episodes=args.max_episodes or 6,
+            )
+        except ModuleNotFoundError:
+            raise
+        except (FileNotFoundError, OSError, ValueError, KeyError) as ex:
+            _err(f"lampic setup-check: {ex}")
+            return 2
+        return _emit_setup_result(r, args, [])
+
+    args.no_video = True
+    args.full_video = False
+    if args.max_episodes is None and not args.episodes:
+        args.max_episodes = 20
+    detected: list[str] = []
+    try:  # the checkout and the key first: no download for a typo
+        args.repo, args.key, args.env = _detect_setup(args, detected)
+        open_openvla(args.repo, args.key, args.env)
+        _check_hf_exists(args.source, args.revision)
+    except KeyError as ex:
+        _err(f"lampic setup-check: {ex.args[0]}")
+        return 2
+    except (FileNotFoundError, OSError, ValueError, SyntaxError) as ex:
+        _err(f"lampic setup-check: {ex}")
+        return 2
+    if detected and not args.json:
+        print("\n".join(detected), flush=True)
+    try:
+        ds, _ = _load_source(args, log)
+        r = check_openvla(ds, args.repo, args.key, env=args.env, explicit_gripper=args.gripper,
+                          closes_at=args.closes_at, ask=_ask_closes if _interactive(args) else None)
+    except (FileNotFoundError, OSError, ValueError) as ex:
+        _err(f"lampic setup-check: {ex}")
+        return 2
+    return _emit_setup_result(r, args, detected)
 
 
 def _have_video() -> bool:
@@ -725,7 +757,15 @@ def _main(argv: list[str] | None = None) -> int:
     sc = sub.add_parser("setup-check", help="will this recording train correctly with this exact training setup? "
                                             "Replays your training and eval code's gripper handling on the recording")
     sc.add_argument("source")
-    sc.add_argument("--stack", choices=["openvla"], default="openvla", help="training stack (only openvla for now)")
+    sc.add_argument("--stack", choices=["openvla", "lerobot"], default="openvla",
+                    help="training stack (openvla or lerobot)")
+    sc.add_argument("--policy", help="LeRobot policy checkpoint (Hugging Face model id or local folder)")
+    sc.add_argument("--rename-map", "--rename_map", dest="rename_map", metavar="JSON",
+                    help="LeRobot observation rename map as JSON string or path to JSON file")
+    sc.add_argument("--eval-prompt", metavar="TEXT",
+                    help="LeRobot eval task prompt to check against training tasks")
+    sc.add_argument("--eval-dataset", metavar="ID",
+                    help="LeRobot eval dataset (HF id or local folder) whose tasks to check against training tasks")
     sc.add_argument("--repo", help="your checkout of the training code (default: the one you are in)")
     sc.add_argument("--key", help="the dataset key your training config uses, e.g. libero_10_no_noops "
                                   "(default: read from the dataset name)")

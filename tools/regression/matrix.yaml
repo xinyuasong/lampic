@@ -462,3 +462,69 @@ rows:
     command: ["audit", "lerobot/droid_1.0.1", "--max-episodes", "3", "--no-video"]
     expected_exit: null
     expected_finding_codes: ["schema.orphan_data_files"]
+
+  # WP-T: LeRobot train-vs-eval check (lerobot/smolvla_robocasa + lerobot/robocasa_target_human_unified)
+  - id: wpT-robocasa-own-map
+    group: wpT
+    cwd: empty
+    stdin: none
+    requires_video: true
+    command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK:"
+
+  - id: wpT-robocasa-right-wrist-swapped
+    group: wpT
+    cwd: empty
+    stdin: none
+    requires_video: true
+    command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa", "--rename-map", "{\"observation.images.robot0_agentview_left\":\"observation.images.camera1\",\"observation.images.robot0_eye_in_hand\":\"observation.images.camera2\",\"observation.images.robot0_agentview_right\":\"observation.images.camera3\"}"]
+    expected_exit: 1
+    expected_verdict_prefix: "CAMERAS SWAPPED"
+    expected_contains: ["camera2", "camera3", "--rename_map"]
+
+  - id: wpT-robocasa-left-right-swapped
+    group: wpT
+    cwd: empty
+    stdin: none
+    requires_video: true
+    command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa", "--rename-map", "{\"observation.images.robot0_agentview_right\":\"observation.images.camera1\",\"observation.images.robot0_agentview_left\":\"observation.images.camera2\",\"observation.images.robot0_eye_in_hand\":\"observation.images.camera3\"}"]
+    expected_exit: 1
+    expected_verdict_prefix: "CAMERAS SWAPPED"
+    expected_contains: ["camera1", "camera2", "--rename_map"]
+
+  - id: wpT-robocasa-eval-prompt-mismatch
+    group: wpT
+    cwd: empty
+    stdin: none
+    requires_video: true
+    command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa", "--eval-prompt", "open the right drawer"]
+    expected_exit: 1
+    expected_verdict_prefix: "TASK TEXT MISMATCH"
+    expected_contains: ["OpenDrawer", "--eval-prompt"]
+
+  - id: wpT-robocasa-eval-prompt-ok
+    group: wpT
+    cwd: empty
+    stdin: none
+    requires_video: true
+    command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa", "--eval-prompt", "OpenDrawer"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK:"
+
+  - id: wpT-robocasa-missing-inputs
+    group: wpT
+    cwd: empty
+    stdin: none
+    command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa", "--rename-map", "{}"]
+    expected_exit: 1
+    expected_verdict_prefix: "INPUT MISMATCH"
+
+  - id: wpT-robocasa-unreadable-eval-dataset
+    group: wpT
+    cwd: empty
+    stdin: none
+    requires_video: true
+    command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa", "--eval-dataset", "lerobot/this-dataset-does-not-exist-99999"]
+    expected_exit: 2
+    expected_verdict_prefix: "CANNOT TELL:"
