@@ -1,0 +1,434 @@
+# Regression matrix for Lampic (sections 4a, 4b, 4c of the build brief).
+# Each entry is executed by tools/regression/run.py.
+
+rows:
+  # =========================================================================
+  # 4a. Setup-check: the 23 known runs (explicit --key)
+  # =========================================================================
+  - id: 4a-01
+    group: 4a
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "openvla/modified_libero_rlds", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-02
+    group: 4a
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "openvla/modified_libero_rlds/libero_10_no_noops", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-03
+    group: 4a
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-04
+    group: 4a
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot", "--key", "libero_spatial_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+
+  - id: 4a-05
+    group: 4a
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3", "--key", "libero_10_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+
+  - id: 4a-06
+    group: 4a
+    cwd: openvla-oft
+    stdin: none
+    command: ["setup-check", "openvla/modified_libero_rlds", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-07
+    group: 4a
+    cwd: openvla-oft
+    stdin: none
+    command: ["setup-check", "openvla/modified_libero_rlds/libero_10_no_noops", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-08
+    group: 4a
+    cwd: openvla-oft
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-09
+    group: 4a
+    cwd: openvla-oft
+    stdin: none
+    command: ["setup-check", "IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot", "--key", "libero_spatial_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+
+  - id: 4a-10
+    group: 4a
+    cwd: openvla-oft
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3", "--key", "libero_10_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+
+  - id: 4a-11
+    group: 4a
+    cwd: openvla-mini
+    stdin: none
+    command: ["setup-check", "openvla/modified_libero_rlds", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-12
+    group: 4a
+    cwd: openvla-mini
+    stdin: none
+    command: ["setup-check", "openvla/modified_libero_rlds/libero_10_no_noops", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-13
+    group: 4a
+    cwd: openvla-mini
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-14
+    group: 4a
+    cwd: openvla-mini
+    stdin: none
+    command: ["setup-check", "IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot", "--key", "libero_spatial_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+
+  - id: 4a-15
+    group: 4a
+    cwd: openvla-mini
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3", "--key", "libero_10_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+
+  - id: 4a-16
+    group: 4a
+    cwd: brk/a
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_contains: ["transforms.py:830", "put the flip back"]
+
+  - id: 4a-17
+    group: 4a
+    cwd: brk/b
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4a-18
+    group: 4a
+    cwd: brk/c
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED at deploy"
+    expected_contains: ["run_libero_eval.py:226"]
+
+  - id: 4a-19
+    group: 4a
+    cwd: brk/e
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER LOST"
+
+  - id: 4a-20
+    group: 4a
+    cwd: empty
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--repo", "/nonexistent/lampic/path", "--key", "libero_10_no_noops"]
+    expected_exit: 2
+    expected_contains: ["--repo path does not exist"]
+
+  - id: 4a-21
+    group: 4a
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_renamed_custom"]
+    expected_exit: 2
+    expected_contains: ["is not in OXE_STANDARDIZATION_TRANSFORMS"]
+
+  - id: 4a-22
+    group: 4a
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "lerobot/pusht", "--key", "libero_10_no_noops"]
+    expected_exit: 2
+    expected_verdict_prefix: "CANNOT TELL"
+
+  - id: 4a-23
+    group: 4a
+    cwd: openvla-oft-so100
+    stdin: none
+    command: ["setup-check", "Ryosei2/0619_green50", "--key", "my_so100_dataset"]
+    expected_exit: 2
+    expected_verdict_prefix: "CANNOT TELL: the direction is right, but the gripper is outside OpenVLA's range"
+
+  # =========================================================================
+  # 4b. Setup-check: short commands from inside a checkout (no --repo/--key)
+  # =========================================================================
+  - id: 4b-cosmos-openvla
+    group: 4b
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_contains: ["libero_10_no_noops"]
+
+  - id: 4b-cosmos-oft
+    group: 4b
+    cwd: openvla-oft
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_contains: ["libero_10_no_noops"]
+
+  - id: 4b-cosmos-mini
+    group: 4b
+    cwd: openvla-mini
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_contains: ["libero_10_no_noops"]
+
+  - id: 4b-ipec-openvla
+    group: 4b
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_contains: ["libero_spatial_no_noops"]
+
+  - id: 4b-ipec-oft
+    group: 4b
+    cwd: openvla-oft
+    stdin: none
+    command: ["setup-check", "IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_contains: ["libero_spatial_no_noops"]
+
+  - id: 4b-ipec-mini
+    group: 4b
+    cwd: openvla-mini
+    stdin: none
+    command: ["setup-check", "IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_contains: ["libero_spatial_no_noops"]
+
+  - id: 4b-pi-nontty-openvla
+    group: 4b
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero"]
+    expected_exit: 2
+    expected_contains: ["libero_10_no_noops", "libero_spatial_no_noops"]
+
+  - id: 4b-pi-nontty-oft
+    group: 4b
+    cwd: openvla-oft
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero"]
+    expected_exit: 2
+    expected_contains: ["libero_10_no_noops", "libero_spatial_no_noops"]
+
+  - id: 4b-pi-nontty-mini
+    group: 4b
+    cwd: openvla-mini
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero"]
+    expected_exit: 2
+    expected_contains: ["libero_10_no_noops", "libero_spatial_no_noops"]
+
+  - id: 4b-pi-tty-openvla
+    group: 4b
+    cwd: openvla
+    stdin: "tty:1"
+    command: ["setup-check", "physical-intelligence/libero"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4b-pi-tty-oft
+    group: 4b
+    cwd: openvla-oft
+    stdin: "tty:1"
+    command: ["setup-check", "physical-intelligence/libero"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4b-pi-tty-mini
+    group: 4b
+    cwd: openvla-mini
+    stdin: "tty:1"
+    command: ["setup-check", "physical-intelligence/libero"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4b-rlds-obj-nontty-openvla
+    group: 4b
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "openvla/modified_libero_rlds/libero_object_no_noops"]
+    expected_exit: 2
+    expected_verdict_prefix: "CANNOT TELL"
+    expected_contains: ["12 vs 7"]
+
+  - id: 4b-rlds-obj-nontty-oft
+    group: 4b
+    cwd: openvla-oft
+    stdin: none
+    command: ["setup-check", "openvla/modified_libero_rlds/libero_object_no_noops"]
+    expected_exit: 2
+    expected_verdict_prefix: "CANNOT TELL"
+    expected_contains: ["12 vs 7"]
+
+  - id: 4b-rlds-obj-nontty-mini
+    group: 4b
+    cwd: openvla-mini
+    stdin: none
+    command: ["setup-check", "openvla/modified_libero_rlds/libero_object_no_noops"]
+    expected_exit: 2
+    expected_verdict_prefix: "CANNOT TELL"
+    expected_contains: ["12 vs 7"]
+
+  - id: 4b-rlds-obj-tty-yes
+    group: 4b
+    cwd: openvla
+    stdin: "tty:y"
+    command: ["setup-check", "openvla/modified_libero_rlds/libero_object_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+
+  - id: 4b-rlds-obj-tty-no
+    group: 4b
+    cwd: openvla
+    stdin: "tty:n"
+    command: ["setup-check", "openvla/modified_libero_rlds/libero_object_no_noops"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+
+  - id: 4b-empty-folder
+    group: 4b
+    cwd: empty
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3"]
+    expected_exit: 2
+    expected_contains: ["run this inside your OpenVLA checkout", "or pass --repo PATH"]
+
+  - id: 4b-typo-dataset
+    group: 4b
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmoss_TYPO"]
+    expected_exit: 2
+    expected_contains: ["no Hugging Face dataset named"]
+
+  # =========================================================================
+  # 4c. Audit rows
+  # =========================================================================
+  - id: 4c-stacking-novideo
+    group: 4c
+    cwd: empty
+    stdin: none
+    command: ["audit", "lerobot/svla_so100_stacking", "--no-video"]
+    expected_exit: 1
+    expected_keep_out: [20, 37, 38, 39, 55]
+
+  - id: 4c-stacking-video
+    group: 4c
+    cwd: empty
+    stdin: none
+    requires_video: true
+    command: ["audit", "lerobot/svla_so100_stacking"]
+    expected_exit: 1
+    expected_keep_out: [20, 37, 38, 39, 55]
+
+  - id: 4c-sorting-novideo
+    group: 4c
+    cwd: empty
+    stdin: none
+    command: ["audit", "lerobot/svla_so100_sorting", "--no-video"]
+    expected_exit: 1
+    expected_keep_out: [8, 23]
+
+  - id: 4c-pickplace-novideo
+    group: 4c
+    cwd: empty
+    stdin: none
+    command: ["audit", "lerobot/svla_so101_pickplace", "--no-video"]
+    expected_exit: 0
+    expected_verdict_prefix: "PASS"
+    expected_keep_out: []
+
+  - id: 4c-empty-episode-range
+    group: 4c
+    cwd: empty
+    stdin: none
+    command: ["audit", "lerobot/svla_so101_pickplace", "--episodes", "900-950", "--no-video"]
+    expected_exit: 2
+    expected_contains: ["nothing was checked"]
+
+  - id: 4c-libero10-quat
+    group: 4c
+    cwd: empty
+    stdin: none
+    command: ["audit", "lerobot/libero_10", "--no-video"]
+    expected_exit: null
+    expected_finding_codes: ["schema.not_quaternion"]
+
+  - id: 4c-folding-dead-joint
+    group: 4c
+    cwd: empty
+    stdin: none
+    command: ["audit", "lerobot/high_quality_folding", "--episodes", "669-672", "--no-video"]
+    expected_exit: 1
+    expected_keep_out: [669, 670, 671, 672]
+
+  - id: 4c-unitreeh1-video-eof
+    group: 4c
+    cwd: empty
+    stdin: none
+    requires_video: true
+    command: ["audit", "lerobot/unitreeh1_fold_clothes", "--episodes", "37"]
+    expected_exit: 1
+    expected_keep_out: [37]
+
+  - id: 4c-droid-orphan
+    group: 4c
+    cwd: empty
+    stdin: none
+    command: ["audit", "lerobot/droid_1.0.1", "--max-episodes", "3", "--no-video"]
+    expected_exit: null
+    expected_finding_codes: ["schema.orphan_data_files"]
