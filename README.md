@@ -1,6 +1,20 @@
 # lampic
 
-A pre-training data-quality gate for robot learning datasets. Point it at a LeRobot dataset
+Will this robot dataset train correctly with your exact training setup? Run this inside your
+OpenVLA or OpenVLA-OFT checkout:
+
+```bash
+pip install lampic
+lampic setup-check lerobot/LIBERO_10-Cosmos3
+```
+
+It finds your training code, the dataset key and the eval script on its own and prints what it
+found. Then it replays your code's gripper handling on the recording and says OK, or names the line
+to change. No GPU, no TensorFlow, no training run. Exit codes: `0` OK, `1` mismatch, `2` could not tell.
+
+## Audit a whole dataset (`lampic audit`)
+
+`lampic audit` is a pre-training data-quality gate for robot learning datasets. Point it at a LeRobot dataset
 (local folder or Hugging Face id), a folder of MCAP teleop recordings, HDF5 episodes
 (ALOHA / robomimic style), an RLDS / Open X-Embodiment TFRecord dataset (no TensorFlow needed),
 or a Zarr replay buffer (Diffusion Policy / UMI). It checks every episode, exits non-zero if any episode should not
@@ -10,14 +24,14 @@ go into training, and writes:
 - `autopsy.html`: a single-file report with the evidence (joint plots, frame thumbnails, lag chart)
 
 ```bash
-pip install lampic
+pip install "lampic[all]"                                      # video, MCAP, HDF5 and Zarr readers
 lampic audit lerobot/svla_so101_pickplace --out report/
 lampic audit ./my_dataset --target openvla                    # check gripper convention against the model you will train
 lampic audit ./my_dataset --norm-stats norm_stats.json        # check OpenPI norm stats against the data
 lampic audit ./bags/ --action-topic /leader/joint_states      # MCAP, one file per episode
 lampic audit ./hdf5_episodes/ --fps 50                        # HDF5, one file per episode
 lampic audit gs://gresearch/robotics/droid_100/1.0.0 --max-episodes 20   # RLDS, only the shards needed
-lampic audit ./pusht_cchi_v7_replay.zarr --fps 10             # Zarr replay buffer (pip install "lampic[zarr]")
+lampic audit ./pusht_cchi_v7_replay.zarr --fps 10             # Zarr replay buffer
 lampic audit https://real.stanford.edu/umi/data/zarr_datasets/cup_in_the_wild.zarr.zip --max-episodes 8  # 18 GB zip: fetches only the pose arrays it needs
 lampic audit lerobot/svla_so100_stacking --detect            # also name what moved in the picture (person, ...)
 lampic audit ./my_dataset --no-video --json > result.json     # print the quarantine document for CI scripts
@@ -47,9 +61,31 @@ and line to change. No training run, no GPU, no TensorFlow.
 
 ```bash
 git clone https://github.com/openvla/openvla.git    # or openvla-oft, or your own fork with your changes
-lampic setup-check lerobot/LIBERO_10-Cosmos3 --repo ./openvla --key libero_10_no_noops --env libero
+cd openvla
+lampic setup-check lerobot/LIBERO_10-Cosmos3
 ```
 
+```
+detected   training code: /home/you/openvla
+detected   dataset key: libero_10_no_noops (from the dataset name)
+detected   eval env: libero (its eval script is in the checkout)
+loaded 20 episodes (lerobot v3.0, 20 fps) in 3.4 s
+
+GRIPPER FLIPPED: the model learns it backwards and the robot opens when the demonstrator closed
+
+fix:
+  prismatic/vla/datasets/rlds/oxe/transforms.py:830: the model would learn the gripper backwards (closing taught as 1; OpenVLA's convention is 0 = close). The recording is fine: the transform's own note ('# gripper action is in -1 (open)...1 (close) --> clip to 0...1, flip --> +1 = open, 0 = close') expects the other convention. Train it under a key whose transform passes this gripper through instead of flipping it
+  end to end the robot opens when the demonstrator closed: fix the train transform above
+
+how lampic got there:
+  setup      OpenVLA, dataset key 'libero_10_no_noops': prismatic/vla/datasets/rlds/oxe/transforms.py:921 -> libero_dataset_transform (line 827)
+  recording  the gripper command 'gripper_0' closes at 0 and opens at 1 (read from 15 grasps where the fingers stop on the object)
+  train      line 830: gripper_action = invert_gripper_actions(tf.clip_by_value(gripper_action, 0, 1))
+             -> the model is taught 1 while the demonstrator closes, 0 while open
+  model      pretrained OpenVLA uses 0 = close, 1 = open (openvla prismatic/vla/datasets/rlds/utils/data_utils.py rel2abs_gripper_actions: '0 = closed; 1 = open')
+  deploy     experiments/robot/libero/run_libero_eval.py:220 action = normalize_gripper_action(action, binarize=True); experiments/robot/libero/run_libero_eval.py:225 action = invert_gripper_action(action)
+             -> when the demonstrator closed, the robot is sent -1; when open, 1. The libero env closes at 1 (openvla experiments/robot/robot_utils.py invert_gripper_action: '-1 = open, +1 = close')
+  frames     the robot gets the demonstrator's open/close on 0% (token head) of 5,444 frames where the demonstrator's gripper is clearly open or closed
 ```
 setup      OpenVLA, dataset key 'libero_10_no_noops': prismatic/vla/datasets/rlds/oxe/transforms.py:921 -> libero_dataset_transform (line 827)
 recording  the gripper command 'gripper_0' closes at 0 and opens at 1 (read from 15 grasps where the fingers stop on the object)
@@ -70,13 +106,15 @@ The same command on `physical-intelligence/libero` (the same LIBERO demonstratio
 -1 = open, +1 = close) passes. Which way a recording closes is read from the physics: the fingers
 stop on the object while the command keeps squeezing.
 
-- `--key` is the dataset name your training config uses (an entry of `OXE_STANDARDIZATION_TRANSFORMS`).
-- `--env libero` also checks the eval script's deploy lines. Leave it out to check training only.
+- What it detects, it prints as `detected`. Override any of it: `--repo PATH` (the checkout), `--key`
+  (the dataset name your training config uses, an entry of `OXE_STANDARDIZATION_TRANSFORMS`; when the
+  dataset name fits several, it lists them and asks), `--env libero` (also check the eval script's
+  deploy lines; picked when that script is in the checkout).
 - `--json` prints the result for scripts. Exit codes: `0` OK, `1` mismatch, `2` could not tell.
 - Which way the recording closes is read from grasps where the fingers stop on the object. When the
-  data can't show it (big objects the fingers never close far on, as in LIBERO-Object), it says so;
-  pass `--closes-at VALUE` (the command value that closes the gripper, e.g. `1` for LIBERO RLDS) and
-  the output says the convention was stated, not measured.
+  data can't show it (big objects the fingers never close far on, as in LIBERO-Object), it asks one
+  yes/no question (or pass `--closes-at VALUE`, e.g. `1` for LIBERO RLDS), and the output says the
+  convention was stated, not measured.
 - The recording can be a LeRobot dataset, a local RLDS folder, or RLDS kept on Hugging Face
   (`openvla/modified_libero_rlds`: `--key` picks the dataset folder). Only the first few shards are downloaded.
 - If the gripper reaches training outside 0..1, it reads your config's `action_normalization_mask` and
@@ -162,7 +200,7 @@ that each is found in the right episode and that clean episodes are not quaranti
 
 `lampic watch` checks teleop episodes as they are recorded so bad takes (frozen cameras,
 stuck encoders, flipped grippers, long idle stretches, or camera-to-joint desync) are caught
-on the spot instead of after a shift ends.
+on the spot instead of after a shift ends. It needs the live extras: `pip install "lampic[live]"`.
 
 It runs in two modes:
 

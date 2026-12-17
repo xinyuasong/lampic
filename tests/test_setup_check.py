@@ -283,3 +283,43 @@ def test_closes_at_when_grasps_cant_show_it(libero_like, tmp_path):
     assert r.status == "ok" and "you said it closes at 1" in r.lines[1], r.lines
     r = check_openvla(ds, repo, "libero_10_no_noops", env="libero", closes_at=-1)
     assert r.status == "mismatch"
+
+
+def test_match_keys_from_dataset_names():
+    from lampic.setupcheck.detect import match_keys
+
+    keys = ["libero_spatial_no_noops", "libero_object_no_noops", "libero_goal_no_noops", "libero_10_no_noops",
+            "libero_90", "bridge_orig", "fractal20220817_data"]
+    assert match_keys("IPEC-COMMUNITY/libero_10_no_noops_1.0.0_lerobot", keys) == ("libero_10_no_noops", [])
+    assert match_keys("openvla/modified_libero_rlds/libero_object_no_noops", keys)[0] == "libero_object_no_noops"
+    assert match_keys("lerobot/LIBERO_10-Cosmos3", keys) == ("libero_10_no_noops", [])
+    key, choices = match_keys("physical-intelligence/libero", keys)
+    assert key is None and "libero_10_no_noops" in choices and "bridge_orig" not in choices
+    assert match_keys("someone/pick_cube", keys) == (None, [])
+
+
+def test_cli_detects_repo_key_env_from_inside_checkout(tmp_path, monkeypatch):
+    repo = fake_openvla(tmp_path / "openvla")
+    monkeypatch.chdir(os.path.join(repo, "prismatic"))
+    from lampic.cli import _detect_setup
+    import argparse
+
+    args = argparse.Namespace(repo=None, key=None, env=None, source="lerobot/LIBERO_10-Cosmos3", json=True)
+    detected = []
+    r, k, e = _detect_setup(args, detected)
+    assert (r, k, e) == (repo, "libero_10_no_noops", "libero")
+    assert all(d.startswith("detected   ") for d in detected) and len(detected) == 3
+    args = argparse.Namespace(repo=None, key=None, env=None, source="physical-intelligence/libero", json=True)
+    with pytest.raises(ValueError, match="pass --key: one of"):
+        _detect_setup(args, [])
+
+
+def test_ask_when_grasps_cant_show_it(libero_like, tmp_path):
+    import copy
+    ds = copy.deepcopy(libero_like)
+    for e in ds.episodes:
+        e.state[:, -1] = 0.0
+    asked = []
+    r = check_openvla(ds, fake_openvla(tmp_path), "libero_10_no_noops", env="libero",
+                      ask=lambda name, lo, hi: asked.append((lo, hi)) or hi)
+    assert asked and r.status == "ok" and "you said it closes at 0.891" in r.lines[1], r.lines

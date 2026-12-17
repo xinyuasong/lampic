@@ -61,7 +61,9 @@ def _note_convention(note: str) -> bool | None:
 
 
 def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
-                  explicit_gripper: list[str] | None = None, closes_at: float | None = None) -> SetupResult:
+                  explicit_gripper: list[str] | None = None, closes_at: float | None = None,
+                  ask=None) -> SetupResult:
+    """ASK(name, lo, hi) -> the closing value or None: asked once when the grasps can't show it."""
     r = SetupResult("unknown")
     try:
         ov = open_openvla(repo, key, env)
@@ -79,16 +81,18 @@ def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
     measured = g is not None and bool(g["closing"])
     why = ("no gripper joint found" if g is None else
            f"not enough clear grasps ({g['up']} vs {g['down']} votes)" if not g["closing"] else "")
-    if not measured and closes_at is None:
-        r.lines.append(f"recording  cannot tell which way this recording closes the gripper: {why}. If you know "
-                       f"which command value closes it, pass --closes-at VALUE")
-        return r
     if g is not None:
         lo, hi, name = g["lo"], g["hi"], g["action_name"]
     else:
-        a = np.concatenate([e.action[:, last] for e in eps])
+        a = np.concatenate([e.action[:, last] for e in eps]) if eps else np.zeros(1)
         lo, hi = float(np.nanmin(a)), float(np.nanmax(a))
         name = (eps[0].names.get("action") or [f"action[{last}]"] * (last + 1))[last] if eps else "?"
+    if not measured and closes_at is None and ask is not None and eps and hi > lo:
+        closes_at = ask(name, lo, hi)
+    if not measured and closes_at is None:
+        r.lines.append(f"recording  cannot tell which way this recording closes the gripper: {why}. If you know "
+                       f"which command value closes it, run it in a terminal to be asked, or pass --closes-at VALUE")
+        return r
     mid = (lo + hi) / 2
     if closes_at is not None:
         closing = 1 if closes_at >= mid else -1
@@ -196,8 +200,13 @@ def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
             why = (f" This recording follows the transform's own note ({note!r}), so the code under the note no "
                    f"longer does what it says: put the flip back (invert_gripper_actions(...) gives 1 - x)")
         elif note and follows is not None:
-            why = (f" The recording is fine: the transform's own note ({note!r}) expects the other convention. "
-                   f"Train it under a key whose transform passes this gripper through instead of flipping it")
+            last_text = steps[-1].text if steps else ""
+            m = re.match(r"^(\w+)\s*=\s*invert_gripper_actions\((.*)\)$", last_text.strip())
+            edit = (f" For this recording, line {where} becomes: `{m.group(1)} = {m.group(2)}`" if m else "")
+            why = (f" The recording is fine: the transform's own note ({note!r}) expects the other convention."
+                   + (edit + f". {reg.func} serves other keys too, so if you also train on recordings in the "
+                      f"note's convention, make the change in a copy of it registered under a new key"
+                      if edit else " Train it under a key whose transform passes this gripper through"))
         else:
             why = (" Flip it there: invert_gripper_actions(...) gives 1 - x"
                    + (f". The transform's own note says: {note!r}" if note else ""))

@@ -11,7 +11,18 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import video_decode as vd
+
+
+class _LazyVideo:
+    """video_decode needs OpenCV (the "video" extra); import it only when a camera is decoded."""
+
+    def __getattr__(self, name):
+        from . import video_decode
+
+        return getattr(video_decode, name)
+
+
+vd = _LazyVideo()
 from .checks import gripper, integrity, kinematics, norm, split, stats, sync
 from .checks import video as video_checks
 from .checks._util import _runs

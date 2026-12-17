@@ -85,9 +85,12 @@ def _load_source(args, log):
 
     t0 = time.time()
     eps = _parse_episodes(args.episodes)
-    path = resolve(args.source, cache_dir=args.cache_dir, revision=args.revision,
-                   episodes=eps, max_episodes=args.max_episodes, video=not args.no_video,
-                   hint=getattr(args, "key", None))
+    try:
+        path = resolve(args.source, cache_dir=args.cache_dir, revision=args.revision,
+                       episodes=eps, max_episodes=args.max_episodes, video=not args.no_video,
+                       hint=getattr(args, "key", None))
+    except Exception as e:
+        raise _plain_hf_error(e, args.source) from e
     ds = load(
         path,
         episodes=eps,
@@ -102,6 +105,25 @@ def _load_source(args, log):
     return ds, eps
 
 
+def _plain_hf_error(e: Exception, source: str) -> Exception:
+    """Hugging Face errors in plain words (an unknown id comes back as 'Invalid username or password')."""
+    try:
+        from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError
+    except Exception:
+        return e
+    if isinstance(e, GatedRepoError):
+        return FileNotFoundError(f"{source} is gated on Hugging Face: accept its terms on the dataset page, "
+                                 f"then run `hf auth login` and try again")
+    if isinstance(e, RepositoryNotFoundError):
+        return FileNotFoundError(f"no Hugging Face dataset named {source} (check the spelling; if it is private, "
+                                 f"run `hf auth login` first)")
+    code = getattr(getattr(e, "response", None), "status_code", None)
+    if isinstance(e, HfHubHTTPError) and code == 429 or "429" in str(e)[:200]:
+        return FileNotFoundError("Hugging Face is limiting downloads from this network. Sign in for a higher "
+                                 "limit (free): run `hf auth login`, then try again")
+    return e
+
+
 def _check_args(args) -> dict:
     """Options for the headline checks, passed to run_audit()."""
     from .checks.norm import load_norm_stats
@@ -110,15 +132,85 @@ def _check_args(args) -> dict:
             "norm_stats": load_norm_stats(args.norm_stats) if args.norm_stats else None}
 
 
+def _interactive(args) -> bool:
+    return not args.json and sys.stdin.isatty() and sys.stderr.isatty()
+
+
+def _detect_setup(args, detected: list[str]) -> tuple[str, str, str | None]:
+    """--repo, --key and --env when not given: from the current folder, the dataset name and the
+    eval scripts present. Each one found goes into DETECTED, printed before the result."""
+    from .setupcheck.detect import detect_env, find_repo, match_keys
+    from .setupcheck.openvla import OpenVLA
+
+    repo = args.repo
+    if repo is None:
+        repo = find_repo(os.getcwd())
+        if repo is None:
+            raise FileNotFoundError("run this inside your OpenVLA checkout (the folder with prismatic/), "
+                                    "or pass --repo PATH")
+        detected.append(f"detected   training code: {repo}")
+    key = args.key
+    if key is None:
+        if not os.path.isdir(repo):
+            raise FileNotFoundError(f"--repo path does not exist: {repo}")
+        keys = list(OpenVLA(repo).registry())
+        key, choices = match_keys(args.source, keys)
+        if key is None and choices and _interactive(args):
+            sys.stderr.write("Which dataset key does your training config use for this recording?\n")
+            for i, k in enumerate(choices, 1):
+                sys.stderr.write(f"  {i}. {k}\n")
+            sys.stderr.write("Number: ")
+            sys.stderr.flush()
+            ans = sys.stdin.readline().strip()
+            if ans.isdigit() and 1 <= int(ans) <= len(choices):
+                key = choices[int(ans) - 1]
+                detected.append(f"detected   dataset key: {key} (you picked it)")
+        if key is None:
+            hint = f": one of {', '.join(choices[:8])}" if choices else ""
+            raise ValueError(f"can't tell which dataset key {args.source} trains under; pass --key{hint}")
+        if not detected or not detected[-1].endswith("(you picked it)"):
+            detected.append(f"detected   dataset key: {key} (from the dataset name)")
+    env = args.env
+    if env is None and os.path.isdir(repo):
+        env = detect_env(repo, key)
+        detected.append(f"detected   eval env: {env} (its eval script is in the checkout)" if env else
+                        "detected   eval env: none found, so only the training side is checked")
+    return repo, key, env
+
+
+def _ask_closes(name: str, lo: float, hi: float) -> float | None:
+    def fmt(v):
+        return f"{v:g}"
+    sys.stderr.write(f"Lampic can't see which way this gripper closes from the grasps in the data.\n"
+                     f"In this recording, does gripper command '{name}' = {fmt(hi)} mean CLOSED? [y/n] ")
+    sys.stderr.flush()
+    ans = sys.stdin.readline().strip().lower()
+    if ans in ("y", "yes"):
+        return hi
+    if ans in ("n", "no"):
+        return lo
+    return None
+
+
 def _run_setup_check_cmd(args, log) -> int:
     """0 = this setup handles the recording, 1 = mismatch, 2 = could not tell."""
     from .setupcheck.check import check_openvla, open_openvla
 
     args.no_video = True
     args.full_video = False
+    # a clean first screen: no Hugging Face download bars or sign-in nags
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    try:
+        from huggingface_hub.utils import logging as hf_logging
+
+        hf_logging.set_verbosity_error()
+    except Exception:
+        pass
     if args.max_episodes is None and not args.episodes:
         args.max_episodes = 20
+    detected: list[str] = []
     try:  # the checkout and the key first: no download for a typo
+        args.repo, args.key, args.env = _detect_setup(args, detected)
         open_openvla(args.repo, args.key, args.env)
     except KeyError as ex:
         print(f"lampic setup-check: {ex.args[0]}", file=sys.stderr)
@@ -126,25 +218,40 @@ def _run_setup_check_cmd(args, log) -> int:
     except (FileNotFoundError, OSError, ValueError, SyntaxError) as ex:
         print(f"lampic setup-check: {ex}", file=sys.stderr)
         return 2
+    if detected and not args.json:
+        print("\n".join(detected))
     try:
         ds, _ = _load_source(args, log)
         r = check_openvla(ds, args.repo, args.key, env=args.env, explicit_gripper=args.gripper,
-                          closes_at=args.closes_at)
+                          closes_at=args.closes_at, ask=_ask_closes if _interactive(args) else None)
     except (FileNotFoundError, OSError, ValueError) as ex:
         print(f"lampic setup-check: {ex}", file=sys.stderr)
         return 2
     if r.status == "unknown" and not (r.lines and r.lines[-1].startswith("verdict")):
         r.lines.append("verdict    CANNOT TELL: see the line above")
     if args.json:
+        r.data["detected"] = detected
         print(json.dumps({"status": r.status, "lines": r.lines, "fixes": r.fixes, "data": r.data}, indent=2,
                          default=float))
-    else:
-        print("\n".join(r.lines))
+    else:  # the answer first, then what to change, then how lampic got there
+        verdict = next((ln for ln in reversed(r.lines) if ln.startswith("verdict")), None)
+        if verdict:
+            print("\n" + verdict[len("verdict"):].strip())
         if r.fixes:
             print("\nfix:")
             for f in r.fixes:
                 print(f"  {f}")
+        print("\nhow lampic got there:")
+        for ln in r.lines:
+            if ln is not verdict:
+                print(f"  {ln}")
     return {"ok": 0, "mismatch": 1}.get(r.status, 2)
+
+
+def _have_video() -> bool:
+    import importlib.util
+
+    return all(importlib.util.find_spec(m) is not None for m in ("cv2", "av"))
 
 
 def _run_audit_cmd(args, log) -> int:
@@ -159,9 +266,15 @@ def _run_audit_cmd(args, log) -> int:
                               "error": msg, "summary": {"passed": False}}))
         return 2
 
+    if not args.no_video and not _have_video():
+        # plain `pip install lampic`: run every non-camera check rather than stopping
+        args.no_video = True
+        print('lampic: camera checks skipped (they need: pip install "lampic[video]")', file=sys.stderr)
     try:
         th = apply_overrides(Thresholds(), args.set)
         ds, eps = _load_source(args, log)
+    except ModuleNotFoundError:
+        raise
     except Exception as e:
         if os.environ.get("LAMPIC_DEBUG"):
             traceback.print_exc()
@@ -177,6 +290,8 @@ def _run_audit_cmd(args, log) -> int:
                     f"First problem: {errs[0]}{more}")
     try:
         return _audit_and_report(args, log, ds, eps, th)
+    except ModuleNotFoundError:
+        raise
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return fail(f"audit crashed: {type(e).__name__}: {e}")
@@ -239,9 +354,15 @@ def _run_export_cmd(args, log) -> int:
     from .export import export_lerobot_v3
     from .report import quarantine
 
+    if not args.no_video and not _have_video():
+        # plain `pip install lampic`: run every non-camera check rather than stopping
+        args.no_video = True
+        print('lampic: camera checks skipped (they need: pip install "lampic[video]")', file=sys.stderr)
     try:
         th = apply_overrides(Thresholds(), args.set)
         ds, eps = _load_source(args, log)
+    except ModuleNotFoundError:
+        raise
     except Exception as e:
         print(f"lampic: cannot read {args.source}: {e}", file=sys.stderr)
         return 2
@@ -381,7 +502,32 @@ def _run_watch(args: argparse.Namespace) -> int:
     return rc
 
 
+EXTRA_FOR = {"cv2": "video", "av": "video", "h5py": "hdf5", "mcap": "mcap", "mcap_ros2": "mcap",
+             "rich": "live", "numcodecs": "zarr"}
+
+
+def _missing_extra(e: ModuleNotFoundError) -> str:
+    mod = (e.name or "").split(".")[0]
+    extra = EXTRA_FOR.get(mod)
+    if extra is None:
+        return f"lampic: missing Python package {mod!r}: pip install {mod}"
+    why = {"video": "reading camera video", "hdf5": "reading HDF5 files", "mcap": "reading MCAP files",
+           "live": "the live recording view", "zarr": "reading Zarr files"}[extra]
+    tip = " (or add --no-video to skip the camera checks)" if extra == "video" else ""
+    return f'lampic: {why} needs an optional part: pip install "lampic[{extra}]"{tip}'
+
+
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except ModuleNotFoundError as e:
+        if os.environ.get("LAMPIC_DEBUG"):
+            traceback.print_exc()
+        print(_missing_extra(e), file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="lampic", description="Pre-training data-quality gate for robot datasets.")
     p.add_argument("--version", action="version", version=f"lampic {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -434,8 +580,9 @@ def main(argv: list[str] | None = None) -> int:
                                             "Replays your training and eval code's gripper handling on the recording")
     sc.add_argument("source")
     sc.add_argument("--stack", choices=["openvla"], default="openvla", help="training stack (only openvla for now)")
-    sc.add_argument("--repo", required=True, help="your checkout of the training code (e.g. a clone of openvla)")
-    sc.add_argument("--key", required=True, help="the dataset key your training config uses, e.g. libero_10_no_noops")
+    sc.add_argument("--repo", help="your checkout of the training code (default: the one you are in)")
+    sc.add_argument("--key", help="the dataset key your training config uses, e.g. libero_10_no_noops "
+                                  "(default: read from the dataset name)")
     sc.add_argument("--env", choices=["libero"], help="also check the eval script for this env (what the robot gets)")
     sc.add_argument("--episodes", help="e.g. 0-49,60")
     sc.add_argument("--max-episodes", type=int, help="episodes to read (default 20)")
