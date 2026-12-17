@@ -39,8 +39,7 @@ def _libero_dataset(tmp_path) -> Dataset:
     return raw
 
 
-def test_wp01_off_center_threshold_warns_and_strict_exits_1(tmp_path, capsys):
-    ds_dir = synth.write_v21(str(tmp_path / "ds_off"), n_episodes=6, seed=11, n_frames=120)
+def test_wp01_off_center_threshold_warns_and_strict_exits_1(tmp_path, capsys, monkeypatch):
     ds = _libero_dataset(tmp_path / "m1")
     repo = _make_oft_repo(tmp_path / "oft_off", grip="invert_gripper_actions(gripper_action)")
 
@@ -51,12 +50,19 @@ def test_wp01_off_center_threshold_warns_and_strict_exits_1(tmp_path, capsys):
     assert "L1/diffusion head" in res.warnings[0]
     assert any(ln.startswith("verdict    OK, 1 warning:") for ln in res.lines)
 
-    # CLI default exit 0, --strict exit 1, --json includes warnings
-    # Use a synthetic dataset file mapped to LIBERO convention via --closes-at 100? Better: test check_openvla + CLI
-    rc = main(["setup-check", ds_dir, "--repo", repo, "--key", "libero_10_no_noops", "--env", "libero", "--json"])
+    # CLI on the same LIBERO-convention dataset: exit 0 by default, 1 with --strict, warnings in --json
+    import lampic.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "_load_source", lambda args, log: (ds, None))
+    base = ["setup-check", str(tmp_path / "m1" / "ds"), "--repo", repo, "--key", "libero_10_no_noops",
+            "--env", "libero"]
+    assert main(base) == 0
+    assert "OK, 1 warning" in capsys.readouterr().out
+    assert main(base + ["--strict"]) == 1
+    capsys.readouterr()
+    assert main(base + ["--json"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert "warnings" in out
-    assert rc in (0, 1)
+    assert out["status"] == "ok" and len(out["warnings"]) == 1
 
 
 def test_wp01_centered_threshold_gives_no_warning(tmp_path):
@@ -77,10 +83,13 @@ def test_wp02_and_wp03_no_gripper_skips_ask_and_explains_reason(tmp_path):
     t = np.linspace(0, 4.0, 80)
     ep = Episode(
         index=0,
-        state=np.column_stack([np.sin(t), np.cos(t)]),
-        action=np.column_stack([np.sin(t), np.cos(t)]),
-        names={"state": ["x", "y"], "action": ["x", "y"]},
         fps=20.0,
+        t=np.arange(len(t)) / 20.0,
+        frame_index=None,
+        signals={"observation.state": np.column_stack([np.sin(t), np.cos(t)]),
+                 "action": np.column_stack([np.sin(t), np.cos(t)])},
+        names={"observation.state": ["x", "y"], "action": ["x", "y"]},
+        videos=[],
     )
     ds = Dataset(root=str(tmp_path), fmt="lerobot", version="v3.0", fps=20.0, episodes=[ep])
 
