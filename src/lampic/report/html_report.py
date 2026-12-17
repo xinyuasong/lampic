@@ -1,0 +1,235 @@
+"""Single-file HTML Episode Autopsy: no external assets, images inlined as base64 JPEG."""
+
+from __future__ import annotations
+
+import base64
+import html
+import math
+
+import numpy as np
+
+from ..engine import CHECKS, AuditResult
+from ..schema import ERROR, Finding
+
+MAX_CARDS = 300
+PALETTE = ["#2563eb", "#dc2626", "#059669", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#4b5563"]
+
+CSS = """
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+color:#111827;background:#f6f7f9}main{max-width:1180px;margin:0 auto;padding:28px 20px 60px}
+h1{font-size:24px;margin:0 0 4px}h2{font-size:17px;margin:30px 0 10px}h3{font-size:15px;margin:0}
+.muted{color:#6b7280}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.verdict{display:inline-block;padding:3px 10px;border-radius:999px;font-weight:600;font-size:13px}
+.pass{background:#dcfce7;color:#166534}.fail{background:#fee2e2;color:#991b1b}.warnb{background:#fef3c7;color:#92400e}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:18px 0}
+.kpi{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px}.kpi b{display:block;font-size:22px}
+table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #f0f1f3;vertical-align:top}th{background:#f9fafb;font-weight:600;font-size:13px}
+.sev-error{color:#b91c1c;font-weight:600}.sev-warn{color:#b45309;font-weight:600}.sev-info{color:#6b7280}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px 16px;margin:12px 0}
+.card.q{border-left:4px solid #dc2626}.card.w{border-left:4px solid #d97706}
+.card ul{margin:8px 0 6px;padding-left:18px}.thumbs{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.thumbs figure{margin:0}.thumbs img{width:128px;height:96px;border-radius:4px;border:1px solid #e5e7eb;display:block}
+.thumbs figcaption{font-size:11px;color:#6b7280}.legend span{margin-right:10px;font-size:12px}
+details summary{cursor:pointer;color:#374151}svg text{font:10px sans-serif;fill:#6b7280}
+.toc a{margin-right:8px}
+"""
+
+
+def _e(s) -> str:
+    return html.escape(str(s))
+
+
+def _img(b: bytes, cap: str) -> str:
+    return (f'<figure><img alt="{_e(cap)}" src="data:image/jpeg;base64,{base64.b64encode(b).decode()}">'
+            f"<figcaption>{_e(cap)}</figcaption></figure>")
+
+
+def _plot(t: np.ndarray, series: list[tuple[str, np.ndarray, str, bool]], shade: list[tuple[float, float, str]],
+          w: int = 520, h: int = 120) -> str:
+    """Tiny SVG line chart. series = (name, y, colour, dashed)."""
+    if not len(t):
+        return ""
+    step = max(1, len(t) // 400)
+    tt = t[::step]
+    ys = [np.asarray(y, dtype=float)[::step] for _, y, _, _ in series]
+    allv = np.concatenate([y[np.isfinite(y)] for y in ys]) if ys else np.zeros(1)
+    if not len(allv):
+        allv = np.zeros(1)
+    lo, hi = float(allv.min()), float(allv.max())
+    if hi - lo < 1e-9:
+        hi, lo = hi + 1, lo - 1
+    t0, t1 = float(tt[0]), float(tt[-1]) if tt[-1] > tt[0] else float(tt[0]) + 1
+    px = lambda x: 30 + (x - t0) / (t1 - t0) * (w - 36)  # noqa: E731
+    py = lambda y: 6 + (hi - y) / (hi - lo) * (h - 20)  # noqa: E731
+    parts = [f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">']
+    for a, b, col in shade:
+        x0, x1 = px(a), max(px(b), px(a) + 2)
+        parts.append(f'<rect x="{x0:.1f}" y="2" width="{x1 - x0:.1f}" height="{h - 14}" fill="{col}" opacity="0.18"/>')
+    for (name, _, col, dashed), y in zip(series, ys):
+        pts = []
+        segs = []
+        for x, v in zip(tt, y):
+            if math.isfinite(v):
+                pts.append(f"{px(x):.1f},{py(v):.1f}")
+            elif pts:
+                segs.append(pts)
+                pts = []
+        if pts:
+            segs.append(pts)
+        for sg in segs:
+            dash = ' stroke-dasharray="3 2"' if dashed else ""
+            parts.append(f'<polyline fill="none" stroke="{col}" stroke-width="1.2"{dash} points="{" ".join(sg)}"/>')
+    parts.append(f'<text x="2" y="12">{hi:.3g}</text><text x="2" y="{h - 14}">{lo:.3g}</text>')
+    parts.append(f'<text x="30" y="{h - 2}">{t0:.1f}s</text><text x="{w - 34}" y="{h - 2}">{t1:.1f}s</text></svg>')
+    return "".join(parts)
+
+
+def _lag_chart(result: AuditResult) -> str:
+    out = []
+    cams = sorted({e.camera for e in result.lag})
+    for cam in cams:
+        es = [e for e in result.lag if e.camera == cam and e.lag_ms == e.lag_ms
+              and e.corr >= result.thresholds.lag_min_corr]
+        if not es:
+            continue
+        w, h = 900, 150
+        lags = np.array([e.lag_ms for e in es])
+        lo, hi = min(-100.0, lags.min() - 20), max(100.0, lags.max() + 20)
+        n = len(es)
+        med = float(np.median(lags))
+        py = lambda v: 8 + (hi - v) / (hi - lo) * (h - 26)  # noqa: E731
+        parts = [f'<div class="muted mono">{_e(cam)}: lag per episode (ms, positive = video late). Median {med:.0f} ms.</div>',
+                 f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
+                 f'<line x1="36" x2="{w}" y1="{py(0):.1f}" y2="{py(0):.1f}" stroke="#d1d5db"/>',
+                 f'<line x1="36" x2="{w}" y1="{py(med):.1f}" y2="{py(med):.1f}" stroke="#2563eb" stroke-dasharray="4 3"/>',
+                 f'<text x="2" y="{py(hi) + 8:.1f}">{hi:.0f}</text><text x="2" y="{py(lo):.1f}">{lo:.0f}</text>']
+        lim = max(result.thresholds.lag_warn_ms, 1500.0 / result.dataset.fps)
+        for k, e in enumerate(es):
+            x = 40 + (k + 0.5) / n * (w - 46)
+            col = "#dc2626" if abs(e.lag_ms - med) >= lim else "#6b7280"
+            parts.append(f'<circle cx="{x:.1f}" cy="{py(e.lag_ms):.1f}" r="3" fill="{col}"><title>episode {e.episode}: {e.lag_ms:.0f} ms (r={e.corr:.2f})</title></circle>')
+        parts.append("</svg>")
+        out.append("".join(parts))
+    return "".join(out)
+
+
+def _finding_li(f: Finding) -> str:
+    loc = []
+    if f.frames is not None:
+        loc.append(f"frames {f.frames[0]}–{f.frames[1]}")
+    return (f'<li><span class="sev-{f.severity}">{f.severity.upper()}</span> '
+            f'<span class="mono">{_e(f.code)}</span> {_e(f.message)}'
+            f'{" <span class=muted>(" + _e(", ".join(loc)) + ")</span>" if loc else ""}</li>')
+
+
+def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str) -> str:
+    ds = result.dataset
+    ep = next((e for e in ds.episodes if e.index == ei), None)
+    label = ds.episode_labels.get(ei)
+    if ep is None:  # listed in metadata, no data rows
+        return (f'<div class="card q" id="ep{ei}"><h3>Episode {ei} <span class="verdict fail">{verdict}</span>'
+                f' <span class="muted">no data rows</span></h3><ul>'
+                + "".join(_finding_li(f) for f in fs) + "</ul></div>")
+    head = (f'<div class="card {"q" if verdict == "quarantine" else "w"}" id="ep{ei}"><h3>Episode {ei}'
+            f'{" · " + _e(label) if label else ""} <span class="verdict {"fail" if verdict == "quarantine" else "warnb"}">{verdict}</span>'
+            f' <span class="muted">{ep.length} frames · {ep.length / ep.fps:.1f} s</span></h3>')
+    body = ["<ul>" + "".join(_finding_li(f) for f in sorted(fs, key=lambda f: f.severity != ERROR)) + "</ul>"]
+    # evidence thumbnails from findings
+    th = []
+    for f in fs:
+        for fr, b in f.thumbs[:4]:
+            th.append(_img(b, f"{(f.camera or '').split('.')[-1]} frame {fr} · {f.code.split('.')[-1]}"))
+    if th:
+        body.append('<div class="thumbs">' + "".join(th[:12]) + "</div>")
+    # joint plots for the joints named in findings (or all joints if the finding is episode-wide)
+    joints = {f.joint for f in fs if f.joint}
+    t = ep.t - ep.t[0] if ep.length else ep.t
+    shade = []
+    for f in fs:
+        if f.frames is not None and ep.length:
+            a, b = f.frames
+            a, b = min(max(a, 0), ep.length - 1), min(max(b, 0), ep.length - 1)
+            shade.append((float(t[a]), float(t[b]) + 1.0 / ep.fps, "#dc2626" if f.severity == ERROR else "#d97706"))
+    S, A = ep.state, ep.action
+    names = ep.names.get("observation.state") or ep.names.get("action") or []
+    plot_j = [j for j, n in enumerate(names) if n in joints] or list(range(min(len(names), 8)))
+    if (S is not None or A is not None) and plot_j:
+        series = []
+        for k, j in enumerate(plot_j[:8]):
+            col = PALETTE[k % len(PALETTE)]
+            if S is not None and j < S.shape[1]:
+                series.append((names[j], S[:, j], col, False))
+            if A is not None and j < A.shape[1]:
+                series.append((names[j] + " cmd", A[:, j], col, True))
+        legend = "".join(f'<span style="color:{PALETTE[k % len(PALETTE)]}">■ {_e(names[j])}</span>' for k, j in enumerate(plot_j[:8]))
+        body.append(f'<div class="legend">{legend}<span class="muted">solid = measured, dashed = command</span></div>')
+        body.append(_plot(t, series, shade, w=1000, h=150))
+    # camera filmstrips
+    for vf in result.videos.get(ei, []):
+        if vf.strip:
+            body.append(f'<details{" open" if not th else ""}><summary class="muted">' + _e(vf.camera) + " filmstrip</summary><div class=thumbs>"
+                        + "".join(_img(b, f"frame {i}") for i, b in vf.strip) + "</div></details>")
+    lag = [e for e in result.lag if e.episode == ei and e.lag_ms == e.lag_ms]
+    if lag:
+        body.append('<div class="muted mono">lag: ' + " · ".join(
+            f"{_e(e.camera.split('.')[-1])} {e.lag_ms:+.0f} ms (r={e.corr:.2f})" for e in lag) + "</div>")
+    return head + "".join(body) + "</div>"
+
+
+def render(result: AuditResult, doc: dict) -> str:
+    ds = result.dataset
+    s = doc["summary"]
+    passed = s["passed"]
+    q, w = result.quarantined, result.warned
+    rows = []
+    for key, label in CHECKS:
+        c = s["checks"][key]
+        if not c["ran"]:
+            rows.append(f"<tr><td>{_e(label)}</td><td colspan=3 class=muted>not run (no video)</td></tr>")
+            continue
+        rows.append(f"<tr><td>{_e(label)}</td><td class='{'sev-error' if c['episodes_error'] else ''}'>{c['episodes_error']}</td>"
+                    f"<td class='{'sev-warn' if c['episodes_warn'] else ''}'>{c['episodes_warn']}</td><td>{c['dataset_findings']}</td></tr>")
+    ds_f = [f for f in result.findings if f.episode is None]
+    ds_rows = "".join(_finding_li(f) for f in sorted(ds_f, key=lambda f: -{"error": 2, "warn": 1, "info": 0}[f.severity]))
+    per_ep: dict[int, list[Finding]] = {}
+    for f in result.findings:
+        if f.episode is not None:
+            per_ep.setdefault(f.episode, []).append(f)
+    cards = []
+    shown = 0
+    for ei in q + w:
+        if shown >= MAX_CARDS:
+            break
+        cards.append(_episode_card(result, ei, per_ep.get(ei, []), "quarantine" if ei in q else "warn"))
+        shown += 1
+    more = len(q) + len(w) - shown
+    toc = " ".join(f'<a class="mono" href="#ep{i}">{i}</a>' for i in q[:400])
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Episode Autopsy · {_e(doc['source'])}</title>
+<style>{CSS}</style></head><body><main>
+<h1>Episode Autopsy</h1>
+<div class="muted mono">{_e(doc['source'])} · {_e(ds.fmt)} {_e(ds.version)} · {_e(ds.robot_type or '')} · {ds.fps:g} fps · lampic {_e(doc['tool_version'])} · {_e(doc['created_utc'])}</div>
+<p><span class="verdict {'pass' if passed else 'fail'}">{'GATE PASSED' if passed else 'GATE FAILED'}</span></p>
+<div class="kpis">
+<div class="kpi"><b>{s['episodes_checked']}</b>episodes checked</div>
+<div class="kpi"><b class="sev-error">{s['quarantined']}</b>quarantined ({s['quarantined_pct']}%)</div>
+<div class="kpi"><b class="sev-warn">{s['warned']}</b>warnings only</div>
+<div class="kpi"><b>{s['seconds']} s</b>run time</div></div>
+<h2>Checks</h2><table><tr><th>Check</th><th>Episodes quarantined</th><th>Episodes warned</th><th>Dataset-level findings</th></tr>{''.join(rows)}</table>
+<h2>Dataset-level findings</h2>{'<ul>' + ds_rows + '</ul>' if ds_rows else '<p class=muted>None.</p>'}
+<h2>Camera-to-joint lag</h2>{_lag_chart(result) or '<p class=muted>No camera with measurable lag.</p>'}
+<h2>Flagged episodes</h2>
+{'<p class="toc">Quarantined: ' + toc + '</p>' if toc else '<p class=muted>No quarantined episodes.</p>'}
+{''.join(cards)}
+{f'<p class=muted>{more} more flagged episodes are listed in quarantine.json.</p>' if more > 0 else ''}
+<p class="muted" style="margin-top:30px">Quarantine = at least one error-level finding. Lag is estimated by cross-correlating
+optical-flow magnitude with joint speed; treat values with low match r as rough. Thresholds are in quarantine.json.</p>
+</main></body></html>"""
+
+
+def write(result: AuditResult, doc: dict, path: str) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(render(result, doc))
+
+

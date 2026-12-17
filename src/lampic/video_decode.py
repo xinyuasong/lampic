@@ -1,0 +1,216 @@
+"""Decode one camera's frames for one episode and turn them into cheap per-frame signals.
+
+Frames are decoded once, shrunk to a thumbnail (128x96 RGB) and a tiny gray image
+(80x60) that all video checks run on. Optical flow is Farneback on the tiny gray image:
+enough to measure *when* the scene moves, which is all the lag check needs.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+THUMB_W, THUMB_H = 128, 96
+SMALL_W, SMALL_H = 80, 60
+
+_containers: dict[str, object] = {}
+
+
+@dataclass
+class Decoded:
+    t: np.ndarray              # seconds on the episode clock
+    thumbs: list[np.ndarray]   # RGB uint8 THUMB_H x THUMB_W
+    gray: list[np.ndarray]     # uint8 SMALL_H x SMALL_W
+    errors: list[str]
+
+
+def _open(path: str):
+    import av
+
+    c = _containers.get(path)
+    if c is None:
+        if len(_containers) > 8:
+            for old in list(_containers.values()):
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            _containers.clear()
+        c = av.open(path)
+        c.streams.video[0].codec_context.thread_type = "AUTO"
+        _containers[path] = c
+    return c
+
+
+def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> Decoded:
+    c = _open(path)
+    s = c.streams.video[0]
+    tb = float(s.time_base)
+    half = 0.5 / fps
+    start = from_ts - half
+    end = (to_ts - half) if to_ts is not None else float("inf")
+    c.seek(max(0, int((from_ts - 1.0) / tb)), stream=s, backward=True, any_frame=False)
+    ts, thumbs, gray, errors = [], [], [], []
+    try:
+        for frame in c.decode(s):
+            if frame.pts is None:
+                continue
+            ft = frame.pts * tb
+            if ft < start:
+                continue
+            if ft >= end:
+                break
+            rgb = frame.to_ndarray(format="rgb24", width=THUMB_W, height=THUMB_H)
+            ts.append(ft - from_ts)
+            thumbs.append(rgb)
+            gray.append(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (SMALL_W, SMALL_H),
+                                   interpolation=cv2.INTER_AREA))
+    except Exception as e:  # corrupt packets
+        errors.append(f"decode error after {len(ts)} frames: {e}")
+    return Decoded(np.asarray(ts, dtype=np.float64), thumbs, gray, errors)
+
+
+def decode_frames(frames: list[tuple[float, bytes]]) -> Decoded:
+    ts, thumbs, gray, errors = [], [], [], []
+    bad = 0
+    for t, b in frames:
+        img = cv2.imdecode(np.frombuffer(b, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            bad += 1
+            continue
+        rgb = cv2.cvtColor(cv2.resize(img, (THUMB_W, THUMB_H), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        ts.append(t)
+        thumbs.append(rgb)
+        gray.append(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (SMALL_W, SMALL_H),
+                               interpolation=cv2.INTER_AREA))
+    if bad:
+        errors.append(f"{bad} images could not be decoded")
+    return Decoded(np.asarray(ts, dtype=np.float64), thumbs, gray, errors)
+
+
+def decode_hdf5_frame_rgb(raw, ndim: int, compress_len: int | None = None) -> np.ndarray | None:
+    """Decode one HDF5 frame entry (compressed bytes or uncompressed HWC/CHW/gray) into RGB uint8."""
+    if ndim == 1 or isinstance(raw, (bytes, bytearray, memoryview)):
+        if isinstance(raw, np.ndarray):
+            buf = raw.astype(np.uint8, copy=False).tobytes() if raw.dtype != np.uint8 else raw.tobytes()
+        else:
+            buf = bytes(raw)
+        if compress_len is not None and compress_len > 0:
+            buf = buf[: int(compress_len)]
+        if not buf:
+            return None
+        img = cv2.imdecode(np.frombuffer(buf, dtype=np.uint8), cv2.IMREAD_COLOR)
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB) if img is not None else None
+
+    arr = np.asarray(raw)
+    if ndim == 2 and arr.ndim == 1 and arr.dtype == np.uint8:
+        if compress_len is not None and compress_len > 0:
+            arr = arr[: int(compress_len)]
+        if arr.size == 0:
+            return None
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB) if img is not None else None
+
+    if arr.ndim == 3:
+        # Either HWC or CHW
+        if arr.shape[0] in (1, 3, 4) and arr.shape[2] not in (1, 3, 4):
+            arr = np.transpose(arr, (1, 2, 0))
+        if np.issubdtype(arr.dtype, np.floating):
+            arr = np.clip(arr * (255.0 if float(np.nanmax(arr)) <= 1.5 else 1.0), 0, 255).astype(np.uint8)
+        elif arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        if arr.shape[2] == 1:
+            return cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2RGB)
+        if arr.shape[2] == 4:
+            return arr[:, :, :3].copy()
+        return arr.copy()
+
+    if arr.ndim == 2:
+        if np.issubdtype(arr.dtype, np.floating):
+            arr = np.clip(arr * (255.0 if float(np.nanmax(arr)) <= 1.5 else 1.0), 0, 255).astype(np.uint8)
+        elif arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
+
+    return None
+
+
+def decode_hdf5(
+    path: str,
+    dataset_path: str,
+    fps: float,
+    timestamps: np.ndarray | None = None,
+    compress_len: np.ndarray | None = None,
+) -> Decoded:
+    import h5py
+
+    ts, thumbs, gray, errors = [], [], [], []
+    bad = 0
+    try:
+        with h5py.File(path, "r") as f:
+            ds = f[dataset_path]
+            n = int(ds.shape[0]) if ds.ndim >= 1 else 0
+            ndim = ds.ndim
+            for i in range(n):
+                clen = int(compress_len[i]) if compress_len is not None and i < len(compress_len) else None
+                rgb = decode_hdf5_frame_rgb(ds[i], ndim=ndim, compress_len=clen)
+                if rgb is None:
+                    bad += 1
+                    continue
+                th = cv2.resize(rgb, (THUMB_W, THUMB_H), interpolation=cv2.INTER_AREA)
+                t_val = float(timestamps[i]) if timestamps is not None and i < len(timestamps) else (i / fps)
+                ts.append(t_val)
+                thumbs.append(th)
+                gray.append(cv2.resize(cv2.cvtColor(th, cv2.COLOR_RGB2GRAY), (SMALL_W, SMALL_H),
+                                       interpolation=cv2.INTER_AREA))
+    except Exception as e:
+        errors.append(f"hdf5 decode error after {len(ts)} frames: {e}")
+    if bad:
+        errors.append(f"{bad} images could not be decoded")
+    return Decoded(np.asarray(ts, dtype=np.float64), thumbs, gray, errors)
+
+
+GRID = 4   # flow is also kept per cell of a GRID x GRID grid, so lag can ignore cells the arm is not in
+
+
+def _norm_light(g: np.ndarray) -> np.ndarray:
+    """Remove frame-to-frame brightness and contrast changes (flicker, auto-exposure) before flow."""
+    f = g.astype(np.float32)
+    f = (f - f.mean()) / (f.std() + 1.0) * 48.0 + 128.0
+    return np.clip(f, 0, 255).astype(np.uint8)
+
+
+def frame_signals(dec: Decoded):
+    """Per frame: mean luma, luma std, mean abs diff to previous frame, mean optical-flow magnitude,
+    flow magnitude per grid cell (n, GRID*GRID), and coherent flow (|mean flow vector| / mean magnitude,
+    near 1 when the whole picture slides, as from a camera riding on the arm)."""
+    n = len(dec.gray)
+    luma = np.zeros(n)
+    lstd = np.zeros(n)
+    diff = np.zeros(n)
+    flow = np.zeros(n)
+    cells = np.zeros((n, GRID * GRID), dtype=np.float32)
+    coh = np.zeros(n, dtype=np.float32)
+    prev = None
+    for i, g in enumerate(dec.gray):
+        luma[i] = g.mean()
+        lstd[i] = g.std()
+        gn = _norm_light(g)
+        if prev is not None:
+            diff[i] = cv2.absdiff(g, prev[0]).mean()
+            f = cv2.calcOpticalFlowFarneback(prev[1], gn, None, 0.5, 2, 9, 2, 5, 1.1, 0)
+            mag = np.sqrt((f * f).sum(axis=2))
+            flow[i] = float(mag.mean())
+            h, w = mag.shape
+            cells[i] = cv2.resize(mag, (GRID, GRID), interpolation=cv2.INTER_AREA).reshape(-1)
+            mv = f.reshape(-1, 2).mean(axis=0)
+            coh[i] = float(np.hypot(mv[0], mv[1]) / (flow[i] + 1e-6))
+        prev = (g, gn)
+    return luma, lstd, diff, flow, cells, coh
+
+
+def jpeg(rgb: np.ndarray, quality: int = 80) -> bytes:
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return buf.tobytes() if ok else b""

@@ -1,0 +1,132 @@
+"""Check 5 (velocity/jerk spikes, zero dropouts) and check 8 (gripper/joint sign inversion,
+leader-follower calibration drift)."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from ..context import Context, is_gripper
+from ..schema import ERROR, WARN, Dataset, Finding
+from ._util import _corr, _runs
+
+
+def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
+    out = []
+    for ep in ds.episodes:
+        for feat in ("observation.state", "action"):
+            X = ep.signals.get(feat)
+            sc = ctx.scales.get(feat)
+            if X is None or sc is None or len(X) < 4:
+                continue
+            nm = ep.names[feat]
+            # whole frame of exact zeros between non-zero frames: a dropped message
+            allzero = np.all(X == 0, axis=1)
+            for a, b in _runs(allzero):
+                if a > 0 and b < len(X) - 1 and np.any(X[a - 1] != 0) and np.any(X[b + 1] != 0):
+                    out.append(Finding("spikes", "spikes.zero_frame", ERROR,
+                                       f"{feat}: every joint reads exactly 0.0 for {b - a + 1} frame(s) between normal readings (dropped message)",
+                                       episode=ep.index, frames=(a, b)))
+            for j in range(min(X.shape[1], len(sc))):
+                x = X[:, j]
+                s = sc[j]
+                if s.range <= 1e-9:
+                    continue
+                thr = max(6.0 * s.dabs_p99, 0.08 * s.range)
+                d = np.diff(x)
+                big = np.nonzero(np.abs(d) > thr)[0]
+                reported = set()
+                # short runs of exactly 0.0 between readings that are clearly away from zero
+                # (and on the same side of it): a dropped encoder read written as 0.0
+                away = max(3.0 * s.dabs_p99, 0.05 * s.range)
+                for a, b in _runs(x == 0.0):
+                    if b - a + 1 > 3 or a == 0 or b == len(x) - 1:
+                        continue
+                    l, r = x[a - 1], x[b + 1]
+                    if abs(l) > away and abs(r) > away and np.sign(l) == np.sign(r):
+                        out.append(Finding("spikes", "spikes.zero_dropout", ERROR,
+                                           f"{feat} '{nm[j]}' reads exactly 0.0 for {b - a + 1} frame(s) between {l:.3g} and {r:.3g}: dropped encoder read",
+                                           episode=ep.index, frames=(int(a), int(b)), joint=nm[j], value=float(l)))
+                        reported.update(range(a - 1, b + 1))
+                for i in big:
+                    if i in reported or allzero[i + 1]:
+                        continue
+                    # look for the jump back within 3 frames: an impulse (glitch), not real motion
+                    for k in range(1, 4):
+                        if i + k >= len(d):
+                            break
+                        if np.abs(d[i + k]) > thr and np.sign(d[i + k]) != np.sign(d[i]):
+                            before, after = x[i], x[i + k + 1]
+                            if abs(after - before) < 0.25 * min(abs(d[i]), abs(d[i + k])) + (k + 1) * s.dabs_p99:
+                                peak = x[i + 1: i + k + 1]
+                                zero = bool(np.all(peak == 0.0))
+                                code = "spikes.zero_dropout" if zero else "spikes.glitch"
+                                what = "drops to exactly 0.0" if zero else f"jumps by {d[i]:+.3g}"
+                                out.append(Finding("spikes", code, ERROR,
+                                                   f"{feat} '{nm[j]}' {what} for {k} frame(s) and returns "
+                                                   f"({abs(d[i]) / max(s.dabs_p99, 1e-9):.0f}x its normal p99 step)",
+                                                   episode=ep.index, frames=(int(i + 1), int(i + k)), joint=nm[j],
+                                                   value=float(d[i])))
+                                reported.update(range(i, i + k + 1))
+                                break
+                    else:
+                        pass
+                # sustained step discontinuities (no return): teleports or wrap-arounds
+                steps = [i for i in big if i not in reported and abs(d[i]) > max(10 * s.dabs_p99, 0.3 * s.range)]
+                if steps:
+                    i = steps[0]
+                    out.append(Finding("spikes", "spikes.step", WARN,
+                                       f"{feat} '{nm[j]}' jumps {d[i]:+.3g} in one frame ({len(steps)}x in episode; {abs(d[i]) / s.range * 100:.0f}% of its range) without returning: wrap-around or teleport",
+                                       episode=ep.index, frames=(int(i), int(i + 1)), joint=nm[j], value=float(d[i])))
+    return out
+
+
+def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
+    out = []
+    eps = [e for e in ds.episodes if e.state is not None and e.action is not None
+           and e.state.shape[1] == e.action.shape[1] and e.length > 10]
+    if not eps:
+        return out
+    D = eps[0].state.shape[1]
+    sn = eps[0].names["observation.state"]
+    sc = ctx.scales.get("observation.state", [])
+    corr = np.full((len(eps), D), np.nan)
+    offs = np.full((len(eps), D), np.nan)
+    for r, e in enumerate(eps):
+        for j in range(D):
+            a, s = e.action[:, j], e.state[:, j]
+            if j < len(sc) and np.nanstd(s) > 0.05 * sc[j].range and np.nanstd(a) > 0.05 * sc[j].range:
+                corr[r, j] = _corr(a, s)
+            offs[r, j] = np.nanmedian(a - s)
+    for j in range(D):
+        col = corr[:, j]
+        ok = np.isfinite(col)
+        if ok.sum() < 3:
+            continue
+        med = float(np.median(col[ok]))
+        label = "gripper" if is_gripper(sn[j]) else "joint"
+        if med < -0.5:
+            out.append(Finding("sign", "sign.dataset_inverted", WARN,
+                               f"{label} '{sn[j]}': command and measured position move in opposite directions in most episodes (median r={med:.2f}): check the sign convention",
+                               joint=sn[j], value=med))
+            continue
+        if med > 0.5:
+            for r in np.nonzero(ok & (col < -0.5))[0]:
+                out.append(Finding("sign", "sign.inverted", ERROR,
+                                   f"{label} '{sn[j]}' sign is inverted in this episode: command vs measured r={col[r]:.2f} (dataset median r={med:.2f})",
+                                   episode=eps[r].index, joint=sn[j], value=float(col[r])))
+        # leader-follower calibration drift (skip grippers: load offsets are normal there)
+        if is_gripper(sn[j]) or j >= len(sc):
+            continue
+        o = offs[:, j]
+        okk = np.isfinite(o)
+        if okk.sum() < 5:
+            continue
+        mo = float(np.median(o[okk]))
+        mad = float(np.median(np.abs(o[okk] - mo))) * 1.4826
+        lim = max(6 * mad, 0.10 * sc[j].range)
+        for r in np.nonzero(okk & (np.abs(o - mo) > lim))[0]:
+            out.append(Finding("sign", "sign.calibration_offset", WARN,
+                               f"'{sn[j]}' command-minus-measured offset is {o[r]:+.3g} here vs {mo:+.3g} typical "
+                               f"({abs(o[r] - mo) / sc[j].range * 100:.0f}% of range): leader/follower calibration shifted",
+                               episode=eps[r].index, joint=sn[j], value=float(o[r] - mo)))
+    return out

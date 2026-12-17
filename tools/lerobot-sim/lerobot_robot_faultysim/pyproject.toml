@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_robot_faultysim"
+version = "0.1.0"
+description = "LeRobot sim robot that injects camera-freeze and gripper-sign faults into chosen takes (lampic test harness)"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+py-modules = ["lerobot_robot_faultysim"]

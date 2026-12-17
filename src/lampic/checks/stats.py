@@ -1,0 +1,172 @@
+"""Check 3 (flat q01/q99, stale stats, dead joints) and check 4 (dead-band idle tails)."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from ..context import Context
+from ..schema import ERROR, WARN, Dataset, Finding
+
+
+def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
+    out = []
+    names0 = {}
+    for ep in ds.episodes:
+        for f, n in ep.names.items():
+            names0.setdefault(f, n)
+    dead = {(feat, j) for feat, scales in ctx.scales.items() for j, sc in enumerate(scales) if sc.hi - sc.lo <= 1e-9}
+    # stats.json: degenerate normalisation ranges (a joint that is constant in the data is reported once, below)
+    for feat, st in ds.stats.items():
+        if feat not in names0:
+            continue
+        nm = names0[feat]
+        q01, q99 = st.get("q01"), st.get("q99")
+        mn, mx, sd = st.get("min"), st.get("max"), st.get("std")
+        for j in range(len(nm)):
+            def g(a):
+                try:
+                    return float(np.asarray(a).reshape(-1)[j])
+                except (IndexError, TypeError, ValueError):
+                    return None
+            if (feat, j) in dead:
+                continue
+            if q01 is not None and q99 is not None and g(q01) is not None:
+                lo, hi = g(q01), g(q99)
+                if abs(hi - lo) <= 1e-6 * max(1.0, abs(hi), abs(lo)):
+                    out.append(Finding("flat", "flat.quantiles", WARN,
+                                       f"stats.json {feat} '{nm[j]}' has q01 == q99 ({lo:g}): quantile normalisation divides by ~0",
+                                       joint=nm[j], value=lo))
+            if sd is not None and g(sd) is not None and g(sd) <= 1e-9:
+                out.append(Finding("flat", "flat.zero_std", WARN,
+                                   f"stats.json {feat} '{nm[j]}' has std 0: mean/std normalisation divides by 0",
+                                   joint=nm[j]))
+            if ctx.all_loaded and mn is not None and mx is not None and g(mn) is not None and feat in ctx.scales:
+                vals = [ep.signals[feat][:, j] for ep in ds.episodes if feat in ep.signals and ep.signals[feat].shape[1] > j]
+                if vals:
+                    v = np.concatenate(vals)
+                    v = v[np.isfinite(v)]
+                    if len(v):
+                        rng = max(g(mx) - g(mn), 1e-9)
+                        if v.min() < g(mn) - 0.01 * rng or v.max() > g(mx) + 0.01 * rng:
+                            out.append(Finding("flat", "flat.stale_stats", WARN,
+                                               f"stats.json {feat} '{nm[j]}' range [{g(mn):g}, {g(mx):g}] does not cover the data [{v.min():g}, {v.max():g}]: stats are stale",
+                                               joint=nm[j]))
+    # data itself: joints that never move anywhere
+    for feat, scales in ctx.scales.items():
+        for j, s in enumerate(scales):
+            if s.hi - s.lo <= 1e-9 and feat in names0 and j < len(names0[feat]):
+                sd = np.asarray(ds.stats.get(feat, {}).get("std", []), dtype=float).reshape(-1)
+                note = ""
+                if j < len(sd) and sd[j] <= 1e-9:
+                    note = (", often padding from a format conversion. stats.json std is 0, so LeRobot divides by 1e-8: "
+                            "in float32 that gives 0 here, but in FP16 1e-8 rounds to 0 and the result "
+                            "is 0/0 = NaN, and any other value (a merged dataset, a different robot at deploy time) is "
+                            "multiplied by about 1e8. Drop the channel or set its std to 1")
+                out.append(Finding("flat", "flat.dead_joint", WARN,
+                                   f"{feat} '{names0[feat][j]}' never changes in any loaded episode (constant {s.lo:g}){note}",
+                                   joint=names0[feat][j], value=s.lo))
+    return out
+
+
+def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: float = 2.0,
+               min_tail_frac: float = 0.25) -> list[Finding]:
+    out = []
+    for ep in ds.episodes:
+        m = ctx.motion.get(ep.index)
+        if m is None or ep.length < 5:
+            continue
+        # also count commanded motion, so a robot waiting on a slow command is not "idle"
+        if ep.action is not None and "action" in ctx.scales:
+            d = np.abs(np.diff(ep.action, axis=0))
+            norm = np.array([max(s.dabs_p95, 1e-9) for s in ctx.scales["action"]])[: d.shape[1]]
+            ma = np.concatenate([[0.0], np.nan_to_num(np.minimum(d / norm, 10.0), nan=0).mean(axis=1)])
+            m = np.maximum(m, ma)
+        # smooth over ~0.2 s so a single quiet frame mid-motion is not idle
+        k = max(1, int(round(0.2 * ep.fps)))
+        ms = np.convolve(m, np.ones(k) / k, mode="same")
+        idle = ms < deadband
+        n = ep.length
+        frac_idle = float(idle.mean())
+        if frac_idle > 0.9:
+            out.append(Finding("idle", "idle.dead_episode", ERROR,
+                               f"robot is still for {100 * frac_idle:.0f}% of the episode: nothing was demonstrated",
+                               episode=ep.index, value=frac_idle))
+            continue
+        lead = int(np.argmax(~idle)) if (~idle).any() else n
+        trail = int(np.argmax(~idle[::-1])) if (~idle).any() else n
+        for name, L, rng in (("leading", lead, (0, lead - 1)), ("trailing", trail, (n - trail, n - 1))):
+            secs = L / ep.fps
+            if L > 0 and (secs >= min_tail_s or (L / n >= min_tail_frac and secs >= 0.5)):
+                out.append(Finding("idle", f"idle.{name}", WARN,
+                                   f"{name} idle stretch of {secs:.1f} s ({100 * L / n:.0f}% of the episode) inside the dead-band",
+                                   episode=ep.index, frames=rng, value=float(secs)))
+    return out
+
+
+_INDEX_KEYS = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
+_STAT_KEYS = ("mean", "std", "min", "max", "q01", "q99")
+
+
+def check_stats_file(ds: Dataset, ctx: Context) -> list[Finding]:
+    """meta/stats.json against info.json and the data: missing features or keys, stats computed on
+    other data (a superset/subset of episodes, or before an edit), and gaps in episode numbering."""
+    out: list[Finding] = []
+    if ds.fmt != "lerobot":
+        return out
+    feats = {k: v for k, v in (ds.features or {}).items()
+             if isinstance(v, dict) and k not in _INDEX_KEYS and v.get("dtype") not in ("string", "bool")}
+    if feats and not ds.stats:
+        out.append(Finding("flat", "flat.no_stats", WARN,
+                           "no meta/stats.json (or meta/episodes_stats.jsonl for v2.1): normalisation has nothing to use (run the dataset's stats step "
+                           "or `lampic export`, which writes fresh stats)"))
+    have = {k for k in _STAT_KEYS if any(k in st for st in ds.stats.values())}
+    for k, v in feats.items():
+        visual = v.get("dtype") in ("video", "image")
+        key = k == "action" or (k.startswith("observation.") and not visual)
+        if not ds.stats:
+            break
+        if k not in ds.stats:
+            out.append(Finding("flat", "flat.missing_stats", ERROR if key else WARN,
+                               f"'{k}' is in info.json but has no entry in stats.json: it cannot be normalised "
+                               f"(typical after adding or modifying a feature)", joint=k))
+            continue
+        miss = [s for s in _STAT_KEYS if s in have and s not in ds.stats[k]]
+        if miss and not visual:
+            out.append(Finding("flat", "flat.missing_stats", WARN,
+                               f"stats.json '{k}' lacks {', '.join(miss)} that other features have: a policy "
+                               f"using {'quantile' if 'q01' in miss or 'q99' in miss else 'that'} normalisation "
+                               f"on it will fail or fall back", joint=k))
+    # stats computed on other data than what is here
+    if ctx.all_loaded:
+        for feat in ("observation.state", "action"):
+            st = ds.stats.get(feat) or {}
+            mu, sd = st.get("mean"), st.get("std")
+            vals = [e.signals[feat] for e in ds.episodes if feat in e.signals]
+            if mu is None or sd is None or not vals:
+                continue
+            X = np.concatenate(vals)
+            mu, sd = np.asarray(mu, float).reshape(-1), np.asarray(sd, float).reshape(-1)
+            if X.shape[1] != len(mu) or len(sd) != len(mu):
+                continue
+            dm, ds_ = np.nanmean(X, 0), np.nanstd(X, 0)
+            names = (ds.episodes[0].names.get(feat) or [str(i) for i in range(len(mu))])
+            bad = []
+            for j in range(len(mu)):
+                if ds_[j] <= 1e-9 or not (np.isfinite(mu[j]) and np.isfinite(sd[j])):
+                    continue
+                if abs(mu[j] - dm[j]) > 0.25 * ds_[j] or not (0.67 < (sd[j] + 1e-12) / ds_[j] < 1.5):
+                    bad.append(f"{names[j]} (stats mean {mu[j]:.4g} std {sd[j]:.4g}, data mean {dm[j]:.4g} std {ds_[j]:.4g})")
+            if bad:
+                out.append(Finding("flat", "flat.stats_mismatch", WARN,
+                                   f"stats.json {feat} does not match the episodes here for {len(bad)} joint(s): "
+                                   f"{'; '.join(bad[:3])}{' ...' if len(bad) > 3 else ''}. It was computed on other data "
+                                   f"(more or fewer episodes, or before an edit), so the policy is normalised for data it "
+                                   f"never sees. Recompute stats (`lampic export` does)", joint=feat, value=float(len(bad))))
+        idx = sorted(e.index for e in ds.episodes)
+        if idx and idx != list(range(idx[0], idx[0] + len(idx))):
+            gaps = sorted(set(range(idx[0], idx[-1] + 1)) - set(idx))
+            out.append(Finding("schema", "schema.episode_gap", WARN,
+                               f"episode numbers skip {len(gaps)} value(s) (e.g. {', '.join(map(str, gaps[:5]))}): "
+                               f"episodes were deleted or split without renumbering, which breaks loaders that "
+                               f"assume 0..N-1", value=float(len(gaps))))
+    return out

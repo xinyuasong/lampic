@@ -1,0 +1,149 @@
+# lampic
+
+A pre-training data-quality gate for robot learning datasets. Point it at a LeRobot dataset
+(local folder or Hugging Face id), a folder of MCAP teleop recordings, or HDF5 episodes
+(ALOHA / robomimic style). It checks every episode, exits non-zero if any episode should not
+go into training, and writes:
+
+- `quarantine.json`: a verdict per episode plus a `clean_episodes` list a training script can filter on
+- `autopsy.html`: a single-file report with the evidence (joint plots, frame thumbnails, lag chart)
+
+```bash
+pip install -e .
+lampic audit lerobot/svla_so101_pickplace --out report/
+lampic audit ./my_dataset --target openvla                    # check gripper convention against the model you will train
+lampic audit ./my_dataset --norm-stats norm_stats.json        # check OpenPI norm stats against the data
+lampic audit ./bags/ --action-topic /leader/joint_states      # MCAP, one file per episode
+lampic audit ./hdf5_episodes/ --fps 50                        # HDF5, one file per episode
+lampic export ./my_dataset --out clean_v3/                    # write only the clean episodes as LeRobot v3.0
+```
+
+Exit codes: `0` gate passed, `1` gate failed, `2` input could not be read.
+
+## What it catches that a training run will not tell you
+
+| Check | What it catches | Severity |
+|-------|-----------------|----------|
+| Gripper convention | which way each episode closes the gripper, read from the physics (the command keeps pushing while the jaws are stalled on an object); episodes recorded the other way round; mixed scales; with `--target`, a dataset that closes the opposite way to OpenVLA, LIBERO, DROID or OpenPI ALOHA, with the formula to fix it | error |
+| Normalisation blow-ups | replays the LeRobot and OpenPI quantile formulas on every frame: joints where q01 and q99 are so close that normal motion maps to hundreds (or past FP16 range); stale `norm_stats.json`; collapsed quantiles | error / warn |
+| Camera-to-joint lag (ms) | per episode and camera: brightness-normalised optical flow on the arm's own image region, cross-correlated with joint speed; flicker and moving backgrounds do not count as motion | warn / error |
+| Camera role swap | wrist and fixed cameras told apart by how much of the image changes; a whole dataset whose `wrist` key holds the fixed view (or the reverse) | error |
+| Schema / key swaps | missing or mis-shaped columns, frame_index/timestamp breaks, action channel tracking the wrong state channel | error |
+| NaN/Inf, frozen encoders | non-finite values; a joint stuck on one value for 1 s or more while its command moves | error |
+| Idle stretches | leading/trailing stretches where nothing moves; episodes that are mostly idle | warn / error |
+| Spikes | one-to-three-frame glitches, exact-zero encoder dropouts, all-zero frames | error |
+| Video | black or frozen frames while the robot moves, timestamp gaps, frame count vs data rows | error |
+| Command/measured sign | command and measured position moving in opposite directions within an episode | error |
+
+Every threshold is relative to that joint's own behaviour across the dataset, so the same
+defaults work for degrees, radians or raw ticks. Thresholds live in `src/lampic/config.py` and
+can be overridden: `--set lag_error_ms=80`.
+
+Gripper conventions (`--target`) were read from each project's source code:
+
+| Target | Convention |
+|--------|------------|
+| `openvla` | 0 = closed, 1 = open |
+| `libero` | -1 = open, +1 = closed |
+| `droid` | 0 = open, 1 = closed |
+| `openpi-aloha` | linear, 1 = open |
+
+## Limits
+
+- Lag is an estimate. With a good motion match (r >= 0.6) it is usually within about one frame.
+  The match r is printed with every value, and a lag error needs at least 8 well-matched episodes.
+- Gripper joints are found by name. Unnamed motors (for example raw ALOHA) need `--gripper 6`.
+- MCAP: JSON and ROS 2 (CDR) encodings. Protobuf schemas are not supported yet.
+
+## Tests
+
+`pytest tests` builds a synthetic LeRobot dataset with planted faults (one per episode) and checks
+that each is found in the right episode and that clean episodes are not quarantined.
+
+## Live supervision (`lampic watch`)
+
+`lampic watch` checks teleop episodes as they are recorded so bad takes (frozen cameras,
+stuck encoders, flipped grippers, long idle stretches, or camera-to-joint desync) are caught
+on the spot instead of after a shift ends.
+
+It runs in two modes:
+
+- **LeRobot recorder hook (`--record`)**, the mode to use with `lerobot-record`. Install lampic
+  in the same Python environment as lerobot; lampic then runs `lerobot-record` in-process. It
+  attaches to the dataset that `LeRobotDataset.create()` / `.resume()` returns, copies each take
+  from `add_frame()` (joint rows plus a small thumbnail per camera frame), runs the cheap
+  streaming checks while recording, and runs the full single-episode audit (including
+  optical-flow lag) from memory as soon as the take ends, before `save_episode()`. Nothing is
+  read back from disk, because a LeRobot v3 dataset keeps its data file open and buffers episode
+  metadata until it is finalized. Audits take about 0.2 s for a 6 s, 50 fps take on a laptop CPU.
+- **Folder mode**: watches a LeRobot dataset directory or a folder of `.mcap` files and audits
+  each episode once it is on disk. It suits v2.x datasets and MCAP files. A LeRobot v3 dataset
+  that `lerobot-record` is still writing shows no episodes until its metadata is flushed
+  (every 10 episodes, and at the end), and folder mode cannot ask for a re-record.
+
+After each take, a terminal panel prints `PASS`, `WARN`, or `FAIL` with a one-line reason
+(for example `top cam froze 2.0 s at 00:02; joint_6.pos command/state sign inverted`),
+optionally rings the terminal bell (`--beep`), and prompts `keep / re-record / discard`
+(only on WARN/FAIL unless `--prompt-all`; `--no-prompt` keeps passes and discards failures):
+
+- **keep**: the take is saved as usual.
+- **re-record**: lampic sets lerobot-record's own `rerecord_episode` flag, so the recorder
+  throws the take away and records that episode again. It is never written to the dataset.
+- **discard**: the take is saved (nothing is deleted during a shift), listed in the shift report,
+  and the report prints the `lerobot-edit-dataset --operation.type delete_episodes ...` command
+  that removes all discarded episodes.
+
+When the shift ends, it writes `shift_report.html` and `shift_report.json` with takes recorded,
+kept, re-recorded and discarded, ranked failure causes, and usable minutes vs total minutes.
+
+```bash
+lampic watch --record --beep --gripper gripper.pos --out shift-report/ -- \
+    --robot.type=so101_follower ... --teleop.type=so101_leader ... --dataset.repo_id=me/towels ...
+lampic watch ./v21_dataset --beep --out shift-report/     # folder mode
+```
+
+### Trying it without a robot
+
+`tools/lerobot-sim/` holds two small LeRobot plugins (LeRobot imports any installed package
+named `lerobot_robot_*` or `lerobot_teleoperator_*`):
+
+- `lerobot_robot_faultysim`: robot type `faulty_sim`, LeRobot's own ALOHA MuJoCo sim plus
+  injectable faults. In each take listed in `--robot.fault_takes` (counted from 0, re-recorded
+  takes included) the camera repeats one frame for `freeze_camera_s` seconds from
+  `freeze_at_s`, and the gripper named in `--robot.flip_gripper` reports its position with the
+  sign flipped.
+- `lerobot_teleoperator_scripted`: teleop type `scripted_aloha`, a leader arm that sweeps every
+  ALOHA joint and opens and closes both grippers, so recording runs unattended.
+
+Checked with Python 3.12, lerobot 0.7.1, gym-aloha 0.1.5 and MuJoCo 3.8.1. From a clone of this
+repository:
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install "lerobot[aloha]==0.7.1"
+pip install -e ".[dev]" -e tools/lerobot-sim/lerobot_robot_faultysim \
+    -e tools/lerobot-sim/lerobot_teleoperator_scripted
+
+# five 6 s takes at 50 fps; take 1 has a 2 s camera freeze and a flipped left gripper.
+# The piped answers keep take 0, re-record take 1, keep take 2, discard take 3, keep the rest.
+printf 'k\nr\nk\nd\nk\nk\n' | lampic watch --record --prompt-all \
+    --gripper joint_6.pos --gripper joint_13.pos --out runs/shift -- \
+    --robot.type=faulty_sim --robot.env.type=aloha --robot.env.episode_length=300 \
+    --robot.fault_takes=[1] --robot.flip_gripper=joint_6.pos --teleop.type=scripted_aloha \
+    --dataset.repo_id=local/aloha_live --dataset.root=runs/data --dataset.num_episodes=5 \
+    --dataset.fps=50 --dataset.single_task=sweep --dataset.episode_time_s=10 \
+    --dataset.reset_time_s=0 --dataset.push_to_hub=false --play_sounds=false
+
+lampic audit runs/data --out runs/audit --gripper joint_6.pos --gripper joint_13.pos
+```
+
+Expected: take 1 fails with `top cam froze 2.0 s at 00:02; joint_6.pos command/state sign
+inverted (+1 more)`, lerobot-record records episode 1 again, the dataset ends with 5 episodes,
+and `runs/shift/shift_report.html` shows 6 takes, 1 re-recorded and 1 discarded, with the delete
+command for the discarded episode. `--dataset.root` must not exist yet (lerobot-record refuses
+to overwrite it). In an interactive terminal, lerobot-record's own keys (right arrow, left
+arrow, Esc) still work.
+
+## License
+
+MIT

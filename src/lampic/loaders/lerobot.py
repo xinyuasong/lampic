@@ -1,0 +1,339 @@
+"""Loader for Hugging Face LeRobot datasets (codebase v2.0, v2.1 and v3.0).
+
+v2.x: one parquet and one mp4 per episode, metadata in meta/episodes.jsonl.
+v3.0: many episodes per parquet/mp4 file, metadata in meta/episodes/*.parquet
+      with per-episode row ranges and per-camera video time ranges.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+from typing import Any
+
+import numpy as np
+import pyarrow.parquet as pq
+
+from ..schema import ERROR, WARN, Dataset, Episode, Finding, VideoRef
+
+NON_SIGNAL = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
+
+
+def is_lerobot(root: str) -> bool:
+    return os.path.isfile(os.path.join(root, "meta", "info.json"))
+
+
+def _names(feature: str, spec: dict[str, Any], dim: int) -> list[str]:
+    names = spec.get("names")
+    if isinstance(names, dict):
+        # e.g. {"motors": [...]} ; take the first list value
+        for v in names.values():
+            if isinstance(v, list):
+                names = v
+                break
+    if isinstance(names, list) and len(names) == dim and all(isinstance(n, str) for n in names):
+        return list(names)
+    return [f"{feature}[{i}]" for i in range(dim)]
+
+
+def _aggregate_episode_stats(path: str) -> dict:
+    """LeRobot v2.1 keeps per-episode stats in meta/episodes_stats.jsonl and combines them when the
+    dataset loads: count-weighted mean, pooled variance, overall min and max. Same here."""
+    acc: dict[str, list[dict]] = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            for feat, d in (json.loads(line).get("stats") or {}).items():
+                if isinstance(d, dict):
+                    acc.setdefault(feat, []).append(d)
+    raw: dict[str, dict] = {}
+    for feat, rows in acc.items():
+        try:
+            n = np.array([float(np.asarray(r.get("count", [1])).reshape(-1)[0]) for r in rows])
+            out: dict = {}
+            if all("mean" in r for r in rows):
+                means = [np.asarray(r["mean"], float) for r in rows]
+                w = n / n.sum()
+                mu = sum(wi * m for wi, m in zip(w, means))
+                out["mean"] = mu
+                if all("std" in r for r in rows):
+                    var = sum(wi * (np.asarray(r["std"], float) ** 2 + (m - mu) ** 2)
+                              for wi, r, m in zip(w, rows, means))
+                    out["std"] = np.sqrt(var)
+            if all("min" in r for r in rows):
+                out["min"] = np.min([np.asarray(r["min"], float) for r in rows], axis=0)
+            if all("max" in r for r in rows):
+                out["max"] = np.max([np.asarray(r["max"], float) for r in rows], axis=0)
+            out["count"] = np.array([n.sum()])
+            raw[feat] = out
+        except (TypeError, ValueError):
+            continue
+    return raw
+
+
+def _load_stats(root: str) -> dict[str, dict[str, np.ndarray]]:
+    p = os.path.join(root, "meta", "stats.json")
+    if not os.path.isfile(p):
+        pe = os.path.join(root, "meta", "episodes_stats.jsonl")
+        return _aggregate_episode_stats(pe) if os.path.isfile(pe) else {}
+    with open(p) as f:
+        raw = json.load(f)
+    out: dict[str, dict[str, np.ndarray]] = {}
+    for feat, d in raw.items():
+        if not isinstance(d, dict):
+            continue
+        out[feat] = {}
+        for k, v in d.items():
+            try:
+                out[feat][k] = np.asarray(v, dtype=np.float64)
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _to_matrix(col) -> np.ndarray:
+    """Turn a parquet column of fixed-size lists (or scalars) into a float (T, D) array."""
+    arr = col.to_numpy(zero_copy_only=False)
+    if len(arr) == 0:
+        return np.zeros((0, 0))
+    first = arr[0]
+    if isinstance(first, (list, tuple, np.ndarray)):
+        return np.stack([np.asarray(x, dtype=np.float64) for x in arr]).reshape(len(arr), -1)
+    return np.asarray(arr, dtype=np.float64).reshape(-1, 1)
+
+
+def _episode_from_table(
+    tbl, ep_index: int, fps: float, features: dict[str, Any], videos: list[VideoRef],
+    expected_length: int | None,
+) -> Episode:
+    cols = set(tbl.column_names)
+    findings: list[Finding] = []
+    signals: dict[str, np.ndarray] = {}
+    names: dict[str, list[str]] = {}
+    for feat, spec in features.items():
+        dtype = spec.get("dtype")
+        if dtype in ("video", "image", "string") or feat in NON_SIGNAL:
+            continue
+        if feat not in cols:
+            findings.append(Finding(
+                "schema", "schema.missing_column", ERROR,
+                f"feature '{feat}' is declared in info.json but missing from the parquet data",
+                episode=ep_index))
+            continue
+        try:
+            m = _to_matrix(tbl.column(feat))
+        except Exception as e:  # ragged lists etc.
+            findings.append(Finding(
+                "schema", "schema.bad_column", ERROR,
+                f"feature '{feat}' could not be read as a fixed-size numeric array: {e}",
+                episode=ep_index))
+            continue
+        shape = spec.get("shape") or [m.shape[1]]
+        want = int(np.prod(shape))
+        if m.shape[1] != want:
+            findings.append(Finding(
+                "schema", "schema.shape_mismatch", ERROR,
+                f"feature '{feat}' has {m.shape[1]} values per frame, info.json declares shape {shape}",
+                episode=ep_index))
+        signals[feat] = m
+        names[feat] = _names(feat, spec, m.shape[1])
+
+    if "timestamp" in cols:
+        t = tbl.column("timestamp").to_numpy(zero_copy_only=False).astype(np.float64).reshape(-1)
+    else:
+        t = np.arange(tbl.num_rows, dtype=np.float64) / fps
+        findings.append(Finding("schema", "schema.missing_column", ERROR,
+                                "no 'timestamp' column", episode=ep_index))
+    fi = None
+    if "frame_index" in cols:
+        fi = tbl.column("frame_index").to_numpy(zero_copy_only=False).astype(np.int64).reshape(-1)
+
+    # image features stored inside parquet (dtype "image"): keep as an in-memory frame source
+    for feat, spec in features.items():
+        if spec.get("dtype") == "image" and feat in cols:
+            frames = []
+            for ts, cell in zip(t, tbl.column(feat).to_pylist()):
+                if isinstance(cell, dict) and cell.get("bytes"):
+                    frames.append((float(ts), cell["bytes"]))
+            if frames:
+                videos.append(VideoRef(key=feat, kind="frames", frames=frames))
+
+    return Episode(
+        index=ep_index, fps=fps, t=t, frame_index=fi, signals=signals, names=names,
+        videos=videos, expected_length=expected_length, load_findings=findings,
+    )
+
+
+def load_lerobot(root: str, episodes: list[int] | None = None, max_episodes: int | None = None) -> Dataset:
+    with open(os.path.join(root, "meta", "info.json")) as f:
+        info = json.load(f)
+    version = str(info.get("codebase_version", "unknown"))
+    fps = float(info.get("fps") or 30)
+    features: dict[str, Any] = info.get("features", {})
+    video_keys = [k for k, v in features.items() if v.get("dtype") == "video"]
+    ds_findings: list[Finding] = []
+    stats = _load_stats(root)
+
+    if version.startswith("v3"):
+        eps = _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_findings)
+    elif version.startswith("v2"):
+        eps = _load_v2(root, info, fps, features, video_keys, episodes, max_episodes, ds_findings)
+    else:
+        raise ValueError(f"unsupported LeRobot codebase_version {version!r} (supported: v2.x, v3.x)")
+
+    total = info.get("total_episodes")
+    if episodes is None and max_episodes is None and total is not None and total != len(eps):
+        ds_findings.append(Finding(
+            "schema", "schema.episode_count", WARN,
+            f"info.json says total_episodes={total} but {len(eps)} episodes were found"))
+    return Dataset(root=root, fmt="lerobot", version=version, fps=fps, episodes=eps,
+                   stats=stats, features=features, load_findings=ds_findings,
+                   robot_type=info.get("robot_type"))
+
+
+def _select(all_ids: list[int], episodes: list[int] | None, max_episodes: int | None) -> list[int]:
+    ids = sorted(all_ids)
+    if episodes is not None:
+        wanted = set(episodes)
+        ids = [i for i in ids if i in wanted]
+    if max_episodes is not None:
+        ids = ids[:max_episodes]
+    return ids
+
+
+def _load_v2(root, info, fps, features, video_keys, episodes, max_episodes, ds_findings):
+    meta_rows = []
+    p = os.path.join(root, "meta", "episodes.jsonl")
+    if os.path.isfile(p):
+        with open(p) as f:
+            meta_rows = [json.loads(line) for line in f if line.strip()]
+    lengths = {int(r["episode_index"]): int(r.get("length", -1)) for r in meta_rows}
+    data_tpl = info.get("data_path", "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet")
+    video_tpl = info.get("video_path") or "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
+    chunks_size = int(info.get("chunks_size", 1000))
+    if not lengths:
+        for fp in glob.glob(os.path.join(root, "data", "*", "episode_*.parquet")):
+            i = int(os.path.basename(fp).split("_")[1].split(".")[0])
+            lengths[i] = -1
+    out = []
+    for i in _select(list(lengths), episodes, max_episodes):
+        chunk = i // chunks_size
+        fp = os.path.join(root, data_tpl.format(episode_chunk=chunk, episode_index=i))
+        if not os.path.isfile(fp):
+            ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
+                                       f"data file missing: {os.path.relpath(fp, root)}", episode=i))
+            continue
+        tbl = pq.read_table(fp)
+        vids = []
+        for k in video_keys:
+            vp = os.path.join(root, video_tpl.format(episode_chunk=chunk, video_key=k, episode_index=i))
+            if os.path.isfile(vp):
+                vids.append(VideoRef(key=k, kind="mp4", path=vp, from_ts=0.0, to_ts=None))
+            else:
+                ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
+                                           f"video file missing: {os.path.relpath(vp, root)}",
+                                           episode=i, camera=k))
+        L = lengths.get(i, -1)
+        out.append(_episode_from_table(tbl, i, fps, features, vids, L if L >= 0 else None))
+    return out
+
+
+def _ranges(ids: list[int]) -> str:
+    out, a = [], None
+    for j, x in enumerate(ids):
+        if a is None:
+            a = x
+        if j + 1 == len(ids) or ids[j + 1] != x + 1:
+            out.append(str(a) if a == x else f"{a}-{x}")
+            a = None
+    return ", ".join(out)
+
+
+def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_findings):
+    meta_files = sorted(glob.glob(os.path.join(root, "meta", "episodes", "*", "*.parquet")))
+    if not meta_files:
+        raise ValueError("v3 dataset without meta/episodes/*/*.parquet")
+    import pyarrow as pa
+
+    meta = pa.concat_tables([pq.read_table(m) for m in meta_files], promote_options="default")
+    mcols = set(meta.column_names)
+    keep = [c for c in meta.column_names if not c.startswith("stats/")]
+    rows = meta.select(keep).to_pylist()
+    cands: dict[int, list[dict]] = {}
+    for r in rows:
+        cands.setdefault(int(r["episode_index"]), []).append(r)
+    by_ep = {i: c[0] for i, c in cands.items()}
+    _span = ("length", "dataset_from_index", "dataset_to_index")
+    clash = sorted(i for i, c in cands.items() if len({tuple(r.get(k) for k in _span) for r in c}) > 1)
+    if clash:
+        ds_findings.append(Finding(
+            "schema", "schema.duplicate_episode_meta", ERROR,
+            f"meta/episodes lists {len(clash)} episodes more than once with different lengths or row ranges "
+            f"(episodes {_ranges(clash)}): stale metadata files were left behind after the dataset was edited. "
+            f"A loader that reads every meta/episodes file gets two answers for where these episodes start and end",
+            value=float(len(clash))))
+    n_info = info.get("total_episodes")
+    if n_info is not None and len(cands) != int(n_info):
+        ds_findings.append(Finding(
+            "schema", "schema.episode_count", ERROR,
+            f"meta/episodes describes {len(cands)} episodes but info.json says total_episodes = {n_info}",
+            value=float(len(cands))))
+    data_tpl = info.get("data_path", "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet")
+    video_tpl = info.get("video_path", "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4")
+
+    table_cache: dict[str, Any] = {}
+    out = []
+    for i in _select(list(by_ep), episodes, max_episodes):
+        r = by_ep[i]
+        fp = os.path.join(root, data_tpl.format(chunk_index=int(r["data/chunk_index"]),
+                                                file_index=int(r["data/file_index"])))
+        if not os.path.isfile(fp):
+            ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
+                                       f"data file missing: {os.path.relpath(fp, root)}", episode=i))
+            continue
+        if fp not in table_cache:
+            table_cache.clear()  # keep one file in memory at a time
+            table_cache[fp] = pq.read_table(fp)
+        tbl = table_cache[fp]
+        ep_col = tbl.column("episode_index").to_numpy()
+        sel = np.nonzero(ep_col == i)[0]
+        if not len(sel):
+            ds_findings.append(Finding("schema", "schema.no_rows", ERROR,
+                                       f"episode {i} is listed in meta/episodes but has no rows in "
+                                       f"{os.path.relpath(fp, root)}", episode=i))
+            continue
+        sub = tbl.take(sel)
+        if len(cands[i]) > 1 and "index" in sub.column_names:
+            idx0 = int(sub.column("index").to_numpy().min())
+            r = next((c for c in cands[i] if c.get("dataset_from_index") == idx0), r)
+        vids = []
+        for k in video_keys:
+            ck, fk = f"videos/{k}/chunk_index", f"videos/{k}/file_index"
+            if ck not in mcols:
+                ds_findings.append(Finding("schema", "schema.missing_video_meta", ERROR,
+                                           f"no video metadata for camera {k}", episode=i, camera=k))
+                continue
+            vp = os.path.join(root, video_tpl.format(video_key=k, chunk_index=int(r[ck]), file_index=int(r[fk])))
+            if not os.path.isfile(vp):
+                ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
+                                           f"video file missing: {os.path.relpath(vp, root)}",
+                                           episode=i, camera=k))
+                continue
+            vids.append(VideoRef(key=k, kind="mp4", path=vp,
+                                 from_ts=float(r[f"videos/{k}/from_timestamp"]),
+                                 to_ts=float(r[f"videos/{k}/to_timestamp"])))
+        L = int(r["length"]) if r.get("length") is not None else None
+        ep = _episode_from_table(sub, i, fps, features, vids, L)
+        lo, hi = r.get("dataset_from_index"), r.get("dataset_to_index")
+        if lo is not None and hi is not None and "index" in sub.column_names and len(sel):
+            idx = sub.column("index").to_numpy()
+            if int(idx.min()) != int(lo) or int(idx.max()) + 1 != int(hi):
+                ep.load_findings.append(Finding(
+                    "schema", "schema.index_range", ERROR,
+                    f"rows have global index {int(idx.min())}..{int(idx.max())} but episode metadata says {lo}..{int(hi) - 1}",
+                    episode=i))
+        out.append(ep)
+    return out
