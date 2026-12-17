@@ -45,11 +45,11 @@ def test_clean_pass_still_reports_what_was_measured():
     assert "bigger value = more open" in out and "73 ms" in out
 
 
-def test_long_dataset_warning_wraps_to_two_lines_at_most():
-    msg = "word " * 80
+def test_long_dataset_warning_wraps_without_cutting_sentences():
+    msg = "word " * 80 + "finalword"
     doc = _doc([], [], {}, [_f("split", "warn", msg)])
     block = _summary_text(doc, "a.html", "q.json").split("Whole dataset\n")[1].split("\n\n")[0]
-    assert len(block.splitlines()) == 2 and block.endswith("…")
+    assert len(block.splitlines()) > 2 and block.endswith("finalword") and "…" not in block
 
 
 def test_check_names_are_plain():

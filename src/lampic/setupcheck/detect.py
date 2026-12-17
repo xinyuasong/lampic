@@ -52,8 +52,12 @@ def match_keys(source: str, keys: list[str]) -> tuple[str | None, list[str]]:
         if len(top) == 1 and best >= 2:
             return top[0], []
         return None, sorted(top)
-    shared = [k for k in keys if (_tokens(k) - _GENERIC) & (have - _GENERIC)]
-    return None, sorted(shared)
+    shared = sorted(k for k in keys if (_tokens(k) - _GENERIC) & (have - _GENERIC))
+    suites = have & {"10", "goal", "object", "spatial"}
+    if len(suites) == 1:
+        suite = next(iter(suites))
+        shared.sort(key=lambda k: (0 if suite in _tokens(k) else 1, k))
+    return None, shared
 
 
 def detect_env(repo: str, key: str) -> str | None:

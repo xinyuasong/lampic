@@ -27,6 +27,7 @@ class SetupResult:
     status: str                      # "ok", "mismatch", "unknown"
     lines: list[str] = field(default_factory=list)
     fixes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     data: dict = field(default_factory=dict)
 
 
@@ -69,6 +70,7 @@ def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
         ov = open_openvla(repo, key, env)
     except KeyError as ex:
         r.lines.append(str(ex.args[0]))
+        r.lines.append(f"verdict    CANNOT TELL: {ex.args[0]}")
         return r
     reg = ov.registry()[key]
     r.lines.append(f"setup      OpenVLA, dataset key {key!r}: {reg.file}:{reg.line} -> {reg.func} (line {reg.def_line})")
@@ -87,11 +89,22 @@ def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
         a = np.concatenate([e.action[:, last] for e in eps]) if eps else np.zeros(1)
         lo, hi = float(np.nanmin(a)), float(np.nanmax(a))
         name = (eps[0].names.get("action") or [f"action[{last}]"] * (last + 1))[last] if eps else "?"
+    if g is None and closes_at is None:
+        cols = ((eps[0].names.get("action") or [f"action[{i}]" for i in range(eps[0].action.shape[1])])
+                if eps else [])
+        col_str = ", ".join(cols) if cols else "none"
+        r.lines.append(f"recording  no gripper joint found (action columns: {col_str})")
+        r.lines.append(f"verdict    CANNOT TELL: this recording has no gripper joint lampic can find "
+                       f"(action columns: {col_str}). setup-check only judges grippers. "
+                       f"If the gripper is under another name, pass --gripper NAME.")
+        return r
     if not measured and closes_at is None and ask is not None and eps and hi > lo:
         closes_at = ask(name, lo, hi)
     if not measured and closes_at is None:
         r.lines.append(f"recording  cannot tell which way this recording closes the gripper: {why}. If you know "
                        f"which command value closes it, run it in a terminal to be asked, or pass --closes-at VALUE")
+        r.lines.append(f"verdict    CANNOT TELL: {why} to see which way this recording closes the gripper. "
+                       f"Run it in a terminal to be asked, or pass --closes-at VALUE.")
         return r
     mid = (lo + hi) / 2
     if closes_at is not None:
@@ -131,6 +144,7 @@ def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
                 taught_o.append(np.median(out[~cm]))
     except Unsupported as ex:
         r.lines.append(f"train      could not replay {reg.func}: {ex}")
+        r.lines.append(f"verdict    CANNOT TELL: could not replay {reg.file}:{reg.def_line} ({ex}).")
         return r
     tc, to = float(np.median(taught_c)), float(np.median(taught_o))
     shown = "; ".join(f"line {s.line}: {s.text}" for s in steps) or "(no gripper operation)"
@@ -261,13 +275,64 @@ def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
                 if msg:
                     r.fixes.append(msg)
     bad = (not train_ok) or env_ok is False or bool(collapsed and not range_unknown)
+    if not bad and not range_unknown and ov.eval is not None and env in ENV_CONVENTION and robot is not None:
+        ec = G.CONVENTIONS[ENV_CONVENTION[env]]
+        env_close_bigger = not ec.higher_is_open
+        emid = (ec.lo + ec.hi) / 2
+        dp_info: dict[str, dict[str, float]] = {}
+        head_list = heads or [("model", None)]
+        for hname, _clip in head_list:
+            c_seen, o_seen = seen[hname]
+            if abs(o_seen - c_seen) < 1e-8:
+                continue
+            grid = np.linspace(c_seen, o_seen, 201)
+            try:
+                swept, _ = ov.deploy(unnorm(grid))
+            except Unsupported:
+                continue
+            is_open = (swept < emid) if env_close_bigger else (swept > emid)
+            flips = np.where(is_open[:-1] != is_open[1:])[0]
+            if len(flips) != 1:
+                continue
+            idx = int(flips[0])
+            lo_g, hi_g = float(grid[idx]), float(grid[idx + 1])
+            lo_open = bool(is_open[idx])
+            for _ in range(12):
+                mid_g = 0.5 * (lo_g + hi_g)
+                mid_out = float(ov.deploy(unnorm(np.array([mid_g])))[0][0])
+                mid_open = (mid_out < emid) if env_close_bigger else (mid_out > emid)
+                if mid_open == lo_open:
+                    lo_g = mid_g
+                else:
+                    hi_g = mid_g
+            thresh = float(0.5 * (lo_g + hi_g))
+            frac = float((thresh - c_seen) / (o_seen - c_seen))
+            dp_info[hname] = {"threshold": thresh, "fraction": float(frac)}
+            if frac < 0.35 or frac > 0.65:
+                cmp_word = "above" if o_seen > c_seen else "below"
+                hlabel = f"{hname} head" if hname != "model" else "model"
+                where_line = f" (line {steps[-1].line})" if steps else ""
+                r.warnings.append(
+                    f"the robot reads anything {cmp_word} {_fmt(thresh)} as open, but your {hlabel} is taught "
+                    f"{_fmt(c_seen)} = close and {_fmt(o_seen)} = open (decision point at {round(100 * frac)}% "
+                    f"of the span instead of the middle). Keep the transform output in "
+                    f"{_fmt(want_c)}..{_fmt(want_o)}{where_line}."
+                )
+        if dp_info:
+            r.data["decision_points"] = dp_info
+
     r.status = "mismatch" if bad else ("unknown" if range_unknown else "ok")
     if range_unknown and not bad:
         v = ("CANNOT TELL: the direction is right, but the gripper is outside OpenVLA's range and lampic "
              "could not read whether your config normalizes it (see the range line)")
     elif not bad:
-        v = ("OK: the gripper reaches the model and the robot the right way round" if env_ok else
-             "OK: the model is taught the gripper the right way round (deploy side not checked)")
+        if r.warnings:
+            nw = len(r.warnings)
+            v = (f"OK, {nw} warning{'s' if nw != 1 else ''}: "
+                 f"the gripper reaches the model and the robot the right way round")
+        else:
+            v = ("OK: the gripper reaches the model and the robot the right way round" if env_ok else
+                 "OK: the model is taught the gripper the right way round (deploy side not checked)")
     elif collapsed and train_ok:
         v = "GRIPPER LOST: the model can't tell open from closed after your config's scaling (see fix)"
     elif env_ok is False and not train_ok:

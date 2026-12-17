@@ -143,6 +143,32 @@ rows:
     expected_verdict_prefix: "OK"
     expected_not_contains: ["warning"]
 
+  - id: 4a-17b
+    group: 4a
+    cwd: brk/b-oft
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK, 1 warning"
+    expected_contains: ["0.5", "L1/diffusion head"]
+
+  - id: 4a-17b-strict
+    group: 4a
+    cwd: brk/b-oft
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops", "--strict"]
+    expected_exit: 1
+    expected_verdict_prefix: "OK, 1 warning"
+
+  - id: 4a-17c
+    group: 4a
+    cwd: brk/b-mini
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+    expected_not_contains: ["warning"]
+
   - id: 4a-18
     group: 4a
     cwd: brk/c
@@ -182,7 +208,9 @@ rows:
     stdin: none
     command: ["setup-check", "lerobot/pusht", "--key", "libero_10_no_noops"]
     expected_exit: 2
-    expected_verdict_prefix: "CANNOT TELL"
+    expected_verdict_prefix: "CANNOT TELL: this recording has no gripper joint"
+    expected_contains: ["--gripper NAME"]
+    expected_not_contains: ["see the line above", "--closes-at"]
 
   - id: 4a-23
     group: 4a
@@ -255,7 +283,7 @@ rows:
     stdin: none
     command: ["setup-check", "physical-intelligence/libero"]
     expected_exit: 2
-    expected_contains: ["libero_10_no_noops", "libero_spatial_no_noops"]
+    expected_contains: ["libero_10_no_noops", "libero_spatial_no_noops", "run: lampic setup-check physical-intelligence/libero --key"]
 
   - id: 4b-pi-nontty-oft
     group: 4b
@@ -355,6 +383,7 @@ rows:
     command: ["setup-check", "lerobot/LIBERO_10-Cosmoss_TYPO"]
     expected_exit: 2
     expected_contains: ["no Hugging Face dataset named"]
+    expected_not_contains: ["detected   "]
 
   # =========================================================================
   # 4c. Audit rows

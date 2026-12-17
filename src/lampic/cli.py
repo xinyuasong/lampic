@@ -141,6 +141,33 @@ def _hf_token() -> str | None:
         return None
 
 
+def _err(msg: str) -> None:
+    sys.stdout.flush()
+    print(msg, file=sys.stderr, flush=True)
+
+
+def _check_hf_exists(source: str, revision: str | None = None) -> None:
+    """Verify a Hugging Face dataset exists before printing detected setup lines."""
+    if not _is_hub_id(source):
+        return
+    parts = source.split("/")
+    if len(parts) < 2:
+        return
+    repo_id = "/".join(parts[:2])
+    try:
+        from huggingface_hub import HfApi
+        from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
+    except Exception:
+        return
+    try:
+        HfApi().dataset_info(repo_id, revision=revision)
+    except (RepositoryNotFoundError, GatedRepoError) as e:
+        raise _plain_hf_error(e, source) from e
+    except Exception:
+        # Offline or transient network issues are handled during the actual load.
+        return
+
+
 
 def _check_args(args) -> dict:
     """Options for the headline checks, passed to run_audit()."""
@@ -185,7 +212,11 @@ def _detect_setup(args, detected: list[str]) -> tuple[str, str, str | None]:
                 detected.append(f"detected   dataset key: {key} (you picked it)")
         if key is None:
             hint = f": one of {', '.join(choices[:8])}" if choices else ""
-            raise ValueError(f"can't tell which dataset key {args.source} trains under; pass --key{hint}")
+            key_arg = "<one of the keys above>" if choices else "DATASET_KEY"
+            raise ValueError(
+                f"can't tell which dataset key {args.source} trains under; pass --key{hint}\n"
+                f"  run: lampic setup-check {args.source} --key {key_arg}"
+            )
         if not detected or not detected[-1].endswith("(you picked it)"):
             detected.append(f"detected   dataset key: {key} (from the dataset name)")
     env = args.env
@@ -230,31 +261,35 @@ def _run_setup_check_cmd(args, log) -> int:
     try:  # the checkout and the key first: no download for a typo
         args.repo, args.key, args.env = _detect_setup(args, detected)
         open_openvla(args.repo, args.key, args.env)
+        _check_hf_exists(args.source, args.revision)
     except KeyError as ex:
-        print(f"lampic setup-check: {ex.args[0]}", file=sys.stderr)
+        _err(f"lampic setup-check: {ex.args[0]}")
         return 2
     except (FileNotFoundError, OSError, ValueError, SyntaxError) as ex:
-        print(f"lampic setup-check: {ex}", file=sys.stderr)
+        _err(f"lampic setup-check: {ex}")
         return 2
     if detected and not args.json:
-        print("\n".join(detected))
+        print("\n".join(detected), flush=True)
     try:
         ds, _ = _load_source(args, log)
         r = check_openvla(ds, args.repo, args.key, env=args.env, explicit_gripper=args.gripper,
                           closes_at=args.closes_at, ask=_ask_closes if _interactive(args) else None)
     except (FileNotFoundError, OSError, ValueError) as ex:
-        print(f"lampic setup-check: {ex}", file=sys.stderr)
+        _err(f"lampic setup-check: {ex}")
         return 2
     if r.status == "unknown" and not (r.lines and r.lines[-1].startswith("verdict")):
-        r.lines.append("verdict    CANNOT TELL: see the line above")
+        r.lines.append("verdict    CANNOT TELL: lampic stopped before it could judge (please report this)")
     if args.json:
         r.data["detected"] = detected
-        print(json.dumps({"status": r.status, "lines": r.lines, "fixes": r.fixes, "data": r.data}, indent=2,
-                         default=float))
-    else:  # the answer first, then what to change, then how lampic got there
+        print(json.dumps({"status": r.status, "lines": r.lines, "fixes": r.fixes,
+                          "warnings": r.warnings, "data": r.data}, indent=2, default=float))
+    else:  # the answer first, then warnings / what to change, then how lampic got there
         verdict = next((ln for ln in reversed(r.lines) if ln.startswith("verdict")), None)
         if verdict:
             print("\n" + verdict[len("verdict"):].strip())
+        if r.warnings:
+            for w in r.warnings:
+                print(f"  {w}")
         if r.fixes:
             print("\nfix:")
             for f in r.fixes:
@@ -263,6 +298,8 @@ def _run_setup_check_cmd(args, log) -> int:
         for ln in r.lines:
             if ln is not verdict:
                 print(f"  {ln}")
+    if getattr(args, "strict", False) and r.status == "ok" and r.warnings:
+        return 1
     return {"ok": 0, "mismatch": 1}.get(r.status, 2)
 
 
@@ -276,7 +313,7 @@ def _run_audit_cmd(args, log) -> int:
     from .config import Thresholds, apply_overrides
 
     def fail(msg: str) -> int:
-        print(f"lampic: {msg}", file=sys.stderr)
+        _err(f"lampic: {msg}")
         if getattr(args, "json", False):  # a CI script always gets JSON back
             from . import __version__
 
@@ -358,22 +395,19 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
 _SHOW_EPISODES = 15
 
 
-def _clip(text: str, width: int, lines: int = 1, indent: str = "") -> str:
-    """TEXT in at most LINES lines of WIDTH, cut at a word with an ellipsis; later lines get INDENT."""
+def _wrap(text: str, width: int, indent: str = "") -> str:
+    """Wrap TEXT to WIDTH without cutting sentences; continuation lines get INDENT."""
     import textwrap
 
     text = " ".join(str(text).split())
     width = max(20, width)
     wrapped = textwrap.wrap(text, width) or [""]
-    if len(wrapped) > lines:
-        last = textwrap.shorten(" ".join(wrapped[lines - 1:]), width, placeholder="…")
-        wrapped = wrapped[: lines - 1] + [last]
     return ("\n" + indent).join(wrapped)
 
 
 def _ep_list(ids: list[int], n: int = 12) -> str:
     ids = sorted(ids)
-    more = f", … {len(ids) - n} more" if len(ids) > n else ""
+    more = f", and {len(ids) - n} more, listed in the report" if len(ids) > n else ""
     return ", ".join(str(i) for i in ids[:n]) + more
 
 
@@ -403,7 +437,7 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
             errs = [f for f in fs if f["severity"] == "error"] or fs
             more = f" (+{len(fs) - 1} more)" if len(fs) > 1 else ""
             msg = errs[0]["message"] if errs else "could not be read"
-            out.append(f"  ep {i:<5} " + _clip(msg, width - 12 - len(more)) + more)
+            out.append(f"  ep {i:<5} " + _wrap(msg + more, width - 11, indent=" " * 11))
         if len(q) > _SHOW_EPISODES:
             out.append(f"  … and {len(q) - _SHOW_EPISODES} more, listed in the report")
 
@@ -423,21 +457,22 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
             n = len(ids)
             out.append(f"  {labels.get(key, key)}: {n} episode{'s' if n != 1 else ''} ({_ep_list(ids)})")
             ex_i, ex_msg = example[key]
-            out.append("    e.g. ep " + str(ex_i) + ": " + _clip(ex_msg, width - 16))
+            prefix = f"    e.g. ep {ex_i}: "
+            out.append(prefix + _wrap(ex_msg, width - len(prefix), indent=" " * len(prefix)))
 
     ds_warn = [f for f in doc["dataset_findings"] if f["severity"] in ("error", "warn")]
     if ds_warn:
         out.append("\nWhole dataset")
         for f in ds_warn:
             tag = "ERROR" if f["severity"] == "error" else "WARN "
-            out.append(f"  {tag} " + _clip(f["message"], width - 8, lines=2, indent=" " * 8))
+            out.append(f"  {tag} " + _wrap(f["message"], width - 8, indent=" " * 8))
 
     measured = [f for f in doc["dataset_findings"]
                 if f["severity"] == "info" and f["code"] in ("gripper.convention", "lag.typical")]
     if measured:
         out.append("\nMeasured")
         for f in measured:
-            out.append("  " + _clip(f["message"], width - 4, lines=2, indent="    "))
+            out.append("  " + _wrap(f["message"], width - 4, indent="    "))
     sampled = [f for f in doc["dataset_findings"] if f["code"] == "video.sampled"]
     if sampled and sampled[0].get("value") is not None:
         out.append(f"  video checked on {int(sampled[0]['value'])} of the episodes; --full-video checks them all")
@@ -634,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
     except ModuleNotFoundError as e:
         if os.environ.get("LAMPIC_DEBUG"):
             traceback.print_exc()
-        print(_missing_extra(e), file=sys.stderr)
+        _err(_missing_extra(e))
         return 2
 
 
@@ -704,6 +739,7 @@ def _main(argv: list[str] | None = None) -> int:
                          "(e.g. big objects the fingers never close far on)")
     sc.add_argument("--revision", help="Hugging Face dataset revision")
     sc.add_argument("--cache-dir", help="where Hugging Face downloads go (default ~/.cache/lampic)")
+    sc.add_argument("--strict", action="store_true", help="exit 1 on setup-check warnings")
     sc.add_argument("--json", action="store_true", help="print the result as JSON")
     sc.add_argument("--quiet", action="store_true")
 
@@ -720,7 +756,7 @@ def _main(argv: list[str] | None = None) -> int:
     args.record_args = record_args
     if args.cmd == "watch":
         return _run_watch(args)
-    log = (lambda *x: None) if args.quiet else (lambda *x: print(*x, file=sys.stderr, flush=True))
+    log = (lambda *x: None) if args.quiet else (lambda *x: (sys.stdout.flush(), print(*x, file=sys.stderr, flush=True)))
     if args.cmd == "audit":
         return _run_audit_cmd(args, log)
     if args.cmd == "setup-check":

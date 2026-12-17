@@ -101,6 +101,29 @@ def _build_variants(cache_dir: Path, rebuild: bool) -> None:
             "    gripper_action = invert_gripper_actions(gripper_action)",
         )
 
+    # brk/b-oft: clip removed on openvla-oft
+    brk_b_oft = brk_root / "b-oft"
+    if rebuild or not brk_b_oft.exists():
+        _copy_fresh(openvla_oft, brk_b_oft)
+        _replace_in_func(
+            brk_b_oft / "prismatic/vla/datasets/rlds/oxe/transforms.py",
+            "def libero_dataset_transform",
+            orig_line,
+            "    gripper_action = invert_gripper_actions(gripper_action)",
+        )
+
+    # brk/b-mini: clip removed on openvla-mini
+    openvla_mini = cache_dir / "openvla-mini"
+    brk_b_mini = brk_root / "b-mini"
+    if rebuild or not brk_b_mini.exists():
+        _copy_fresh(openvla_mini, brk_b_mini)
+        _replace_in_func(
+            brk_b_mini / "prismatic/vla/datasets/rlds/oxe/transforms.py",
+            "def libero_dataset_transform",
+            orig_line,
+            "    gripper_action = invert_gripper_actions(gripper_action)",
+        )
+
     # brk/c: extra deploy flip
     brk_c = brk_root / "c"
     if rebuild or not brk_c.exists():
