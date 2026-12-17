@@ -31,15 +31,15 @@ from .context import Context, build_context
 from .schema import ERROR, INFO, WARN, SEVERITY_RANK, Dataset, Finding, VideoFeatures
 
 CHECKS = [
-    ("schema", "Schema / key swaps"),
-    ("integrity", "NaN/Inf and frozen encoders"),
-    ("flat", "q01/q99 normalisation blow-ups, stale stats"),
-    ("idle", "Dead-band idle tails"),
-    ("spikes", "Joint velocity/jerk spikes"),
-    ("video", "Black / frozen / dropped frames"),
-    ("lag", "Camera-to-joint lag (ms)"),
-    ("sign", "Command/measured sign and calibration"),
-    ("gripper", "Gripper open/close convention"),
+    ("schema", "Broken or mislabelled columns"),
+    ("integrity", "Bad values, stuck sensors, duplicates"),
+    ("flat", "Normalisation stats that blow up"),
+    ("idle", "Robot not moving"),
+    ("spikes", "Glitches and spikes"),
+    ("video", "Bad video (black, frozen, dropped)"),
+    ("lag", "Camera late vs joints"),
+    ("sign", "Command and reading disagree"),
+    ("gripper", "Gripper direction"),
     ("split", "Train/validation split risks"),
 ]
 

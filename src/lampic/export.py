@@ -19,14 +19,11 @@ import re
 from fractions import Fraction
 from typing import Any
 
-import av
-import cv2
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from . import __version__
-from . import video_decode as vd
 from .schema import Dataset, Episode, VideoRef
 
 _SAFE_CAM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -76,6 +73,11 @@ def _read_source_tasks(ds: Dataset) -> dict[int, list[str]]:
 
 def _read_full_frames_rgb(ref: VideoRef, fps: float) -> list[np.ndarray]:
     """Read full-resolution RGB uint8 frames for one episode from mp4, in-memory bytes, or hdf5."""
+    import av  # video extra, only needed when there is video
+    import cv2
+
+    from . import video_decode as vd
+
     frames: list[np.ndarray] = []
     if ref.kind == "mp4":
         with av.open(ref.path) as c:
@@ -149,6 +151,7 @@ class _VideoPacker:
         self.height: int | None = None
 
     def _open_new(self, width: int, height: int) -> None:
+        import av
         self.close()
         w = max(2, width - (width % 2))
         h = max(2, height - (height % 2))
@@ -173,6 +176,8 @@ class _VideoPacker:
         self.frame_offset = 0
 
     def append_episode(self, frames: list[np.ndarray]) -> dict[str, Any]:
+        import av
+        import cv2
         if not frames:
             raise ValueError(f"no decodable frames for camera {self.video_key}")
         h0, w0 = frames[0].shape[:2]

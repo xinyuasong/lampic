@@ -106,7 +106,8 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
             secs = L / ep.fps
             if L > 0 and (secs >= min_tail_s or (L / n >= min_tail_frac and secs >= 0.5)):
                 out.append(Finding("idle", f"idle.{name}", WARN,
-                                   f"{name} idle stretch of {secs:.1f} s ({100 * L / n:.0f}% of the episode) inside the dead-band",
+                                   f"robot and command still for the {'first' if name == 'leading' else 'last'} {secs:.1f} s "
+                                   f"({100 * L / n:.0f}% of the episode): trim it, or the policy learns to wait",
                                    episode=ep.index, frames=rng, value=float(secs)))
     if n_all:
         share = n_idle / n_all

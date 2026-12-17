@@ -101,7 +101,10 @@ def _load_source(args, log):
         fps=args.fps,
         video=not args.no_video,
     )
-    log(f"loaded {len(ds.episodes)} episodes ({ds.fmt} {ds.version}, {ds.fps:g} fps) in {time.time() - t0:.1f} s")
+    secs = time.time() - t0
+    log(f"loaded {len(ds.episodes)} episodes ({ds.fmt} {ds.version}, {ds.fps:g} fps) in {secs:.1f} s")
+    if secs > 20 and _is_hub_id(args.source) and not _hf_token():
+        log("tip: Hugging Face slows down anonymous downloads; `hf auth login` (free account) makes them faster")
     return ds, eps
 
 
@@ -122,6 +125,21 @@ def _plain_hf_error(e: Exception, source: str) -> Exception:
         return FileNotFoundError("Hugging Face is limiting downloads from this network. Sign in for a higher "
                                  "limit (free): run `hf auth login`, then try again")
     return e
+
+
+def _is_hub_id(source: str) -> bool:
+    return ("/" in source and not os.path.exists(source) and "://" not in source
+            and not source.startswith((".", "/", "~")))
+
+
+def _hf_token() -> str | None:
+    try:
+        from huggingface_hub import get_token
+
+        return get_token()
+    except Exception:
+        return None
+
 
 
 def _check_args(args) -> dict:
@@ -278,7 +296,7 @@ def _run_audit_cmd(args, log) -> int:
     except Exception as e:
         if os.environ.get("LAMPIC_DEBUG"):
             traceback.print_exc()
-        return fail(f"cannot read {args.source}: {e}")
+        return fail(str(e) if isinstance(e, FileNotFoundError) else f"cannot read {args.source}: {e}")
     if not ds.episodes and not any(f.severity == "error" for f in ds.load_findings):
         asked = (f" (asked for episodes {args.episodes})" if args.episodes else
                  f" (asked for {args.max_episodes})" if args.max_episodes is not None else "")
@@ -333,19 +351,100 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
     if getattr(args, "json", False):
         print(json.dumps(doc, default=str))
     elif not args.quiet:
-        print(f"\n{'PASS' if s['passed'] else 'FAIL'}  {s['episodes_checked']} episodes · "
-              f"{s['quarantined']} quarantined ({s['quarantined_pct']}%) · {s['warned']} warned · {s['seconds']} s")
-        for key, c in s["checks"].items():
-            if c["ran"] and (c["episodes_error"] or c["episodes_warn"] or c["dataset_findings"]):
-                print(
-                    f"  {c['label']:<34} error eps {c['episodes_error']:>4}   "
-                    f"warn eps {c['episodes_warn']:>4}   dataset {c['dataset_findings']}"
-                )
-        if doc["quarantine_episodes"]:
-            ids = doc["quarantine_episodes"]
-            print(f"  quarantine: {ids[:30]}{' ...' if len(ids) > 30 else ''}")
-        print(f"  wrote {qpath}\n  wrote {hpath}" + (f"\n  wrote {dpath}" if dpath else ""))
+        print(_summary_text(doc, hpath, qpath, dpath))
     return 0 if s["passed"] else 1
+
+
+_SHOW_EPISODES = 15
+
+
+def _clip(text: str, width: int, lines: int = 1, indent: str = "") -> str:
+    """TEXT in at most LINES lines of WIDTH, cut at a word with an ellipsis; later lines get INDENT."""
+    import textwrap
+
+    text = " ".join(str(text).split())
+    width = max(20, width)
+    wrapped = textwrap.wrap(text, width) or [""]
+    if len(wrapped) > lines:
+        last = textwrap.shorten(" ".join(wrapped[lines - 1:]), width, placeholder="…")
+        wrapped = wrapped[: lines - 1] + [last]
+    return ("\n" + indent).join(wrapped)
+
+
+def _ep_list(ids: list[int], n: int = 12) -> str:
+    ids = sorted(ids)
+    more = f", … {len(ids) - n} more" if len(ids) > n else ""
+    return ", ".join(str(i) for i in ids[:n]) + more
+
+
+def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -> str:
+    """The terminal answer to an audit: the verdict, then why each episode is out, in plain words."""
+    import shutil
+
+    width = max(80, min(120, shutil.get_terminal_size((100, 24)).columns))
+    s = doc["summary"]
+    labels = {k: c["label"] for k, c in s["checks"].items()}
+    eps = doc["episodes"]
+    q, w = doc["quarantine_episodes"], [i for i in doc["warn_episodes"] if i not in doc["quarantine_episodes"]]
+    out = []
+    head = f"{s['episodes_checked']} episodes checked in {s['seconds']} s"
+    if s["passed"] and not q and not w:
+        out.append(f"\nPASS  {head}: nothing to keep out of training")
+    else:
+        parts = [f"{len(q)} to keep out of training" if q else "none to keep out of training"]
+        if w:
+            parts.append(f"{len(w)} worth a look")
+        out.append(f"\n{'PASS' if s['passed'] else 'FAIL'}  {head}: " + ", ".join(parts))
+
+    if q:
+        out.append("\nKeep out of training")
+        for i in q[:_SHOW_EPISODES]:
+            fs = eps.get(str(i), {}).get("findings", [])
+            errs = [f for f in fs if f["severity"] == "error"] or fs
+            more = f" (+{len(fs) - 1} more)" if len(fs) > 1 else ""
+            msg = errs[0]["message"] if errs else "could not be read"
+            out.append(f"  ep {i:<5} " + _clip(msg, width - 12 - len(more)) + more)
+        if len(q) > _SHOW_EPISODES:
+            out.append(f"  … and {len(q) - _SHOW_EPISODES} more, listed in the report")
+
+    if w:
+        groups: dict[str, list] = {}
+        example: dict[str, tuple] = {}
+        for i in w:
+            for f in eps.get(str(i), {}).get("findings", []):
+                if f["severity"] != "warn":
+                    continue
+                key = f["check"]
+                if i not in groups.setdefault(key, []):
+                    groups[key].append(i)
+                example.setdefault(key, (i, f["message"]))
+        out.append("\nWorth a look")
+        for key, ids in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+            n = len(ids)
+            out.append(f"  {labels.get(key, key)}: {n} episode{'s' if n != 1 else ''} ({_ep_list(ids)})")
+            ex_i, ex_msg = example[key]
+            out.append("    e.g. ep " + str(ex_i) + ": " + _clip(ex_msg, width - 16))
+
+    ds_warn = [f for f in doc["dataset_findings"] if f["severity"] in ("error", "warn")]
+    if ds_warn:
+        out.append("\nWhole dataset")
+        for f in ds_warn:
+            tag = "ERROR" if f["severity"] == "error" else "WARN "
+            out.append(f"  {tag} " + _clip(f["message"], width - 8, lines=2, indent=" " * 8))
+
+    measured = [f for f in doc["dataset_findings"]
+                if f["severity"] == "info" and f["code"] in ("gripper.convention", "lag.typical")]
+    if measured:
+        out.append("\nMeasured")
+        for f in measured:
+            out.append("  " + _clip(f["message"], width - 4, lines=2, indent="    "))
+    sampled = [f for f in doc["dataset_findings"] if f["code"] == "video.sampled"]
+    if sampled and sampled[0].get("value") is not None:
+        out.append(f"  video checked on {int(sampled[0]['value'])} of the episodes; --full-video checks them all")
+
+    out.append(f"\nWhy, with plots and frames: {hpath}")
+    out.append(f"Verdicts for scripts:      {qpath}" + (f"\nDetected objects:          {dpath}" if dpath else ""))
+    return "\n".join(out)
 
 
 def _run_export_cmd(args, log) -> int:
@@ -517,6 +616,18 @@ def _missing_extra(e: ModuleNotFoundError) -> str:
     return f'lampic: {why} needs an optional part: pip install "lampic[{extra}]"{tip}'
 
 
+START_HERE = f"""lampic {__version__}: check robot training data before you train on it.
+
+Training OpenVLA? Inside your openvla (or openvla-oft) checkout:
+  lampic setup-check lerobot/LIBERO_10-Cosmos3     is the gripper learned the right way round?
+
+Check every episode of a dataset (LeRobot, MCAP, HDF5, RLDS, Zarr; local folder or Hugging Face id):
+  lampic audit lerobot/svla_so100_stacking         which episodes to keep out of training, and why
+  lampic export ./my_dataset --out clean           write only the clean episodes
+
+More: lampic audit --help, lampic setup-check --help"""
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
@@ -597,6 +708,9 @@ def _main(argv: list[str] | None = None) -> int:
     sc.add_argument("--quiet", action="store_true")
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv:
+        print(START_HERE)
+        return 0
     record_args: list[str] = []
     if raw_argv[:1] == ["watch"] and "--" in raw_argv:
         sep = raw_argv.index("--")

@@ -126,26 +126,52 @@ stop on the object while the command keeps squeezing.
   helpers). Anything else, for example `tf.py_function`, stops with "could not replay" and exit
   code 2 rather than guessing.
 
-## What it catches that a training run will not tell you
+## Every check, in plain words
 
-| Check | What it catches | Severity |
-|-------|-----------------|----------|
-| Gripper convention | which way each episode closes the gripper, read from the physics (the command keeps pushing while the jaws are stalled on an object); episodes recorded the other way round; mixed scales; with `--target`, a dataset that closes the opposite way to OpenVLA, LIBERO, DROID or OpenPI ALOHA, with the formula to fix it | error |
-| Normalisation blow-ups | replays the LeRobot and OpenPI quantile formulas on every frame: joints where q01 and q99 are so close that normal motion maps to hundreds (or past FP16 range); stale `norm_stats.json`; collapsed quantiles; a constant joint that FP16 normalisation turns into NaN; with `--norm-stats`, stats a checkpoint will use (OpenPI `norm_stats.json`, LeRobot `stats.json`, a LeRobot policy's normaliser `.safetensors` or its checkpoint folder) that do not match this data | error / warn |
-| Camera-to-joint lag (ms) | per episode and camera: brightness-normalised optical flow on the arm's own image region, cross-correlated with joint speed; flicker and moving backgrounds do not count as motion | warn / error |
-| Camera role swap | wrist and fixed cameras told apart by how much of the image changes; a whole dataset whose `wrist` key holds the fixed view (or the reverse) | error |
-| Schema / key swaps | missing or mis-shaped columns, frame_index/timestamp breaks, action channel tracking the wrong state channel, episodes with fewer than 3 rows, channels named like a quaternion that are not unit length (axis-angle saved under quaternion names) | error / warn |
-| NaN/Inf, frozen encoders | non-finite values; a joint stuck on one value for 1 s or more while its command moves | error |
-| Duplicate episodes | the same state and action trajectory saved twice (also when one copy starts up to 10 frames later): it counts double in training and can land in both train and test | error |
-| Idle stretches | leading/trailing stretches where nothing moves; episodes that are mostly idle; a dataset where most frames are idle | warn / error |
-| Stats file | features with no entry in `stats.json`, missing quantile keys, stats computed on other episodes than the ones here, gaps in episode numbering | error / warn |
-| Episode metadata | lengths and row ranges that disagree with the rows; LeRobot v3 video segments whose span does not match the episode or that overlap another episode's (LeRobot then decodes the wrong frames without an error); v3 data files that no episode points to (left behind after an edit); a picture size in info.json that differs from the video files | error / warn |
-| Gripper overload | the command keeps squeezing well past a gripper stalled on an object for seconds | warn |
-| Split risks | the last episodes look unlike the rest (a tail validation split holds out unseen conditions); episodes come in near-identical recording blocks | warn |
-| Spikes | one-to-three-frame glitches, exact-zero encoder dropouts, all-zero frames | error |
-| Video | black or frozen frames while the robot moves or while another camera of the same episode keeps changing, timestamp gaps, frame count vs data rows | error |
-| Scene change | something moves in a fixed camera's picture while the arm stands still: usually a person's hand doing the task or resetting the scene, or someone walking past. With `--detect`, a small object detector (YOLOX-Tiny, COCO classes, Apache-2.0, 20 MB downloaded once) names what moved and writes its tracked boxes per frame to `detections.json` | warn |
-| Command/measured sign | command and measured position moving in opposite directions within an episode | error |
+**Against your training code** (`lampic setup-check`: OpenVLA, OpenVLA-OFT, openvla-mini)
+
+- **Gripper backwards for your setup.** Replays your dataset transform and your eval script on the
+  recording. Catches a model taught to close when it should open, and a robot sent the wrong command
+  at deploy time. Prints the file and line, and an edit to paste. Says "could not tell" rather than guess.
+
+**On the dataset alone** (`lampic audit`: LeRobot, MCAP, HDF5, RLDS, Zarr)
+
+1. **Gripper direction.** Works out which way each episode closes the gripper from the physics (the
+   fingers stop on the object while the command keeps squeezing). Catches episodes recorded the other
+   way round and mixed scales. With `--target`, catches a dataset that closes the opposite way to
+   OpenVLA, LIBERO, DROID or OpenPI ALOHA, and gives the formula to fix it.
+2. **Gripper over-squeezing.** The command keeps squeezing for seconds past a gripper that has
+   stopped on an object. A policy copies that and holds the servo at stall.
+3. **Normalisation stats that blow up.** Replays the LeRobot and OpenPI formulas on every frame.
+   Catches joints whose stats turn normal motion into huge numbers (or past FP16), a constant joint
+   that becomes NaN, and stats files that are stale, missing keys or computed on other episodes.
+   With `--norm-stats`, checks the stats a checkpoint will use against this data.
+4. **Camera late vs joints.** How many milliseconds each camera lags the joints, per episode
+   (optical flow on the arm against joint speed; flicker and moving backgrounds don't count).
+5. **Cameras mislabelled.** A `wrist` camera that is really the fixed view, or the reverse.
+6. **Something else moves.** A person's hand does the task or resets the scene, or someone walks
+   past, while the robot stands still. `--detect` names what moved (YOLOX-Tiny, COCO classes, 20 MB
+   downloaded once) and writes its boxes to `detections.json`.
+7. **Bad video.** Black or frozen frames while the robot moves (or while another camera keeps
+   changing), timestamp gaps, and a frame count that doesn't match the data rows.
+8. **Robot not moving.** Whole episodes where nothing was demonstrated, long still stretches at the
+   start or end, and a dataset that is mostly still.
+9. **Stuck sensor.** A joint reading that stays on one value for 1 s or more while its command moves.
+10. **Glitches.** One-to-three-frame spikes, exact-zero dropouts, all-zero frames, NaN or Inf values.
+11. **Command and reading disagree.** The command and the measured joint move in opposite directions.
+12. **Broken or mislabelled columns.** Missing or mis-shaped columns, frame index or timestamp breaks,
+    an action channel that tracks the wrong joint, episodes under 3 rows, "quaternions" that are not
+    unit length.
+13. **Bookkeeping errors.** Episode lengths or video segments that point at the wrong frames (LeRobot
+    then trains on another episode's pictures without an error), data files no episode points to, a
+    picture size that differs from the video files, gaps in episode numbering.
+14. **Duplicate episodes.** The same take saved twice, even when one copy starts up to 10 frames
+    later. It counts double in training and can land in both train and test.
+15. **Split risks.** Takes that come in near-identical blocks, or last episodes that look unlike the
+    rest, so a random or tail validation split overstates how well the policy generalises.
+
+**Other commands:** `lampic export` writes only the clean episodes as a new LeRobot v3.0 dataset;
+`lampic watch` checks each teleop take as it is recorded and offers keep / re-record / discard.
 
 Every threshold is relative to that joint's own behaviour across the dataset, so the same
 defaults work for degrees, radians or raw ticks. Thresholds live in `src/lampic/config.py` and
