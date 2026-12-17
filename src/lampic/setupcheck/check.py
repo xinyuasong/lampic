@@ -89,9 +89,17 @@ def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
         a = np.concatenate([e.action[:, last] for e in eps]) if eps else np.zeros(1)
         lo, hi = float(np.nanmin(a)), float(np.nanmax(a))
         name = (eps[0].names.get("action") or [f"action[{last}]"] * (last + 1))[last] if eps else "?"
-    if g is None and closes_at is None:
-        cols = ((eps[0].names.get("action") or [f"action[{i}]" for i in range(eps[0].action.shape[1])])
-                if eps else [])
+    anames = (eps[0].names.get("action") or []) if eps else []
+    snames = (eps[0].names.get("observation.state") or eps[0].names.get("state") or []) if eps else []
+    has_gripper_col = (
+        g is not None
+        or bool(explicit_gripper)
+        or any(G.is_gripper(n) for n in anames)
+        or any(G.is_gripper(n) for n in snames)
+        or (bool(eps) and eps[0].action.shape[1] >= 7)
+    )
+    if not has_gripper_col and closes_at is None:
+        cols = (anames or [f"action[{i}]" for i in range(eps[0].action.shape[1])]) if eps else []
         col_str = ", ".join(cols) if cols else "none"
         r.lines.append(f"recording  no gripper joint found (action columns: {col_str})")
         r.lines.append(f"verdict    CANNOT TELL: this recording has no gripper joint lampic can find "
