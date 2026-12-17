@@ -26,11 +26,11 @@ Issues = "https://github.com/xinyuasong/lampic/issues"
 video = ["av>=12", "opencv-python-headless>=4.8"]
 mcap = ["mcap>=1.1", "mcap-ros2-support>=0.5"]
 hdf5 = ["h5py>=3.10"]
-zarr = ["numcodecs>=0.12"]
+zarr = ["numcodecs>=0.15.2,!=0.16.0,!=0.16.1,!=0.16.2,!=0.16.3,!=0.16.4,!=0.16.5,!=0.17.0"]
 live = ["rich>=13", "opencv-python-headless>=4.8"]
 all = ["av>=12", "opencv-python-headless>=4.8", "mcap>=1.1", "mcap-ros2-support>=0.5", "h5py>=3.10",
-       "numcodecs>=0.12", "rich>=13"]
-dev = ["pytest>=7", "ruff>=0.4", "numcodecs>=0.12", "av>=12", "opencv-python-headless>=4.8", "mcap>=1.1",
+       "numcodecs>=0.15.2,!=0.16.0,!=0.16.1,!=0.16.2,!=0.16.3,!=0.16.4,!=0.16.5,!=0.17.0", "rich>=13"]
+dev = ["pytest>=7", "ruff>=0.4", "numcodecs>=0.15.2,!=0.16.0,!=0.16.1,!=0.16.2,!=0.16.3,!=0.16.4,!=0.16.5,!=0.17.0", "av>=12", "opencv-python-headless>=4.8", "mcap>=1.1",
        "mcap-ros2-support>=0.5", "h5py>=3.10", "rich>=13"]
 
 [project.scripts]

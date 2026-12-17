@@ -111,10 +111,28 @@ def _joint_vector(msg):
     if pos is None:
         pos = _get(msg, "data")
     if pos is None:
-        return None, None
-    vals = np.asarray(list(pos), dtype=np.float64).reshape(-1)
-    names = list(names) if names else None
-    return vals, names
+        return None, None, []
+    raw_list = list(pos)
+    raw_names = list(names) if names else None
+    kept_vals: list[float] = []
+    kept_names: list[str] = []
+    skipped: list[str] = []
+    for k, v in enumerate(raw_list):
+        if isinstance(v, bool) or not isinstance(v, (int, float, np.number)):
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                skipped.append(str(raw_names[k]) if raw_names and k < len(raw_names) else f"[{k}]")
+                continue
+        else:
+            fv = float(v)
+        kept_vals.append(fv)
+        if raw_names and k < len(raw_names):
+            kept_names.append(str(raw_names[k]))
+    if not kept_vals:
+        return None, None, skipped
+    vals = np.asarray(kept_vals, dtype=np.float64).reshape(-1)
+    return vals, (kept_names if raw_names else None), skipped
 
 
 def load_mcap_file(path: str, index: int, state_topic=None, action_topic=None,
@@ -126,6 +144,7 @@ def load_mcap_file(path: str, index: int, state_topic=None, action_topic=None,
     images: dict[str, list] = defaultdict(list)     # topic -> [(t_ns, bytes)]
     findings: list[Finding] = []
     undecodable: set[str] = set()
+    non_numeric_warned: set[str] = set()
     seen: set[tuple[str, str, str]] = set()
     with open(path, "rb") as f:
         reader = make_reader(f)
@@ -154,7 +173,14 @@ def load_mcap_file(path: str, index: int, state_topic=None, action_topic=None,
                 if b is not None:
                     images[channel.topic].append((t, b))
             else:
-                vals, names = _joint_vector(msg)
+                vals, names, skipped = _joint_vector(msg)
+                if skipped and channel.topic not in non_numeric_warned:
+                    non_numeric_warned.add(channel.topic)
+                    findings.append(Finding(
+                        "schema", "schema.non_numeric_field", WARN,
+                        f"topic {channel.topic}: skipped non-numeric fields ({', '.join(skipped[:8])})",
+                        episode=index,
+                    ))
                 if vals is not None:
                     joints[channel.topic].append((t, vals, names))
 
@@ -235,19 +261,30 @@ def load_mcap(path: str, episodes=None, max_episodes=None, state_topic=None, act
     else:
         files = sorted(glob.glob(os.path.join(path, "**", "*.mcap"), recursive=True))
         root = path
-    ids = list(range(len(files)))
-    if episodes is not None:
-        ids = [i for i in ids if i in set(episodes)]
-    if max_episodes is not None:
-        ids = ids[:max_episodes]
-    eps, ds_findings = [], []
-    for i in ids:
+    ep_map_path = os.path.join(root, ".lampic_episode_map.json") if os.path.isdir(root) else ""
+    ep_map: dict[str, int] = {}
+    if ep_map_path and os.path.isfile(ep_map_path):
         try:
-            eps.append(load_mcap_file(files[i], i, state_topic, action_topic, time_source))
+            ep_map = json.loads(open(ep_map_path, encoding="utf-8").read())
+        except Exception:
+            ep_map = {}
+    indexed_files = [
+        (int(ep_map.get(os.path.relpath(f, root).replace(os.sep, "/"), i)), f)
+        for i, f in enumerate(files)
+    ]
+    if episodes is not None:
+        wanted = set(episodes)
+        indexed_files = [(ep_i, f) for ep_i, f in indexed_files if ep_i in wanted]
+    if max_episodes is not None:
+        indexed_files = indexed_files[:max_episodes]
+    eps, ds_findings = [], []
+    for ep_i, fp in indexed_files:
+        try:
+            eps.append(load_mcap_file(fp, ep_i, state_topic, action_topic, time_source))
         except Exception as e:
             ds_findings.append(Finding("schema", "schema.unreadable_episode", ERROR,
-                                       f"{os.path.basename(files[i])}: {e}", episode=i))
+                                       f"{os.path.basename(fp)}: {e}", episode=ep_i))
     fps = float(np.median([e.fps for e in eps])) if eps else 30.0
     return Dataset(root=root, fmt="mcap", version="mcap", fps=fps, episodes=eps,
                    load_findings=ds_findings,
-                   episode_labels={i: os.path.relpath(files[i], root) for i in ids})
+                   episode_labels={ep_i: os.path.relpath(fp, root) for ep_i, fp in indexed_files})

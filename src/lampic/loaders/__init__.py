@@ -43,12 +43,14 @@ def resolve(source: str, cache_dir: str | None = None, revision: str | None = No
         from .partial import partial_download
 
         repo, sub = m.group(1), m.group(2).strip("/")
-        local = os.path.join(cache_dir or DEFAULT_CACHE, repo.replace("/", "__"))
+        rev_tag = (revision or "main").replace("/", "_")
+        local = os.path.join(cache_dir or DEFAULT_CACHE, f"{repo.replace('/', '__')}@{rev_tag}")
         return partial_download(repo, local, revision, episodes, max_episodes, video, sub, hint)
     if HF_ID.match(source):
         from huggingface_hub import snapshot_download
 
-        local = os.path.join(cache_dir or DEFAULT_CACHE, source.replace("/", "__"))
+        rev_tag = (revision or "main").replace("/", "_")
+        local = os.path.join(cache_dir or DEFAULT_CACHE, f"{source.replace('/', '__')}@{rev_tag}")
         if episodes is None and max_episodes is None:
             # --no-video: never pull the videos (they are most of the bytes, often 100s of GB)
             skip = None if video else ["videos/**", "**/*.mp4", "**/*.mkv", "**/*.avi"]

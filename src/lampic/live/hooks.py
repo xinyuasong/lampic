@@ -524,9 +524,29 @@ def watch_folder(
                         continue
                     try:
                         ds = load_lerobot(root, episodes=[ep_idx])
-                    except Exception:
+                    except Exception as ex:
+                        seen_lerobot.add(ep_idx)
+                        found_new = True
+                        last_activity = time.monotonic()
+                        summary = supervisor.record_load_failure(ep_idx, str(ex))
+                        if ui is not None:
+                            ui.show_episode(supervisor, summary)
+                        supervisor.record_decision(summary, DISCARD)
+                        if on_result is not None:
+                            on_result(summary, DISCARD)
                         continue
                     if not ds.episodes:
+                        seen_lerobot.add(ep_idx)
+                        if ds.load_findings:
+                            found_new = True
+                            last_activity = time.monotonic()
+                            err_msg = "; ".join(f.message for f in ds.load_findings)
+                            summary = supervisor.record_load_failure(ep_idx, err_msg)
+                            if ui is not None:
+                                ui.show_episode(supervisor, summary)
+                            supervisor.record_decision(summary, DISCARD)
+                            if on_result is not None:
+                                on_result(summary, DISCARD)
                         continue
                     seen_lerobot.add(ep_idx)
                     found_new = True
@@ -537,6 +557,7 @@ def watch_folder(
                         version=ds.version,
                         robot_type=ds.robot_type,
                         features=ds.features,
+                        load_findings=ds.load_findings,
                     )
                     if ui is not None:
                         ui.show_episode(supervisor, summary)
@@ -563,15 +584,44 @@ def watch_folder(
                             action_topic=action_topic,
                             time_source=time_source,
                         )
-                    except Exception:
+                    except Exception as ex:
+                        seen_mcap.add(p)
+                        found_new = True
+                        last_activity = time.monotonic()
+                        summary = supervisor.record_load_failure(mcap_idx, str(ex), label=os.path.basename(p))
+                        mcap_idx += 1
+                        if ui is not None:
+                            ui.show_episode(supervisor, summary)
+                        supervisor.record_decision(summary, DISCARD)
+                        if on_result is not None:
+                            on_result(summary, DISCARD)
                         continue
                     if not ds.episodes:
+                        seen_mcap.add(p)
+                        if ds.load_findings:
+                            found_new = True
+                            last_activity = time.monotonic()
+                            err_msg = "; ".join(f.message for f in ds.load_findings)
+                            summary = supervisor.record_load_failure(mcap_idx, err_msg, label=os.path.basename(p))
+                            mcap_idx += 1
+                            if ui is not None:
+                                ui.show_episode(supervisor, summary)
+                            supervisor.record_decision(summary, DISCARD)
+                            if on_result is not None:
+                                on_result(summary, DISCARD)
                         continue
                     seen_mcap.add(p)
                     found_new = True
                     last_activity = time.monotonic()
                     ep = ds.episodes[0]
+                    old_idx = ep.index
                     ep.index = mcap_idx
+                    for f in ep.load_findings:
+                        if f.episode == old_idx:
+                            f.episode = mcap_idx
+                    for f in ds.load_findings:
+                        if f.episode == old_idx:
+                            f.episode = mcap_idx
                     mcap_idx += 1
                     summary = supervisor.audit_episode(
                         ep,
@@ -580,6 +630,7 @@ def watch_folder(
                         robot_type=ds.robot_type,
                         features=ds.features,
                         label=os.path.basename(p),
+                        load_findings=ds.load_findings,
                     )
                     if ui is not None:
                         ui.show_episode(supervisor, summary)

@@ -323,15 +323,35 @@ def export_lerobot_v3(
     kept_orig = [ep.index for ep in kept]
     dropped_orig = [i for i in all_orig if i not in set(kept_orig)]
 
+    import sys
+
     # Signal features present across all kept episodes (consistent shape)
+    all_sig_keys: list[str] = []
+    for ep in kept:
+        for k in ep.signals.keys():
+            if k not in all_sig_keys:
+                all_sig_keys.append(k)
     common_signals = [
         k for k in kept[0].signals.keys()
         if all(k in ep.signals and ep.signals[k].shape[1] == kept[0].signals[k].shape[1] for ep in kept)
     ]
+    dropped_signals: dict[str, int] = {}
+    for k in all_sig_keys:
+        if k not in common_signals:
+            lacking = sum(
+                1 for ep in kept
+                if k not in ep.signals or (k in kept[0].signals and ep.signals[k].shape[1] != kept[0].signals[k].shape[1])
+            )
+            dropped_signals[k] = lacking
+            print(
+                f"lampic export: dropped signal {k!r} ({lacking} of {len(kept)} kept episodes lacked it or had a different width)",
+                file=sys.stderr,
+            )
 
     # Map normalized video key -> list of matching VideoRef per episode (only keep cameras present in all kept eps)
     cam_order: list[str] = []
     cam_refs_by_ep: list[dict[str, VideoRef]] = []
+    dropped_cameras: dict[str, int] = {}
     if include_video:
         for ep in kept:
             m: dict[str, VideoRef] = {}
@@ -342,7 +362,16 @@ def export_lerobot_v3(
                 if vk not in cam_order:
                     cam_order.append(vk)
             cam_refs_by_ep.append(m)
-        cam_order = [vk for vk in cam_order if all(vk in m for m in cam_refs_by_ep)]
+        all_cams = list(cam_order)
+        cam_order = [vk for vk in all_cams if all(vk in m for m in cam_refs_by_ep)]
+        for vk in all_cams:
+            if vk not in cam_order:
+                lacking = sum(1 for m in cam_refs_by_ep if vk not in m)
+                dropped_cameras[vk] = lacking
+                print(
+                    f"lampic export: dropped camera {vk!r} ({lacking} of {len(kept)} kept episodes lacked it)",
+                    file=sys.stderr,
+                )
 
     source_tasks = _read_source_tasks(ds)
     task_to_idx: dict[str, int] = {}
@@ -533,12 +562,16 @@ def export_lerobot_v3(
         "source_format": ds.fmt,
         "source_version": ds.version,
         "total_episodes": len(kept),
+        "dropped_signals": dropped_signals,
+        "dropped_cameras": dropped_cameras,
         "total_frames": global_idx,
         "kept_original_episodes": kept_orig,
         "dropped_original_episodes": dropped_orig,
         "episode_index_map": {str(new_i): old_i for new_i, old_i in enumerate(kept_orig)},
         "video_keys": cam_order,
         "video_length_fixes": video_fixes,
+        "dropped_signals": dropped_signals,
+        "dropped_cameras": dropped_cameras,
     }
     with open(os.path.join(out_dir, "meta", "lampic_export.json"), "w") as f:
         json.dump(manifest, f, indent=2)
@@ -551,4 +584,6 @@ def export_lerobot_v3(
         "kept_original_episodes": kept_orig,
         "video_keys": cam_order,
         "video_length_fixes": video_fixes,
+        "dropped_signals": dropped_signals,
+        "dropped_cameras": dropped_cameras,
     }

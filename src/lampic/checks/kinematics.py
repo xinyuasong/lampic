@@ -119,11 +119,23 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 if steps:
                     i = steps[0]
                     wrap = abs(abs(d[i]) - 2 * np.pi) < 0.3 or abs(abs(d[i]) - 360) < 15
-                    why = ("an angle wrapping around a full turn (unwrap it, e.g. np.unwrap, if a policy predicts it)"
-                           if wrap else "wrap-around or teleport")
-                    out.append(Finding("spikes", "spikes.step", WARN,
-                                       f"{feat} '{nm[j]}' jumps {d[i]:+.3g} in one frame ({len(steps)}x in episode; {abs(d[i]) / s.range * 100:.0f}% of its range) without returning: {why}",
-                                       episode=ep.index, frames=(int(i), int(i + 1)), joint=nm[j], value=float(d[i])))
+                    # Velocity/delta action channels are centred on zero and jump legitimately between commands
+                    vel_like = False
+                    if feat == "action" and not wrap and s.range > 0:
+                        fin = x[np.isfinite(x)]
+                        if len(fin) >= 10:
+                            q05, med, q95 = np.percentile(fin, [5, 50, 95])
+                            vel_like = (
+                                abs(float(med)) <= 0.1 * s.range
+                                and float(q05) < -0.05 * s.range
+                                and float(q95) > 0.05 * s.range
+                            )
+                    if not vel_like:
+                        why = ("an angle wrapping around a full turn (unwrap it, e.g. np.unwrap, if a policy predicts it)"
+                               if wrap else "wrap-around or teleport")
+                        out.append(Finding("spikes", "spikes.step", WARN,
+                                           f"{feat} '{nm[j]}' jumps {d[i]:+.3g} in one frame ({len(steps)}x in episode; {abs(d[i]) / s.range * 100:.0f}% of its range) without returning: {why}",
+                                           episode=ep.index, frames=(int(i), int(i + 1)), joint=nm[j], value=float(d[i])))
     return out
 
 

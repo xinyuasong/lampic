@@ -188,6 +188,7 @@ class LiveSupervisor:
         features: dict | None = None,
         label: str | None = None,
         stream_findings: list[Finding] | None = None,
+        load_findings: list[Finding] | None = None,
     ) -> EpisodeSummary:
         """Audit a single newly saved episode against the rolling shift history."""
         t0 = time.perf_counter()
@@ -224,6 +225,8 @@ class LiveSupervisor:
 
         # Run existing numeric checks on the rolling shift dataset, then filter to this episode
         all_f: list[Finding] = list(ep.load_findings)
+        if load_findings:
+            all_f += [f for f in load_findings if f.episode in (None, ep.index)]
         all_f += integrity.check_schema(ds, ctx)
         all_f += integrity.check_nan_inf(ds, ctx)
         all_f += integrity.check_frozen_encoder(ds, ctx)
@@ -262,10 +265,12 @@ class LiveSupervisor:
             lf, _ = sync.check_lag(ds, ctx, self._videos, self.th, roles)
             all_f += lf
 
-        # Keep findings for this episode, plus dataset-level convention/role errors that affect it
+        # Keep findings for this episode, plus dataset-level convention/role/load errors that affect it
+        load_set = set(id(f) for f in (load_findings or ()))
         ep_f = [
             f for f in all_f
             if f.episode == ep.index
+            or id(f) in load_set
             or (f.episode is None and f.severity == ERROR and f.code in (
                 "gripper.convention_mismatch", "schema.camera_role_swap", "flat.quantile_blowup",
                 "flat.norm_stats_stale",
@@ -282,7 +287,7 @@ class LiveSupervisor:
 
         has_error = any(f.severity == ERROR for f in ep_f)
         has_warn = any(f.severity == WARN for f in ep_f)
-        if has_error:
+        if has_error or (self.fail_on == WARN and has_warn):
             verdict = "fail"
         elif has_warn:
             verdict = "warn"
@@ -304,6 +309,30 @@ class LiveSupervisor:
             verdict=verdict,
             reason=reason,
             findings=ep_f,
+        )
+        self.records.append(summary)
+        return summary
+
+    def record_load_failure(
+        self,
+        episode: int,
+        error: str,
+        label: str | None = None,
+    ) -> EpisodeSummary:
+        """Record a take that could not be loaded as a failed take so it is reported once."""
+        finding = Finding(
+            "schema", "schema.unreadable_episode", ERROR,
+            f"could not load take: {error}", episode=episode,
+        )
+        summary = EpisodeSummary(
+            episode=episode,
+            label=label,
+            duration_s=0.0,
+            fps=0.0,
+            audit_s=0.0,
+            verdict="fail",
+            reason=f"could not load take: {error}",
+            findings=[finding],
         )
         self.records.append(summary)
         return summary

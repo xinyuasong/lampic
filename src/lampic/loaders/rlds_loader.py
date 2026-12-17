@@ -185,9 +185,20 @@ def is_rlds(path: str) -> bool:
     return os.path.isfile(os.path.join(d, "features.json")) and bool(_shards(path))
 
 
+_TFDS_VER = re.compile(r"^\d+\.\d+\.\d+$")
+
+
 def _guess_fps(root: str) -> float | None:
-    parts = [p.lower() for p in os.path.abspath(root).split(os.sep)]
-    for p in reversed(parts):
+    d = os.path.abspath(root)
+    if os.path.isfile(d):
+        d = os.path.dirname(d)
+    base = os.path.basename(d)
+    candidates = [base.lower()]
+    if _TFDS_VER.match(base):
+        parent = os.path.basename(os.path.dirname(d))
+        if parent:
+            candidates.append(parent.lower())
+    for p in candidates:
         for k, v in KNOWN_FPS.items():
             if re.search(rf"(^|[^a-z0-9]){re.escape(k)}([^a-z]|$)", p):
                 return v

@@ -473,18 +473,31 @@ def load_hdf5(
             ds_findings.append(Finding("schema", "schema.unreadable_episode", ERROR,
                                        f"{rel}: {e}", episode=idx))
 
-    all_ids = list(range(len(entries)))
+    ep_map_path = os.path.join(root_dir, ".lampic_episode_map.json")
+    ep_map: dict[str, int] = {}
+    if os.path.isfile(ep_map_path):
+        try:
+            import json as _json
+            ep_map = _json.loads(open(ep_map_path, encoding="utf-8").read())
+        except Exception:
+            ep_map = {}
+
+    indexed_entries = []
+    for i, entry in enumerate(entries):
+        fp, grp_path, lbl, kind = entry
+        rel_key = os.path.relpath(fp, root_dir).replace(os.sep, "/")
+        ep_i = int(ep_map[rel_key]) if (grp_path is None and rel_key in ep_map) else i
+        indexed_entries.append((ep_i, entry))
     if episodes is not None:
         wanted = set(episodes)
-        all_ids = [i for i in all_ids if i in wanted]
+        indexed_entries = [(ep_i, e) for ep_i, e in indexed_entries if ep_i in wanted]
     if max_episodes is not None:
-        all_ids = all_ids[:max_episodes]
+        indexed_entries = indexed_entries[:max_episodes]
 
     eps: list[Episode] = []
     labels: dict[int, str] = {}
-    for i in all_ids:
-        fp, grp_path, lbl, kind = entries[i]
-        labels[i] = lbl
+    for ep_i, (fp, grp_path, lbl, kind) in indexed_entries:
+        labels[ep_i] = lbl
         if kind == "unreadable":
             continue
         try:
@@ -493,10 +506,10 @@ def load_hdf5(
                 parent_meta = f["data"] if (grp_path and "data" in f) else f
                 default_fps = 20.0 if kind == "robomimic" else 30.0
                 ep_default = _attr_fps(parent_meta, f, default=default_fps) or default_fps
-                eps.append(_load_episode_group(grp, f, fp, i, fps_override=fps, default_fps=ep_default))
+                eps.append(_load_episode_group(grp, f, fp, ep_i, fps_override=fps, default_fps=ep_default))
         except Exception as e:
             ds_findings.append(Finding("schema", "schema.unreadable_episode", ERROR,
-                                       f"{lbl}: {e}", episode=i))
+                                       f"{lbl}: {e}", episode=ep_i))
 
     ds_fps = float(np.median([e.fps for e in eps])) if eps else float(fps or 30.0)
     version = next(iter(kinds_seen)) if len(kinds_seen) == 1 else ("mixed" if kinds_seen else "hdf5")

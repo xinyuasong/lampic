@@ -231,7 +231,8 @@ class StreamingMonitor:
             min_stuck_frames = max(10, int(round(1.0 * self.fps)))
             for j in range(dim):
                 # Exact 0.0 encoder dropout / stuck zero
-                if s[j] == 0.0 and (self._nonzero_seen[j] or (a is not None and j < len(a) and abs(a[j]) > 1e-3)):
+                cmd_nonzero = (abs(a[j]) > 1e-3) if (a is not None and j < len(a)) else self._nonzero_seen[j]
+                if s[j] == 0.0 and cmd_nonzero:
                     if self._zero_run[j] == 0:
                         self._zero_start[j] = idx
                     self._zero_run[j] += 1
@@ -326,15 +327,16 @@ class StreamingMonitor:
             dt = abs_t - cs.last_t
             period = 1.0 / self.fps
             if dt > self.th.video_gap_periods * period:
-                cs.fps_drops += 1
-                if not cs.fps_drop_emitted:
+                lost = max(1, int(round(dt / period)) - 1)
+                cs.fps_drops += lost
+                if cs.fps_drops >= 3 and not cs.fps_drop_emitted:
                     cs.fps_drop_emitted = True
                     eff_fps = 1.0 / max(dt, 1e-6)
                     out.append(Finding(
                         "video", "video.dropped_frames", ERROR,
-                        f"{short} cam FPS drop ({eff_fps:.1f} fps, gap {dt*1000:.0f} ms) at {_fmt_ts(rel_t)}",
+                        f"{short} cam FPS drop (~{cs.fps_drops} frames dropped, {eff_fps:.1f} fps, gap {dt*1000:.0f} ms) at {_fmt_ts(rel_t)}",
                         episode=self.episode_index, frames=(max(0, idx - 1), idx),
-                        camera=cam_key, value=dt,
+                        camera=cam_key, value=float(cs.fps_drops),
                     ))
         cs.last_t = abs_t
 

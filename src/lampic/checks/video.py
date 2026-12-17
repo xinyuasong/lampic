@@ -25,6 +25,18 @@ def _thumbs(vf: VideoFeatures, frames: list[int]) -> list[tuple[int, bytes]]:
     return out
 
 
+def _cam_rate(vf: VideoFeatures, fallback_fps: float) -> tuple[float, float]:
+    """Return (fps, period) from the camera's own timestamps when positive, else fallback_fps."""
+    if len(vf.t) > 2:
+        dt = np.diff(vf.t)
+        pos = dt[dt > 0]
+        if len(pos):
+            period = float(np.median(pos))
+            return 1.0 / period, period
+    fps = float(fallback_fps) if fallback_fps > 0 else 30.0
+    return fps, 1.0 / fps
+
+
 def _robot_frame(ep_t: np.ndarray, vt: np.ndarray) -> np.ndarray:
     """Index of the joint sample nearest to each video frame time."""
     if not len(ep_t):
@@ -64,18 +76,24 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                     out.append(Finding("video", "video.extra_frames", WARN,
                                        f"{cam}: {n} video frames for {vf.expected} data rows ({-miss} extra)",
                                        episode=ei, camera=cam, value=float(-miss)))
+            cam_fps, cam_period = _cam_rate(vf, ep.fps)
             # timestamp gaps inside the stream (dropped frames)
             if n > 2:
                 dt = np.diff(vf.t)
-                period = float(np.median(dt)) if vf.kind == "frames" else 1.0 / ep.fps
-                gaps = np.nonzero(dt > th.video_gap_periods * period)[0]
-                if len(gaps):
-                    lost = int(np.sum(np.round(dt[gaps] / period) - 1))
-                    i = int(gaps[0])
-                    out.append(Finding("video", "video.dropped_frames", ERROR if lost >= 3 else WARN,
-                                       f"{cam}: {len(gaps)} timestamp gaps (~{lost} frames dropped, largest {dt.max() * 1000:.0f} ms)",
-                                       episode=ei, camera=cam, frames=(i, i + 1), value=float(lost),
-                                       thumbs=_thumbs(vf, [i, i + 1])))
+                if np.all(dt == 0):
+                    out.append(Finding("video", "video.timestamps_constant", ERROR,
+                                       f"{cam}: all {n} video timestamps are identical ({vf.t[0]:.3f} s)",
+                                       episode=ei, camera=cam, value=float(n)))
+                else:
+                    period = cam_period
+                    gaps = np.nonzero(dt > th.video_gap_periods * period)[0]
+                    if len(gaps):
+                        lost = int(np.sum(np.round(dt[gaps] / period) - 1))
+                        i = int(gaps[0])
+                        out.append(Finding("video", "video.dropped_frames", ERROR if lost >= 3 else WARN,
+                                           f"{cam}: {len(gaps)} timestamp gaps (~{lost} frames dropped, largest {dt.max() * 1000:.0f} ms)",
+                                           episode=ei, camera=cam, frames=(i, i + 1), value=float(lost),
+                                           thumbs=_thumbs(vf, [i, i + 1])))
             # black / uniform frames
             uni = vf.luma_std < th.uniform_std
             if uni.any():
@@ -97,7 +115,7 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
             mv = motion[rf] > th.moving
             still = (vf.diff <= th.frozen_diff) & ~uni
             still[0] = False
-            min_run = max(th.frozen_min_frames, int(round(th.frozen_min_s * ep.fps)))
+            min_run = max(th.frozen_min_frames, int(round(th.frozen_min_s * cam_fps)))
             for a, b in _runs(still):
                 a0 = max(a - 1, 0)   # frame a repeats frame a-1
                 L = b - a0 + 1
@@ -108,7 +126,7 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                     # robot still (often the first seconds): frozen if another camera keeps changing,
                     # e.g. a camera whose stream started late repeating its first picture. A fixed view of a
                     # still scene can repeat for a moment, so this needs a longer run.
-                    if L / ep.fps < th.frozen_still_s:
+                    if L / cam_fps < th.frozen_still_s:
                         continue
                     other = None
                     for v2 in vfs:
@@ -122,7 +140,7 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                         continue
                     why = f"{other} keeps changing"
                 out.append(Finding("video", "video.frozen", ERROR,
-                                   f"{cam}: image frozen for {L} frames ({L / ep.fps:.2f} s) while {why}",
+                                   f"{cam}: image frozen for {L} frames ({L / cam_fps:.2f} s) while {why}",
                                    episode=ei, camera=cam, frames=(a0, b), value=float(L),
                                    thumbs=_thumbs(vf, [a0, (a0 + b) // 2, b])))
     return out
@@ -148,13 +166,14 @@ def local_flow(cells: np.ndarray) -> np.ndarray:
 def scene_change_segments(ep, motion: np.ndarray, vf: VideoFeatures, th: Thresholds, thr: float):
     """Runs of video frames where the arm is still (with half a second of margin) but part of the
     picture moves: [(first_frame, last_frame, peak_flow)], plus the strict-still mask."""
+    cam_fps, _ = _cam_rate(vf, ep.fps)
     rf = _robot_frame(ep.t, vf.t)
-    still = _hold(motion[rf] <= th.moving, int(round(0.5 * ep.fps)))
+    still = _hold(motion[rf] <= th.moving, int(round(0.5 * cam_fps)))
     still[0] = False
     peak = local_flow(vf.flow_cells)
     hit = still & (peak > thr)
     segs = []
-    gap = int(round(0.5 * ep.fps))
+    gap = int(round(0.5 * cam_fps))
     for a, b in _runs(hit):
         if segs and a - segs[-1][1] <= gap:
             segs[-1] = (segs[-1][0], b, max(segs[-1][2], float(peak[a:b + 1].max())))
@@ -212,8 +231,9 @@ def check_scene_change(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFe
                 continue
             if vf.camera not in thr or vf.flow_cells is None or len(vf.t) < 3:
                 continue
+            cam_fps, _ = _cam_rate(vf, ep.fps)
             segs, still = scene_change_segments(ep, m, vf, th, thr[vf.camera])
-            total = sum(b - a + 1 for a, b, _ in segs) / ep.fps
+            total = sum(b - a + 1 for a, b, _ in segs) / cam_fps
             if total < th.scene_min_s:
                 continue
             a, b = segs[0][0], segs[-1][1]

@@ -77,8 +77,11 @@ def _v3_files(local: str, info: dict, episodes, max_episodes, video=True) -> lis
     return out
 
 
-def _episode_files(repo_files: list[str], episodes, max_episodes) -> list[str]:
-    """One file per episode (MCAP or HDF5 folders), in the loaders' own order."""
+EPISODE_MAP_MARK = ".lampic_episode_map.json"
+
+
+def _episode_files_indexed(repo_files: list[str], episodes, max_episodes) -> list[tuple[int, str]]:
+    """One file per episode (MCAP or HDF5 folders), in the loaders' own order, preserving original index."""
     from .hdf5_loader import _natkey
 
     mcap = sorted(f for f in repo_files if f.lower().endswith(MCAP_EXT))
@@ -87,7 +90,11 @@ def _episode_files(repo_files: list[str], episodes, max_episodes) -> list[str]:
     else:
         files = sorted((f for f in repo_files if f.lower().endswith(HDF5_EXT)), key=_natkey)
     idx = _select(range(len(files)), episodes, max_episodes)
-    return [files[i] for i in idx]
+    return [(i, files[i]) for i in idx]
+
+
+def _episode_files(repo_files: list[str], episodes, max_episodes) -> list[str]:
+    return [f for _, f in _episode_files_indexed(repo_files, episodes, max_episodes)]
 
 
 def _meta_needed(path: str) -> bool:
@@ -202,7 +209,8 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
         repo_files = api.list_repo_files(repo_id, repo_type="dataset", revision=revision)
         if _rlds_dirs(repo_files) and not _episode_files(repo_files, episodes, max_episodes):
             return hf_rlds_download(repo_id, repo_files, local, revision, episodes, max_episodes, hint)
-        need = _episode_files(repo_files, episodes, max_episodes)
+        indexed = _episode_files_indexed(repo_files, episodes, max_episodes)
+        need = [f for _, f in indexed]
         if not need:
             subs = _subfolders_with_info(repo_files)
             if len(subs) == 1:
@@ -218,6 +226,9 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
         # small sidecar files (metadata.yaml, README, json) help some loaders and cost nothing
         need += [f for f in repo_files if f.lower().endswith((".yaml", ".yml", ".json")) and "/" not in f.strip("/")]
         _fetch(repo_id, sorted(set(need)), local, revision)
+        os.makedirs(local, exist_ok=True)
+        with open(os.path.join(local, EPISODE_MAP_MARK), "w", encoding="utf-8") as mf:
+            json.dump({f: i for i, f in indexed}, mf)
         return local
     with open(os.path.join(root, "meta", "info.json")) as f:
         info = json.load(f)
