@@ -158,6 +158,26 @@ def _attr_robot_type(root) -> str | None:
     return None
 
 
+_TEXT_NAME_HINT = re.compile(r"(language|instruction|text|task|prompt|caption|annotation)", re.I)
+_IMG_MAGIC = (b"\xff\xd8\xff", b"\x89PNG", b"RIFF", b"GIF8", b"BM")
+
+
+def _looks_like_encoded_image(ds) -> bool:
+    try:
+        if len(ds) == 0:
+            return False
+        first = ds[0]
+        if isinstance(first, np.ndarray):
+            first = first.tobytes()
+        elif isinstance(first, str):
+            return False
+        else:
+            first = bytes(first)
+        return any(first.startswith(m) for m in _IMG_MAGIC)
+    except Exception:
+        return False
+
+
 def _is_image_dataset(name: str, ds) -> bool:
     import h5py
 
@@ -171,7 +191,11 @@ def _is_image_dataset(name: str, ds) -> bool:
     if ds.ndim == 3 and ds.shape[1] > 8 and ds.shape[2] > 8 and ds.dtype == np.uint8:
         return True
     if ds.ndim == 1 and (h5py.check_vlen_dtype(ds.dtype) is not None or ds.dtype.kind in ("O", "S", "V")):
-        return True
+        # Encoded frames (JPEG/PNG bytes per step). Per-step text such as a
+        # language instruction has the same storage type, so look at the bytes.
+        if _TEXT_NAME_HINT.search(name):
+            return False
+        return _looks_like_encoded_image(ds)
     if ds.ndim == 2 and ds.dtype == np.uint8 and (_IMG_NAME_HINT.search(name) or ds.shape[1] >= 256):
         return True
     return False
@@ -195,12 +219,13 @@ def _extract_timestamps(group, n_rows: int, fallback_fps: float) -> tuple[np.nda
             if len(raw) == n_rows and n_rows >= 2 and np.all(np.isfinite(raw)):
                 dt = np.diff(raw)
                 med = float(np.median(dt))
-                if med > 1e5:  # nanoseconds
-                    scale = 1e9
-                elif med > 10.0:  # milliseconds
-                    scale = 1e3
-                else:
-                    scale = 1.0
+                # Pick the unit (s, ms, us, ns) that gives a plausible robot
+                # rate (0.5 to 2000 Hz), preferring the one nearest 30 Hz.
+                scale = 1.0
+                if med > 0:
+                    ok = [sc for sc in (1.0, 1e3, 1e6, 1e9) if 0.5 <= sc / med <= 2000.0]
+                    if ok:
+                        scale = min(ok, key=lambda sc: abs(np.log(sc / med / 30.0)))
                 t = (raw - raw[0]) / scale
                 dt_s = np.diff(t)
                 med_s = float(np.median(dt_s))
@@ -424,6 +449,10 @@ def load_hdf5(
             with h5py.File(fp, "r") as f:
                 if robot_type is None:
                     robot_type = _attr_robot_type(f)
+                if "data" in f and isinstance(f["data"], h5py.Group) and len(f["data"].keys()) == 0 \
+                        and not any(isinstance(f[k], h5py.Dataset) for k in f.keys()):
+                    raise ValueError("the /data group holds no demos (an empty file: every demo was filtered "
+                                     "out or the conversion failed)")
                 if _is_robomimic_file(f):
                     kinds_seen.add("robomimic")
                     demos = sorted(
@@ -437,7 +466,10 @@ def load_hdf5(
                     kinds_seen.add("aloha")
                     entries.append((fp, None, rel, "aloha"))
         except Exception as e:
+            # Keep a placeholder so later files keep their numbers and the
+            # error is reported under this file's own name.
             idx = len(entries)
+            entries.append((fp, None, rel, "unreadable"))
             ds_findings.append(Finding("schema", "schema.unreadable_episode", ERROR,
                                        f"{rel}: {e}", episode=idx))
 
@@ -453,6 +485,8 @@ def load_hdf5(
     for i in all_ids:
         fp, grp_path, lbl, kind = entries[i]
         labels[i] = lbl
+        if kind == "unreadable":
+            continue
         try:
             with h5py.File(fp, "r") as f:
                 grp = f[grp_path] if grp_path else f

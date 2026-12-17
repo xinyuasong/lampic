@@ -67,7 +67,7 @@ def _v3_files(local: str, info: dict, episodes, max_episodes, video=True) -> lis
     out: list[str] = []
     for i in _select(list(rows), episodes, max_episodes):
         for r in rows[i]:  # every candidate row, so stale duplicates can still be compared
-            if r.get("data/chunk_index") is not None:
+            if r.get("data/chunk_index") is not None and r.get("data/file_index") is not None:
                 out.append(data_tpl.format(chunk_index=int(r["data/chunk_index"]),
                                            file_index=int(r["data/file_index"])))
             for k in video_keys:
@@ -116,6 +116,13 @@ def _subfolders_with_info(repo_files: list[str]) -> list[str]:
     return sorted({f[: -len("/meta/info.json")] for f in repo_files if f.endswith("/meta/info.json")})
 
 
+_BIG_META = 100 << 20
+SKIPPED_MARK = ".lampic_skipped.json"
+ORPHAN_MARK = ".lampic_data_files.json"
+LANCE_MSG = ("{name} stores its episodes in Lance format (.lance tables), which lampic does not read yet. "
+             "Convert it to LeRobot parquet + MP4 first, or point lampic at the original LeRobot copy")
+
+
 def partial_download(repo_id: str, local: str, revision, episodes, max_episodes, video: bool = True,
                      sub: str = "") -> str:
     """SUB: a LeRobot dataset kept in a subfolder of the repo (ORG/NAME/SUBFOLDER on the command line)."""
@@ -152,11 +159,28 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
         return local
     with open(os.path.join(root, "meta", "info.json")) as f:
         info = json.load(f)
+    try:  # one small listing of the top folder: catch formats lampic cannot read before downloading
+        top = [e.path.rsplit("/", 1)[-1] for e in api.list_repo_tree(repo_id, path_in_repo=sub or None,
+                                                                      repo_type="dataset", revision=revision)]
+    except Exception:
+        top = []
+    if any(t.endswith(".lance") for t in top) and "data" not in top:
+        raise ValueError(LANCE_MSG.format(name=f"{repo_id}{'/' + sub if sub else ''}"))
     v3 = str(info.get("codebase_version", "")).startswith("v3")
     # the metadata files have fixed names; only v3's meta/episodes/ folder needs a (small) listing
     fixed = [pre(f"meta/{n}") for n in ("stats.json", "tasks.jsonl", "tasks.parquet", "episodes.jsonl",
                                          "episodes_stats.jsonl")]
-    meta = [p.path for p in api.get_paths_info(repo_id, fixed, repo_type="dataset", revision=revision)]
+    infos = list(api.get_paths_info(repo_id, fixed, repo_type="dataset", revision=revision))
+    meta = [p.path for p in infos]
+    have_stats = any(p.path.endswith("meta/stats.json") for p in infos)
+    for p in infos:
+        if p.path.endswith("episodes_stats.jsonl") and (have_stats or (getattr(p, "size", 0) or 0) > _BIG_META):
+            # only read when there is no stats.json; on big datasets it can be ~1 GB (DROID: 966 MB)
+            meta.remove(p.path)
+            if not have_stats:
+                os.makedirs(os.path.join(root, "meta"), exist_ok=True)
+                with open(os.path.join(root, "meta", SKIPPED_MARK), "w") as f:
+                    json.dump({"episodes_stats.jsonl": int(p.size)}, f)
     cut = len(sub) + 1 if sub else 0
     if v3:
         try:
@@ -168,6 +192,15 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
     _fetch(repo_id, meta, local, revision)
     if v3:
         need = _v3_files(root, info, episodes, max_episodes, video)
+        try:  # one listing of data/ (data files are few and large): find files no episode points to
+            remote = [(e.path[cut:], getattr(e, "size", 0) or 0)
+                      for e in api.list_repo_tree(repo_id, path_in_repo=pre("data"), recursive=True,
+                                                  repo_type="dataset", revision=revision)
+                      if e.path.endswith(".parquet")]
+            with open(os.path.join(root, "meta", ORPHAN_MARK), "w") as f:
+                json.dump({"files": remote}, f)
+        except Exception:
+            pass
     else:
         data = set()
         if not os.path.isfile(os.path.join(root, "meta", "episodes.jsonl")):
@@ -223,48 +256,10 @@ def _v3_chase_stale(api, repo_id, root, info, episodes, max_episodes, revision, 
         _fetch(repo_id, found[:1], local or root, revision)
 
 
-def _http_get(url: str, dst: str | None = None, tries: int = 5) -> bytes | None:
-    """GET with retries; a file download resumes with a Range request after a cut connection
-    (proxies and flaky links end responses early, which urllib reports as IncompleteRead)."""
-    import http.client
-    import time
-    import urllib.error
-    import urllib.request
+def _http_get(url: str, dst: str | None = None) -> bytes | None:
+    from ..net import download
 
-    last = None
-    for k in range(tries):
-        try:
-            if dst is None:
-                with urllib.request.urlopen(url, timeout=120) as r:
-                    return r.read()
-            part = dst + ".part"
-            done = os.path.getsize(part) if os.path.isfile(part) else 0
-            req = urllib.request.Request(url, headers={"Range": f"bytes={done}-"} if done else {})
-            with urllib.request.urlopen(req, timeout=120) as r, open(part, "ab" if done else "wb") as f:
-                if done and r.status != 206:  # server ignored the range: start over
-                    f.seek(0)
-                    f.truncate()
-                while True:
-                    b = r.read(1 << 20)
-                    if not b:
-                        break
-                    f.write(b)
-                want = r.headers.get("Content-Range", "").rpartition("/")[2] or r.headers.get("Content-Length")
-            if want and want.isdigit() and os.path.getsize(part) < int(want):
-                raise http.client.IncompleteRead(b"", int(want) - os.path.getsize(part))
-            os.replace(part, dst)
-            return None
-        except urllib.error.HTTPError as e:
-            if e.code == 416 and dst and os.path.isfile(dst + ".part"):  # already complete
-                os.replace(dst + ".part", dst)
-                return None
-            if e.code < 500 and e.code != 429:
-                raise
-            last = e
-        except (http.client.IncompleteRead, ConnectionError, TimeoutError, urllib.error.URLError) as e:
-            last = e
-        time.sleep(min(2 ** k, 20))
-    raise last
+    return download(url, dst)
 
 
 def gcs_download(url: str, local: str, episodes, max_episodes) -> str:
@@ -278,7 +273,7 @@ def gcs_download(url: str, local: str, episodes, max_episodes) -> str:
     bucket, _, prefix = url[len("gs://"):].partition("/")
     prefix = prefix.strip("/") + "/"
     api = (f"https://storage.googleapis.com/storage/v1/b/{bucket}/o?prefix="
-           f"{urllib.parse.quote(prefix, safe='')}&fields=items(name,size),nextPageToken")
+           f"{urllib.parse.quote(prefix, safe='')}&delimiter=%2F&maxResults=100&fields=items(name,size),nextPageToken")
     names, token = [], None
     while True:
         page = json.loads(_http_get(api + (f"&pageToken={token}" if token else "")))

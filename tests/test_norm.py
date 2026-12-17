@@ -63,6 +63,12 @@ def test_stale_openpi_norm_stats(tmp_path):
     bad["norm_stats"]["actions"]["q99"][0] = q99[0] * 0.5      # stats from another dataset
     p.write_text(json.dumps(bad))
     fs = check_norm(ds, build_context(ds), load_openpi_norm_stats(str(p)))
+    # action stats are a WARN: OpenPI computes them after its own transforms (delta actions)
+    assert ("flat.norm_stats_stale", "pan", "warn") in codes(fs)
+    bad = json.loads(json.dumps(good))
+    bad["norm_stats"]["state"]["q99"][0] = q99[0] * 0.5
+    p.write_text(json.dumps(bad))
+    fs = check_norm(ds, build_context(ds), load_openpi_norm_stats(str(p)))
     assert ("flat.norm_stats_stale", "pan", "error") in codes(fs)
 
 

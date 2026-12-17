@@ -119,6 +119,15 @@ def _read_full_frames_rgb(ref: VideoRef, fps: float) -> list[np.ndarray]:
     return frames
 
 
+def _fit_frames(frames: list[np.ndarray], n: int) -> list[np.ndarray]:
+    """Trim or pad (repeating the last picture) so a camera has exactly one picture
+    per data row. Without this, rows past a short video would read the next
+    episode's pictures once the videos are packed back to back."""
+    if len(frames) >= n:
+        return frames[:n]
+    return frames + [frames[-1]] * (n - len(frames))
+
+
 class _VideoPacker:
     """Packs multiple episodes' frames for one camera into chunked LeRobot v3 MP4 files."""
 
@@ -209,6 +218,30 @@ class _VideoPacker:
         self.stream = None
 
 
+def _tasks_table(tasks_ordered: list[tuple[str, int]]) -> pa.Table:
+    """meta/tasks.parquet as LeRobot writes it: a task_index column with the task
+    text as the pandas index, so pd.read_parquet gives tasks.loc[text]."""
+    t = pa.table({
+        "task_index": pa.array([idx for _, idx in tasks_ordered], type=pa.int64()),
+        "task": pa.array([name for name, _ in tasks_ordered], type=pa.string()),
+    })
+    meta = {
+        "index_columns": ["task"],
+        "column_indexes": [{"name": None, "field_name": None, "pandas_type": "unicode",
+                            "numpy_type": "object", "metadata": {"encoding": "UTF-8"}}],
+        "columns": [
+            {"name": "task_index", "field_name": "task_index", "pandas_type": "int64",
+             "numpy_type": "int64", "metadata": None},
+            {"name": "task", "field_name": "task", "pandas_type": "unicode",
+             "numpy_type": "object", "metadata": None},
+        ],
+        "attributes": {},
+        "creator": {"library": "pyarrow", "version": pa.__version__},
+        "pandas_version": "2.2.0",
+    }
+    return t.replace_schema_metadata({b"pandas": json.dumps(meta).encode()})
+
+
 def _compute_stats(episodes: list[Episode], signal_keys: list[str]) -> dict[str, dict[str, Any]]:
     stats: dict[str, dict[str, Any]] = {}
     for feat in signal_keys:
@@ -236,6 +269,31 @@ def _compute_stats(episodes: list[Episode], signal_keys: list[str]) -> dict[str,
     return stats
 
 
+def _inside(child: str, parent: str) -> bool:
+    try:
+        return os.path.commonpath([child, parent]) == parent
+    except ValueError:
+        return False
+
+
+def _check_out_dir(out_dir: str, sources: list[str], overwrite: bool, clear: bool = True) -> None:
+    out = os.path.realpath(out_dir)
+    for src in sources:
+        if not src or "://" in src or not os.path.exists(src):
+            continue
+        src = os.path.realpath(src)
+        if _inside(out, src) or _inside(src, out):
+            raise ValueError(f"refusing to export into {out_dir}: it is the source dataset or overlaps it. "
+                             "Pick an output folder outside the source.")
+    if os.path.isdir(out) and os.listdir(out):
+        if not overwrite:
+            raise ValueError(f"{out_dir} is not empty. Pick a new folder, or pass --overwrite to replace it.")
+        if not clear:
+            return
+        import shutil
+        shutil.rmtree(out)
+
+
 def export_lerobot_v3(
     ds: Dataset,
     out_dir: str,
@@ -246,8 +304,11 @@ def export_lerobot_v3(
     max_rows_per_file: int = 200_000,
     max_frames_per_video: int = 100_000,
     include_video: bool = True,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Write kept episodes of `ds` as a valid LeRobot v3.0 dataset under `out_dir`."""
+    _check_out_dir(out_dir, [ds.root, source], overwrite)
+    video_fixes: list[dict[str, Any]] = []
     keep_set = set(keep_episodes) if keep_episodes is not None else None
     kept = [ep for ep in ds.episodes if keep_set is None or ep.index in keep_set]
     if not kept:
@@ -336,7 +397,10 @@ def export_lerobot_v3(
             cols: dict[str, Any] = {}
             for feat in common_signals:
                 mat = ep.signals[feat].astype(np.float32)
-                cols[feat] = pa.array(mat.tolist(), type=pa.list_(pa.float32()))
+                if mat.shape[1] == 1:  # LeRobot stores shape-[1] features as plain numbers
+                    cols[feat] = pa.array(mat[:, 0], type=pa.float32())
+                else:
+                    cols[feat] = pa.array(mat.tolist(), type=pa.list_(pa.float32()))
             cols["timestamp"] = pa.array(t_rel, type=pa.float32())
             cols["frame_index"] = pa.array(np.arange(n, dtype=np.int64), type=pa.int64())
             cols["episode_index"] = pa.array(np.full(n, new_idx, dtype=np.int64), type=pa.int64())
@@ -360,6 +424,10 @@ def export_lerobot_v3(
             for vk in cam_order:
                 ref = cam_refs_by_ep[new_idx][vk]
                 frames = _read_full_frames_rgb(ref, ep.fps or fps)
+                if frames and len(frames) != n:
+                    video_fixes.append({"episode": ep.index, "camera": vk,
+                                        "frames": len(frames), "rows": n})
+                    frames = _fit_frames(frames, n)
                 vinfo = packers[vk].append_episode(frames)
                 row[f"videos/{vk}/chunk_index"] = vinfo["chunk_index"]
                 row[f"videos/{vk}/file_index"] = vinfo["file_index"]
@@ -396,13 +464,7 @@ def export_lerobot_v3(
 
     # Write meta/tasks.parquet
     tasks_ordered = sorted(task_to_idx.items(), key=lambda kv: kv[1])
-    pq.write_table(
-        pa.table({
-            "task_index": pa.array([idx for _, idx in tasks_ordered], type=pa.int64()),
-            "task": pa.array([name for name, _ in tasks_ordered], type=pa.string()),
-        }),
-        os.path.join(out_dir, "meta", "tasks.parquet"),
-    )
+    pq.write_table(_tasks_table(tasks_ordered), os.path.join(out_dir, "meta", "tasks.parquet"))
 
     # Write meta/stats.json (freshly computed on clean episodes only)
     stats_doc = _compute_stats(kept, common_signals)
@@ -471,6 +533,7 @@ def export_lerobot_v3(
         "dropped_original_episodes": dropped_orig,
         "episode_index_map": {str(new_i): old_i for new_i, old_i in enumerate(kept_orig)},
         "video_keys": cam_order,
+        "video_length_fixes": video_fixes,
     }
     with open(os.path.join(out_dir, "meta", "lampic_export.json"), "w") as f:
         json.dump(manifest, f, indent=2)
@@ -482,4 +545,5 @@ def export_lerobot_v3(
         "dropped_episodes": dropped_orig,
         "kept_original_episodes": kept_orig,
         "video_keys": cam_order,
+        "video_length_fixes": video_fixes,
     }

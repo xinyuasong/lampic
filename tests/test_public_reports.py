@@ -36,8 +36,11 @@ def _codes(path, video=False):
 def _v3(tmp_path, n_frames=150):
     src = synth.write_v21(str(tmp_path / "v21"), n_episodes=3, seed=3, n_frames=n_frames)
     out = str(tmp_path / "v3")
-    p = subprocess.run([sys.executable, "-m", "lampic", "export", src, "--out", out],
-                       capture_output=True, text=True)
+    # export what a no-video audit keeps (episodes 0 and 2), videos included
+    q = str(tmp_path / "q")
+    subprocess.run([sys.executable, "-m", "lampic", "audit", src, "--no-video", "--out", q], capture_output=True)
+    p = subprocess.run([sys.executable, "-m", "lampic", "export", src, "--out", out,
+                        "--quarantine", os.path.join(q, "quarantine.json")], capture_output=True, text=True)
     assert p.returncode == 0, p.stdout + p.stderr
     return src, out
 

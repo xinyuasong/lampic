@@ -33,7 +33,7 @@ import struct
 import numpy as np
 
 from ..context import Context
-from ..schema import ERROR, WARN, Dataset, Finding
+from ..schema import ERROR, INFO, WARN, Dataset, Finding
 
 FP16_MAX = 65504.0
 FEATS = ("observation.state", "action")
@@ -138,6 +138,14 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
             continue
         X = np.concatenate([e.signals[feat] for e in eps])
         ext = (norm_stats or {}).get(feat, {})
+        # Stats from a subset of episodes differ from full-dataset stats by chance, and OpenPI
+        # computes action stats after its own transforms (delta actions in several configs), so
+        # those comparisons are notes rather than a failed gate.
+        stale_sev = ERROR
+        if not getattr(ctx, "all_loaded", True):
+            stale_sev = INFO
+        elif feat == "action":
+            stale_sev = WARN
         for j, name in enumerate(names):
             v = X[:, j]
             v = v[np.isfinite(v)]
@@ -150,8 +158,8 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
             dmean, dsd = float(v.mean()), float(v.std())
             if "mean" in ext and "std" in ext and j < len(ext["mean"]) and j < len(ext["std"]) and dsd > 1e-9:
                 em, es = float(ext["mean"][j]), float(ext["std"][j])
-                if np.isfinite(em) and np.isfinite(es) and abs(em - dmean) > 0.25 * dsd or not (0.67 < (es + 1e-12) / dsd < 1.5):
-                    out.append(Finding("flat", "flat.norm_stats_stale", ERROR,
+                if np.isfinite(em) and np.isfinite(es) and (abs(em - dmean) > 0.25 * dsd or not (0.67 < (es + 1e-12) / dsd < 1.5)):
+                    out.append(Finding("flat", "flat.norm_stats_stale", stale_sev,
                                        f"{feat} '{name}': supplied stats have mean {em:.4g}, std {es:.4g}; this data "
                                        f"gives mean {dmean:.4g}, std {dsd:.4g}. A model normalised with them sees this "
                                        f"joint shifted by {abs(em - dmean) / max(es, 1e-9):.2g} of its std. Recompute the "
@@ -161,7 +169,7 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
                 e01, e99 = float(ext["q01"][j]), float(ext["q99"][j])
                 tol = 0.05 * max(q99 - q01, 1e-6 * max(1.0, abs(q99)))
                 if abs(e01 - q01) > tol or abs(e99 - q99) > tol:
-                    out.append(Finding("flat", "flat.norm_stats_stale", ERROR,
+                    out.append(Finding("flat", "flat.norm_stats_stale", stale_sev,
                                        f"{feat} '{name}': supplied stats have q01..q99 = {e01:.4g}..{e99:.4g}, "
                                        f"this data gives {q01:.4g}..{q99:.4g}. Recompute the stats for this dataset",
                                        joint=name, value=e99 - e01))

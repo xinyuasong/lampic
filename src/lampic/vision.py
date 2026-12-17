@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import hashlib
 import os
-import urllib.request
 
 import cv2
 import numpy as np
 
+from .net import download
+
 MODEL_URL = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx"
 MODEL_SHA256 = "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7"
+MODEL_SIZE = 20219662
+_MANUAL = (f"Download {MODEL_URL} yourself (20.2 MB) and set LAMPIC_DETECT_MODEL=/path/to/yolox_tiny.onnx")
 INPUT = 416
 
 COCO = ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
@@ -36,23 +39,26 @@ COCO = ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "t
 
 
 def model_path(cache_dir: str | None = None) -> str:
+    """The detector weights: LAMPIC_DETECT_MODEL if set, else downloaded once and checked."""
+    own = os.environ.get("LAMPIC_DETECT_MODEL")
+    if own:
+        return own
     d = os.path.join(cache_dir or os.path.expanduser("~/.cache/lampic"), "models")
     p = os.path.join(d, "yolox_tiny.onnx")
-    if os.path.isfile(p):
+    if os.path.isfile(p) and os.path.getsize(p) == MODEL_SIZE:
         return p
     os.makedirs(d, exist_ok=True)
-    tmp = p + ".part"
-    with urllib.request.urlopen(MODEL_URL, timeout=120) as r, open(tmp, "wb") as f:
-        while True:
-            b = r.read(1 << 20)
-            if not b:
-                break
-            f.write(b)
+    tmp = p + ".download"
+    try:
+        download(MODEL_URL, tmp, expect_size=MODEL_SIZE)
+    except Exception as e:
+        raise RuntimeError(f"could not download the detector model ({e}). {_MANUAL}") from None
     with open(tmp, "rb") as f:
         got = hashlib.sha256(f.read()).hexdigest()
     if got != MODEL_SHA256:
         os.remove(tmp)
-        raise RuntimeError(f"downloaded detector model has SHA-256 {got}, expected {MODEL_SHA256}")
+        raise RuntimeError(f"downloaded detector model has SHA-256 {got}, expected {MODEL_SHA256} "
+                           f"(the download was changed on the way). {_MANUAL}")
     os.replace(tmp, p)
     return p
 

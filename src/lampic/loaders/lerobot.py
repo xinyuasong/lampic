@@ -179,7 +179,10 @@ def _episode_from_table(
                 episode=ep_index))
             continue
         shape = spec.get("shape") or [m.shape[1]]
-        want = int(np.prod(shape))
+        if any(not isinstance(d, (int, float)) for d in shape):
+            want = m.shape[1]  # variable-size feature (shape like [null]): nothing to compare
+        else:
+            want = int(np.prod(shape))
         if m.shape[1] != want:
             findings.append(Finding(
                 "schema", "schema.shape_mismatch", ERROR,
@@ -227,6 +230,13 @@ def load_lerobot(root: str, episodes: list[int] | None = None, max_episodes: int
     video_keys = [k for k, v in features.items() if v.get("dtype") == "video"] if video else []
     ds_findings: list[Finding] = []
     stats = _load_stats(root)
+    mark = os.path.join(root, "meta", ".lampic_skipped.json")
+    if not stats and os.path.isfile(mark):
+        with open(mark) as f:
+            mb = json.load(f).get("episodes_stats.jsonl", 0) / 1e6
+        ds_findings.append(Finding("flat", "flat.stats_skipped", INFO,
+                                   f"meta/episodes_stats.jsonl is {mb:.0f} MB, so it was not downloaded for a partial "
+                                   f"audit and the stored statistics were not checked. Audit the full dataset to check them"))
     for alias, canon in (("state", "observation.state"), ("observation/state", "observation.state"),
                          ("actions", "action")):
         if alias in features and canon not in features and alias in stats:
@@ -244,9 +254,79 @@ def load_lerobot(root: str, episodes: list[int] | None = None, max_episodes: int
         ds_findings.append(Finding(
             "schema", "schema.episode_count", WARN,
             f"info.json says total_episodes={total} but {len(eps)} episodes were found"))
+    ds_findings += _video_sizes(eps, features)
+    if str(version).startswith("v3"):
+        ds_findings += _orphan_data_files(root, info)
     return Dataset(root=root, fmt="lerobot", version=version, fps=fps, episodes=eps,
                    stats=stats, features=features, load_findings=ds_findings,
                    robot_type=info.get("robot_type"))
+
+
+def _video_sizes(eps: list[Episode], features: dict) -> list[Finding]:
+    """info.json's declared picture size against the first video file of each camera. Code that
+    sizes buffers or crops from info.json breaks when the files are a different size."""
+    out = []
+    seen: set[str] = set()
+    for e in eps:
+        for v in e.videos:
+            if v.key in seen or v.kind != "mp4" or not v.path or not os.path.isfile(v.path):
+                continue
+            seen.add(v.key)
+            spec = features.get(v.key) or {}
+            shape, names = spec.get("shape") or [], spec.get("names") or []
+            if len(shape) != 3:
+                continue
+            if isinstance(names, list) and names and str(names[0]).lower().startswith("channel"):
+                h, w = shape[1], shape[2]
+            else:
+                h, w = shape[0], shape[1]
+            try:
+                import av
+
+                with av.open(v.path) as c:
+                    cc = c.streams.video[0].codec_context
+                    fh, fw = int(cc.height), int(cc.width)
+            except Exception:
+                continue
+            if (fh, fw) != (int(h), int(w)):
+                out.append(Finding("schema", "schema.video_size", WARN,
+                                   f"camera {v.key}: info.json declares {w}x{h} pixels but the video files are {fw}x{fh}: "
+                                   f"code that sizes buffers or crops from info.json gets the wrong shape", camera=v.key))
+    return out
+
+
+def _orphan_data_files(root: str, info: dict) -> list[Finding]:
+    """v3: data files on disk that no meta/episodes row points to (left behind after an edit).
+    Tools that read every data file get rows from episodes that are not in the metadata."""
+    listing = os.path.join(root, "meta", ".lampic_data_files.json")
+    if os.path.isfile(listing):  # partial download: the repo's own list of data files
+        with open(listing) as f:
+            remote = json.load(f).get("files", [])
+        files = [os.path.join(root, p) for p, _ in remote]
+        sizes = {os.path.normpath(os.path.join(root, p)): n for p, n in remote}
+    else:
+        files = sorted(glob.glob(os.path.join(root, "data", "*", "*.parquet")))
+        sizes = {os.path.normpath(f): os.path.getsize(f) for f in files}
+    if not files:
+        return []
+    tpl = info.get("data_path", "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet")
+    used = set()
+    for m in glob.glob(os.path.join(root, "meta", "episodes", "*", "*.parquet")):
+        try:
+            t = pq.read_table(m, columns=["data/chunk_index", "data/file_index"]).to_pylist()
+        except Exception:
+            return []
+        used |= {os.path.normpath(os.path.join(root, tpl.format(chunk_index=int(r["data/chunk_index"]),
+                                                                  file_index=int(r["data/file_index"]))))
+                 for r in t if r["data/chunk_index"] is not None and r["data/file_index"] is not None}
+    orphan = [f for f in files if os.path.normpath(f) not in used]
+    if not orphan or not used:
+        return []
+    mb = sum(sizes.get(os.path.normpath(f), 0) for f in orphan) / 1e6
+    return [Finding("schema", "schema.orphan_data_files", WARN,
+                    f"{len(orphan)} of {len(files)} data files ({mb:.0f} MB) are not referenced by meta/episodes, "
+                    f"for example {os.path.relpath(orphan[0], root)}: stale files left after an edit. Tools that read "
+                    f"every data file get rows from episodes that are not in the metadata", value=float(len(orphan)))]
 
 
 def _select(all_ids: list[int], episodes: list[int] | None, max_episodes: int | None) -> list[int]:
@@ -266,6 +346,16 @@ def _load_v2(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
         with open(p) as f:
             meta_rows = [json.loads(line) for line in f if line.strip()]
     lengths = {int(r["episode_index"]): int(r.get("length", -1)) for r in meta_rows}
+    if len(meta_rows) > len(lengths):
+        seen: dict[int, int] = {}
+        for r in meta_rows:
+            seen[int(r["episode_index"])] = seen.get(int(r["episode_index"]), 0) + 1
+        dup = sorted(i for i, c in seen.items() if c > 1)
+        ds_findings.append(Finding(
+            "schema", "schema.duplicate_episode_meta", WARN,
+            f"meta/episodes.jsonl lists {len(dup)} episodes more than once (episodes {_ranges(dup)}). "
+            f"Tools that count its lines see {len(meta_rows)} episodes instead of {len(lengths)}",
+            value=float(len(dup))))
     data_tpl = info.get("data_path", "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet")
     video_tpl = info.get("video_path") or "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
     chunks_size = int(info.get("chunks_size", 1000))
@@ -343,6 +433,14 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
             f"(episodes {_ranges(clash)}): stale metadata files were left behind after the dataset was edited. "
             f"A loader that reads every meta/episodes file gets two answers for where these episodes start and end",
             value=float(len(clash))))
+    same = sorted(i for i, c in cands.items() if len(c) > 1 and i not in set(clash))
+    if same:
+        ds_findings.append(Finding(
+            "schema", "schema.duplicate_episode_meta", WARN,
+            f"meta/episodes lists {len(same)} episodes more than once with the same values "
+            f"(episodes {_ranges(same)}). Tools that count metadata rows see {len(rows)} episodes "
+            f"instead of {len(cands)}",
+            value=float(len(same))))
     n_info = info.get("total_episodes")
     if n_info is not None and len(cands) != int(n_info):
         ds_findings.append(Finding(
@@ -359,6 +457,10 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
     out = []
     for i in _select(list(by_ep), episodes, max_episodes):
         r = by_ep[i]
+        if r.get("data/chunk_index") is None or r.get("data/file_index") is None:
+            ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
+                                       "episode metadata names no data file", episode=i))
+            continue
         fp = os.path.join(root, data_tpl.format(chunk_index=int(r["data/chunk_index"]),
                                                 file_index=int(r["data/file_index"])))
         if not os.path.isfile(fp):
@@ -412,6 +514,13 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
             if ck not in mcols:
                 ds_findings.append(Finding("schema", "schema.missing_video_meta", ERROR,
                                            f"no video metadata for camera {k}", episode=i, camera=k))
+                continue
+            if r.get(ck) is None or r.get(fk) is None or r.get(f"videos/{k}/from_timestamp") is None:
+                # Some v3 datasets leave a camera's columns empty for episodes
+                # that camera did not record (BEHAVIOR-1K does this).
+                ds_findings.append(Finding("schema", "schema.missing_video_meta", WARN,
+                                           f"camera {k} has no video for this episode (empty metadata)",
+                                           episode=i, camera=k))
                 continue
             vp = os.path.join(root, video_tpl.format(video_key=k, chunk_index=int(r[ck]), file_index=int(r[fk])))
             if not os.path.isfile(vp):

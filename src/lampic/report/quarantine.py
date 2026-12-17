@@ -31,6 +31,8 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR) -> dict:
             "dataset_findings": sum(1 for f in fs if f.episode is None and f.severity in (ERROR, WARN)),
         }
     all_eps = [e.index for e in ds.episodes]
+    # episodes that failed to load still count as checked (they are quarantined)
+    n_eps = len(set(all_eps) | set(q) | set(w))
     lag = {}
     for e in result.lag:
         if e.lag_ms == e.lag_ms:  # not NaN
@@ -45,10 +47,10 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR) -> dict:
         "fps": ds.fps,
         "created_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": {
-            "episodes_checked": len(all_eps),
+            "episodes_checked": n_eps,
             "quarantined": len(q),
             "warned": len(w),
-            "quarantined_pct": round(100 * len(q) / max(1, len(all_eps)), 1),
+            "quarantined_pct": round(100 * len(q) / n_eps, 1) if n_eps else 0.0,
             "passed": not result.failed(fail_on),
             "fail_on": fail_on,
             "seconds": round(result.seconds, 1),

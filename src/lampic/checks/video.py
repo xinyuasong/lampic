@@ -103,10 +103,26 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                 L = b - a0 + 1
                 if L < min_run:
                     continue
+                why = "the robot is moving"
                 if mv[a0: b + 1].mean() < 0.5:
-                    continue
+                    # robot still (often the first seconds): frozen if another camera keeps changing,
+                    # e.g. a camera whose stream started late repeating its first picture. A fixed view of a
+                    # still scene can repeat for a moment, so this needs a longer run.
+                    if L / ep.fps < th.frozen_still_s:
+                        continue
+                    other = None
+                    for v2 in vfs:
+                        if v2 is vf or len(v2.t) < 3:
+                            continue
+                        j = _robot_frame(v2.t, vf.t[a0: b + 1])
+                        if np.mean(v2.diff[j] > 2 * th.frozen_diff) >= 0.8:
+                            other = v2.camera
+                            break
+                    if other is None:
+                        continue
+                    why = f"{other} keeps changing"
                 out.append(Finding("video", "video.frozen", ERROR,
-                                   f"{cam}: image frozen for {L} frames ({L / ep.fps:.2f} s) while the robot is moving",
+                                   f"{cam}: image frozen for {L} frames ({L / ep.fps:.2f} s) while {why}",
                                    episode=ei, camera=cam, frames=(a0, b), value=float(L),
                                    thumbs=_thumbs(vf, [a0, (a0 + b) // 2, b])))
     return out
@@ -122,13 +138,20 @@ def _hold(mask: np.ndarray, k: int) -> np.ndarray:
     return (c[hi] - c[lo]) == 0
 
 
+def local_flow(cells: np.ndarray) -> np.ndarray:
+    """Per frame: how much the busiest grid cell moves beyond the typical cell. A hand or a
+    person moves a few cells; a camera that shakes or a bumped tripod moves all of them
+    alike, which this cancels."""
+    return cells.max(axis=1) - np.median(cells, axis=1)
+
+
 def scene_change_segments(ep, motion: np.ndarray, vf: VideoFeatures, th: Thresholds, thr: float):
     """Runs of video frames where the arm is still (with half a second of margin) but part of the
     picture moves: [(first_frame, last_frame, peak_flow)], plus the strict-still mask."""
     rf = _robot_frame(ep.t, vf.t)
     still = _hold(motion[rf] <= th.moving, int(round(0.5 * ep.fps)))
     still[0] = False
-    peak = vf.flow_cells.max(axis=1)
+    peak = local_flow(vf.flow_cells)
     hit = still & (peak > thr)
     segs = []
     gap = int(round(0.5 * ep.fps))
@@ -166,7 +189,7 @@ def scene_thresholds(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeat
             st[0] = False
             if st.sum() >= 10:
                 # the 75th percentile is robust to a hand passing through part of the episode
-                noise.setdefault(vf.camera, []).append(float(np.percentile(vf.flow_cells.max(axis=1)[st], 75)))
+                noise.setdefault(vf.camera, []).append(float(np.percentile(local_flow(vf.flow_cells)[st], 75)))
     return {cam: max(th.scene_flow_min, th.scene_noise_mult * float(np.median(v))) for cam, v in noise.items()}
 
 

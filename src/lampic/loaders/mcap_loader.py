@@ -126,10 +126,13 @@ def load_mcap_file(path: str, index: int, state_topic=None, action_topic=None,
     images: dict[str, list] = defaultdict(list)     # topic -> [(t_ns, bytes)]
     findings: list[Finding] = []
     undecodable: set[str] = set()
+    seen: set[tuple[str, str, str]] = set()
     with open(path, "rb") as f:
         reader = make_reader(f)
         for schema, channel, message in reader.iter_messages():
             sname = schema.name if schema else ""
+            if len(seen) < 50:
+                seen.add((channel.topic, channel.message_encoding, sname))
             is_img = sname in IMAGE_SCHEMAS
             is_joint = ("JointState" in sname) or ("Float64MultiArray" in sname) or (
                 channel.message_encoding == "json" and not is_img)
@@ -162,7 +165,15 @@ def load_mcap_file(path: str, index: int, state_topic=None, action_topic=None,
         cands = [k for k in joints if ACTION_HINT.search(k) and k != state_topic]
         action_topic = cands[0] if cands else None
     if state_topic is None or state_topic not in joints:
-        raise ValueError(f"{path}: no joint state topic found (topics: {sorted(joints)})")
+        encs = sorted({e for _, e, _ in seen})
+        listing = ", ".join(f"{t} ({e}, {n or 'no schema'})" for t, e, n in sorted(seen)[:8])
+        hint = ""
+        if encs and not set(encs) & {"cdr", "ros2msg", "json"}:
+            hint = (f" This file uses {', '.join(encs)} messages; lampic reads ROS 2 (cdr) and JSON joint "
+                    f"topics only so far.")
+        raise ValueError(f"{path}: no joint state topic found (sensor_msgs/JointState, Float64MultiArray "
+                         f"or JSON).{hint} Topics in the file: {listing or 'none'}. If the joints are there "
+                         f"under another type, pass --state-topic")
 
     st = joints[state_topic]
     st.sort(key=lambda x: x[0])

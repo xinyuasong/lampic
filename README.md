@@ -24,7 +24,12 @@ lampic audit ./my_dataset --no-video --json > result.json     # print the quaran
 lampic export ./my_dataset --out clean_v3/                    # write only the clean episodes as LeRobot v3.0
 ```
 
-Exit codes: `0` gate passed, `1` gate failed, `2` input could not be read.
+Exit codes: `0` gate passed, `1` gate failed, `2` input could not be read or nothing was checked
+(for example an `--episodes` range that matches no episode).
+
+`export` never writes into the source dataset or a folder inside it, and refuses a folder that
+already has files unless you pass `--overwrite`. Each episode's video is cut or padded to its
+number of data rows, so a camera that lost a few frames cannot borrow the next episode's pictures.
 
 Speed: with a Hugging Face id, `--episodes` / `--max-episodes` download only those episodes' files,
 and `--no-video` never downloads videos. A dataset kept in a subfolder of a bigger repo is named
@@ -40,15 +45,16 @@ before exporting a clean set).
 | Normalisation blow-ups | replays the LeRobot and OpenPI quantile formulas on every frame: joints where q01 and q99 are so close that normal motion maps to hundreds (or past FP16 range); stale `norm_stats.json`; collapsed quantiles; a constant joint that FP16 normalisation turns into NaN; with `--norm-stats`, stats a checkpoint will use (OpenPI `norm_stats.json`, LeRobot `stats.json`, a LeRobot policy's normaliser `.safetensors` or its checkpoint folder) that do not match this data | error / warn |
 | Camera-to-joint lag (ms) | per episode and camera: brightness-normalised optical flow on the arm's own image region, cross-correlated with joint speed; flicker and moving backgrounds do not count as motion | warn / error |
 | Camera role swap | wrist and fixed cameras told apart by how much of the image changes; a whole dataset whose `wrist` key holds the fixed view (or the reverse) | error |
-| Schema / key swaps | missing or mis-shaped columns, frame_index/timestamp breaks, action channel tracking the wrong state channel | error |
+| Schema / key swaps | missing or mis-shaped columns, frame_index/timestamp breaks, action channel tracking the wrong state channel, episodes with fewer than 3 rows, channels named like a quaternion that are not unit length (axis-angle saved under quaternion names) | error / warn |
 | NaN/Inf, frozen encoders | non-finite values; a joint stuck on one value for 1 s or more while its command moves | error |
+| Duplicate episodes | the same state and action trajectory saved twice (also when one copy starts up to 10 frames later): it counts double in training and can land in both train and test | error |
 | Idle stretches | leading/trailing stretches where nothing moves; episodes that are mostly idle; a dataset where most frames are idle | warn / error |
 | Stats file | features with no entry in `stats.json`, missing quantile keys, stats computed on other episodes than the ones here, gaps in episode numbering | error / warn |
-| Episode metadata | lengths and row ranges that disagree with the rows; LeRobot v3 video segments whose span does not match the episode or that overlap another episode's (LeRobot then decodes the wrong frames without an error) | error |
+| Episode metadata | lengths and row ranges that disagree with the rows; LeRobot v3 video segments whose span does not match the episode or that overlap another episode's (LeRobot then decodes the wrong frames without an error); v3 data files that no episode points to (left behind after an edit); a picture size in info.json that differs from the video files | error / warn |
 | Gripper overload | the command keeps squeezing well past a gripper stalled on an object for seconds | warn |
 | Split risks | the last episodes look unlike the rest (a tail validation split holds out unseen conditions); episodes come in near-identical recording blocks | warn |
 | Spikes | one-to-three-frame glitches, exact-zero encoder dropouts, all-zero frames | error |
-| Video | black or frozen frames while the robot moves, timestamp gaps, frame count vs data rows | error |
+| Video | black or frozen frames while the robot moves or while another camera of the same episode keeps changing, timestamp gaps, frame count vs data rows | error |
 | Scene change | something moves in a fixed camera's picture while the arm stands still: usually a person's hand doing the task or resetting the scene, or someone walking past. With `--detect`, a small object detector (YOLOX-Tiny, COCO classes, Apache-2.0, 20 MB downloaded once) names what moved and writes its tracked boxes per frame to `detections.json` | warn |
 | Command/measured sign | command and measured position moving in opposite directions within an episode | error |
 
@@ -78,11 +84,17 @@ model trains on it, and the finding gives the formula.
 - MCAP: JSON and ROS 2 (CDR) encodings. Protobuf schemas are not supported yet.
 - RLDS: images are decoded from the episode records; the rate is not stored in RLDS, so it is
   guessed for known datasets (DROID 15 Hz, Bridge 5 Hz, ...) and otherwise needs `--fps`.
-- Zarr: zarr format 2 only; camera arrays are not decoded yet (video checks are skipped).
+- Zarr: zarr format 2 only; camera arrays are not decoded yet (video checks are skipped). Only plain
+  compressors are decoded (blosc, zstd, lz4, zlib, gzip, bz2, lzma and numeric filters); a store that
+  names a codec such as `pickle`, which can run code from the file, is refused.
+- Lance (`.lance` tables) is not read yet.
+- A swap of two fixed cameras in every episode of a dataset cannot be told apart from their names
+  being chosen that way; a swap in some episodes is caught when those episodes' video is decoded.
 - `--detect` knows the 80 COCO object classes. It has no "hand" class: a hand or arm shows up as
   "person". It can also call the robot arm a person, so a detection only counts where the pixels
   inside its box changed while the arm was still. It runs on the CPU, on every third frame of the
-  flagged recordings only.
+  flagged recordings only. Offline, download the model yourself and set
+  `LAMPIC_DETECT_MODEL=/path/to/yolox_tiny.onnx`.
 
 ## Tests
 

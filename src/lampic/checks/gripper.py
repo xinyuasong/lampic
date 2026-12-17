@@ -121,7 +121,7 @@ def _fix(conv: Convention, lo: float, hi: float, flip: bool) -> str:
 
 
 # Known layouts whose joints are often unnamed (motor_0 ... motor_13).
-LAYOUTS = {"aloha": (14, [6, 13])}
+LAYOUTS = {"aloha": (14, [6, 13]), "koch": (6, [5])}
 # Layouts where state and action differ (end-effector deltas plus a gripper command):
 # key in robot type or path -> (state dim, state gripper index, action dim, action gripper index)
 SPLIT_LAYOUTS = {"libero": (8, 6, 7, 6)}

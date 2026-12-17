@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import time
+import traceback
 
 from . import __version__
 
@@ -108,15 +109,42 @@ def _check_args(args) -> dict:
 
 def _run_audit_cmd(args, log) -> int:
     from .config import Thresholds, apply_overrides
-    from .engine import run_audit
-    from .report import html_report, quarantine
+
+    def fail(msg: str) -> int:
+        print(f"lampic: {msg}", file=sys.stderr)
+        if getattr(args, "json", False):  # a CI script always gets JSON back
+            from . import __version__
+
+            print(json.dumps({"tool": "lampic", "tool_version": __version__, "source": args.source,
+                              "error": msg, "summary": {"passed": False}}))
+        return 2
 
     try:
         th = apply_overrides(Thresholds(), args.set)
         ds, eps = _load_source(args, log)
     except Exception as e:
-        print(f"lampic: cannot read {args.source}: {e}", file=sys.stderr)
-        return 2
+        if os.environ.get("LAMPIC_DEBUG"):
+            traceback.print_exc()
+        return fail(f"cannot read {args.source}: {e}")
+    if not ds.episodes and not any(f.severity == "error" for f in ds.load_findings):
+        asked = (f" (asked for episodes {args.episodes})" if args.episodes else
+                 f" (asked for {args.max_episodes})" if args.max_episodes is not None else "")
+        return fail(f"no episodes loaded from {args.source}{asked}: nothing was checked")
+    if not ds.episodes:
+        errs = [f.message for f in ds.load_findings if f.severity == "error"]
+        more = f" (and {len(errs) - 1} more like it)" if len(errs) > 1 else ""
+        return fail(f"none of the episodes in {args.source} could be read, so nothing was checked. "
+                    f"First problem: {errs[0]}{more}")
+    try:
+        return _audit_and_report(args, log, ds, eps, th)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return fail(f"audit crashed: {type(e).__name__}: {e}")
+
+
+def _audit_and_report(args, log, ds, eps, th) -> int:
+    from .engine import run_audit
+    from .report import html_report, quarantine
 
     def progress(done, total):
         if not args.quiet and (done == total or done % 20 == 0):
@@ -177,6 +205,15 @@ def _run_export_cmd(args, log) -> int:
     except Exception as e:
         print(f"lampic: cannot read {args.source}: {e}", file=sys.stderr)
         return 2
+    if not ds.episodes:
+        print(f"lampic: no episodes loaded from {args.source}: nothing to export", file=sys.stderr)
+        return 2
+    try:
+        from .export import _check_out_dir
+        _check_out_dir(args.out, [ds.root, args.source], args.overwrite, clear=False)
+    except ValueError as e:
+        print(f"lampic: {e}", file=sys.stderr)
+        return 2
 
     try:
         if args.quarantine:
@@ -206,6 +243,7 @@ def _run_export_cmd(args, log) -> int:
             source=args.source,
             chunk_size=args.chunk_size,
             include_video=not args.no_video,
+            overwrite=args.overwrite,
         )
     except Exception as e:
         print(f"lampic: export failed: {e}", file=sys.stderr)
@@ -218,6 +256,9 @@ def _run_export_cmd(args, log) -> int:
         if summary["dropped_episodes"]:
             ids = summary["dropped_episodes"]
             print(f"  dropped: {ids[:30]}{' ...' if len(ids) > 30 else ''}")
+        for fx in summary.get("video_length_fixes", [])[:10]:
+            how = "padded with its last picture" if fx["frames"] < fx["rows"] else "trimmed"
+            print(f"  episode {fx['episode']} {fx['camera']}: {fx['frames']} pictures for {fx['rows']} rows, {how}")
         print(f"  wrote {summary['out_dir']}")
     return 0
 
@@ -321,6 +362,8 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--quarantine", help="existing quarantine.json (if omitted, runs audit first)")
     ex.add_argument("--exclude-warn", action="store_true", help="also drop warned episodes")
     ex.add_argument("--chunk-size", type=int, default=1000, help="max files per chunk (default 1000)")
+    ex.add_argument("--overwrite", action="store_true",
+                    help="replace the output folder if it already has files (never allowed on the source)")
 
     w = sub.add_parser("watch", help="audit teleop episodes live as they are recorded")
     w.add_argument("folder", nargs="?", help="folder to watch for new LeRobot episodes or .mcap files")

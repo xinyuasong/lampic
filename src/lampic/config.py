@@ -21,6 +21,7 @@ class Thresholds:
     frozen_diff: float = 0.05        # mean abs pixel change (0-255, 80x60 gray) at or below = repeated frame
     frozen_min_frames: int = 3
     frozen_min_s: float = 0.15
+    frozen_still_s: float = 1.0      # robot still: a fixed view can sit unchanged briefly, so a freeze needs this long
     video_gap_periods: float = 1.5   # timestamp gap > this many frame periods = dropped frames
     # camera-to-joint lag
     lag_window_s: float = 0.5        # search +/- this many seconds

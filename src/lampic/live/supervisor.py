@@ -267,7 +267,8 @@ class LiveSupervisor:
             f for f in all_f
             if f.episode == ep.index
             or (f.episode is None and f.severity == ERROR and f.code in (
-                "gripper.convention_mismatch", "schema.camera_role_swap", "norm.blowup",
+                "gripper.convention_mismatch", "schema.camera_role_swap", "flat.quantile_blowup",
+                "flat.norm_stats_stale",
             ))
         ]
         # Merge any live streaming findings not already represented by code

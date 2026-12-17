@@ -60,6 +60,11 @@ def resolve(source: str, cache_dir: str | None = None, revision: str | None = No
 
 
 def load(path: str, episodes=None, max_episodes=None, **opts) -> Dataset:
+    if os.path.isdir(path) and any(n.endswith(".lance") for n in os.listdir(path)) \
+            and not os.path.isdir(os.path.join(path, "data")):
+        from .partial import LANCE_MSG
+
+        raise ValueError(LANCE_MSG.format(name=path))
     if is_lerobot(path):
         return load_lerobot(path, episodes=episodes, max_episodes=max_episodes, video=opts.get("video", True))
     if is_rlds(path):

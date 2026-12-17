@@ -66,7 +66,11 @@ def check_split(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
         return out
     ids, X = f
     n = len(ids)
-    D = np.sqrt(((X[:, None, :] - X[None, :, :]) ** 2).sum(-1))
+    # pairwise distances from the Gram matrix: n x n floats, not n x n x features
+    # (the broadcast version needed 34 GB for 2,000 episodes)
+    X = X.astype(np.float32)
+    sq = (X * X).sum(1)
+    D = np.sqrt(np.maximum(sq[:, None] + sq[None, :] - 2.0 * (X @ X.T), 0.0)).astype(np.float64)
     np.fill_diagonal(D, np.inf)
 
     # 1. tail split: is the last 20% like anything in the first 80%?

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import multiprocessing
 import os
 import time
@@ -16,7 +17,7 @@ from .checks import video as video_checks
 from .checks._util import _runs
 from .config import Thresholds
 from .context import Context, build_context
-from .schema import ERROR, INFO, SEVERITY_RANK, Dataset, Finding, VideoFeatures
+from .schema import ERROR, INFO, WARN, SEVERITY_RANK, Dataset, Finding, VideoFeatures
 
 CHECKS = [
     ("schema", "Schema / key swaps"),
@@ -122,26 +123,76 @@ def _map_jobs(fn, jobs, workers):
         return list(map(fn, jobs))
 
 
+def _drop_misshapen(ds: Dataset) -> tuple[Dataset, list[Finding]]:
+    """Episodes whose signals have a different width than the rest of the dataset, or whose action
+    and state row counts differ, get an ERROR and are left out of the cross-episode maths (which
+    would otherwise crash on them)."""
+    out: list[Finding] = []
+    widths: dict[str, list[int]] = {}
+    for e in ds.episodes:
+        for k, x in e.signals.items():
+            if x is not None and getattr(x, "ndim", 0) == 2:
+                widths.setdefault(k, []).append(x.shape[1])
+    usual = {k: max(set(v), key=v.count) for k, v in widths.items()}
+    keep = []
+    for e in ds.episodes:
+        bad = [f"{k} has {x.shape[1]} channels (the rest of the dataset has {usual[k]})"
+               for k, x in e.signals.items() if x is not None and getattr(x, "ndim", 0) == 2 and k in usual
+               and x.shape[1] != usual[k]]
+        lens = {len(x) for x in (e.state, e.action) if x is not None}
+        if len(lens) > 1:
+            bad.append(f"action has {len(e.action)} rows but observation.state has {len(e.state)}")
+        if bad:
+            out.append(Finding("schema", "schema.shape_mismatch", ERROR,
+                               "; ".join(bad) + ": left out of the other checks", episode=e.index))
+        elif e.length < 3:
+            out.append(Finding("schema", "schema.too_short", ERROR,
+                               f"episode has {e.length} row{'s' if e.length != 1 else ''}: an aborted or "
+                               f"broken recording with nothing to learn from", episode=e.index,
+                               value=float(e.length)))
+        else:
+            keep.append(e)
+    if len(keep) == len(ds.episodes):
+        return ds, out
+    return dataclasses.replace(ds, episodes=keep), out
+
+
 def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = None,
               video: bool = True, all_loaded: bool = True, progress=None,
               target: str | None = None, grippers: list[str] | None = None,
               norm_stats: dict | None = None, video_episodes: int | None = None) -> AuditResult:
     th = th or Thresholds()
     t0 = time.time()
+    full = ds
+    findings: list[Finding] = list(ds.load_findings)
+    ds, odd = _drop_misshapen(ds)
+    findings += odd
     ctx = build_context(ds)
     ctx.all_loaded = all_loaded
-    findings: list[Finding] = list(ds.load_findings)
-    findings += integrity.check_schema(ds, ctx)
-    findings += integrity.check_nan_inf(ds, ctx)
-    findings += integrity.check_frozen_encoder(ds, ctx)
-    findings += stats.check_flat(ds, ctx)
-    findings += norm.check_norm(ds, ctx, norm_stats)
-    findings += stats.check_idle(ds, ctx, deadband=th.idle_deadband, min_tail_s=th.idle_tail_s,
-                                 min_tail_frac=th.idle_tail_frac)
-    findings += kinematics.check_spikes(ds, ctx)
-    findings += kinematics.check_sign(ds, ctx)
-    findings += gripper.check_gripper(ds, ctx, target, grippers, th.gripper_overload_gap, th.gripper_overload_s)
-    findings += stats.check_stats_file(ds, ctx)
+    ctx.all_indices = [e.index for e in full.episodes]   # episodes left out above still exist
+
+    def safe(key: str, fn, *a, **k) -> list[Finding]:
+        """One check failing on an unusual dataset must not lose the whole report."""
+        try:
+            return fn(*a, **k)
+        except Exception as e:  # noqa: BLE001
+            return [Finding(key, f"{key}.check_failed", WARN,
+                            f"the {fn.__name__} check could not run on this dataset ({type(e).__name__}: {e}); "
+                            f"its problems, if any, are not reported")]
+
+    findings += safe("schema", integrity.check_schema, ds, ctx)
+    findings += safe("integrity", integrity.check_nan_inf, ds, ctx)
+    findings += safe("integrity", integrity.check_frozen_encoder, ds, ctx)
+    findings += safe("integrity", integrity.check_duplicate_episodes, ds, ctx)
+    findings += safe("flat", stats.check_flat, ds, ctx)
+    findings += safe("flat", norm.check_norm, ds, ctx, norm_stats)
+    findings += safe("idle", stats.check_idle, ds, ctx, deadband=th.idle_deadband, min_tail_s=th.idle_tail_s,
+                     min_tail_frac=th.idle_tail_frac)
+    findings += safe("spikes", kinematics.check_spikes, ds, ctx)
+    findings += safe("sign", kinematics.check_sign, ds, ctx)
+    findings += safe("gripper", gripper.check_gripper, ds, ctx, target, grippers, th.gripper_overload_gap,
+                     th.gripper_overload_s)
+    findings += safe("flat", stats.check_stats_file, ds, ctx)
     checks_run = ["schema", "integrity", "flat", "idle", "spikes", "sign", "gripper"]
 
     videos: dict[int, list[VideoFeatures]] = {}
@@ -208,17 +259,17 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                 if img is not None:
                     mean_imgs.setdefault(ei, {})[ref.key] = img
         sees = video_checks.camera_sees_motion(ctx, videos, ds, th)
-        findings += video_checks.check_video(ds, ctx, videos, th, sees)
-        findings += video_checks.check_camera_swap(videos)
+        findings += safe("video", video_checks.check_video, ds, ctx, videos, th, sees)
+        findings += safe("video", video_checks.check_camera_swap, videos)
         still = {ei for ei, m in ctx.motion.items() if len(m) and float(np.mean(m > th.idle_deadband)) < 0.1}
         roles, rf = video_checks.check_camera_roles(videos, still_episodes=still)
         findings += rf
-        findings += video_checks.check_scene_change(ds, ctx, videos, th, roles)
+        findings += safe("video", video_checks.check_scene_change, ds, ctx, videos, th, roles)
         lf, lag = sync.check_lag(ds, ctx, videos, th, roles)
         findings += lf
         checks_run += ["video", "lag"]
     else:
         roles = {}
-    findings += split.check_split(ds, ctx, videos, roles, mean_imgs)
+    findings += safe("split", split.check_split, ds, ctx, videos, roles, mean_imgs)
     checks_run.append("split")
-    return AuditResult(ds, ctx, findings, lag, videos, th, time.time() - t0, checks_run)
+    return AuditResult(full, ctx, findings, lag, videos, th, time.time() - t0, checks_run)

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 
 import numpy as np
 
 from ..context import Context, is_gripper
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
+from .gripper import gripper_joints
 from ._util import action_is_delta, _corr, _runs, _strip, orientation_channels, paired_spaces
 
 
@@ -53,6 +55,39 @@ def check_schema(ds: Dataset, ctx: Context) -> list[Finding]:
                                        f"timestamps drift from frame_index/fps by up to {drift.max() * 1000:.0f} ms (first > 1.5 frames at frame {k})",
                                        episode=ep.index, frames=(k, k), value=float(drift.max() * 1000)))
     out.extend(_key_swaps(ds))
+    out.extend(_named_quaternions(ds))
+    return out
+
+
+_QUAT_PART = re.compile(r"(?:^|[^a-z])(?:q|quat|quaternion|orient|orientation|rot|r)[_.]?([xyzw])$")
+
+
+def _named_quaternions(ds: Dataset) -> list[Finding]:
+    """Four channels named as a quaternion (qx..qw, rx..rw, quat_x..quat_w) must have unit length.
+    If they don't, the names in info.json describe another layout than the data holds (for example
+    axis-angle plus extra gripper channels), and any code that trusts the names is wrong."""
+    out = []
+    eps = [e for e in ds.episodes if e.length]
+    if not eps:
+        return out
+    for key in sorted({k for e in eps for k in e.signals}):
+        names = next((e.names.get(key) for e in eps if e.names.get(key)), None)
+        mats = [e.signals[key] for e in eps if key in e.signals and e.signals[key].ndim == 2]
+        if not names or not mats:
+            continue
+        X = np.concatenate(mats)
+        parts = [(_QUAT_PART.search(str(n).lower()) or [None, None])[1] for n in names]
+        for j in range(min(len(parts), X.shape[1]) - 3):
+            if set(parts[j:j + 4]) != {"x", "y", "z", "w"}:
+                continue
+            nrm = np.linalg.norm(X[:, j:j + 4], axis=1)
+            nrm = nrm[np.isfinite(nrm)]
+            if len(nrm) and np.median(np.abs(nrm - 1)) > 0.05:
+                out.append(Finding("schema", "schema.not_quaternion", WARN,
+                                   f"{key} channels {', '.join(map(str, names[j:j + 4]))} are named as a quaternion, but "
+                                   f"their length is {np.median(nrm):.3g} (a quaternion's is 1): the data holds another "
+                                   f"layout (axis-angle, Euler angles or extra channels) than info.json says",
+                                   value=float(np.median(nrm))))
     return out
 
 
@@ -198,6 +233,7 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
         if S is None:
             continue
         sn = ep.names["observation.state"]
+        grip = set(gripper_joints(ds, sn))
         min_run = max(10, int(round(1.0 * ep.fps)))
         sc = ctx.scales.get("observation.state", [])
         for j in range(S.shape[1]):
@@ -228,9 +264,11 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
             still = np.concatenate([[False], np.diff(x) == 0])
             for a, b in _runs(still):
                 a = max(a - 1, 0)
-                if b - a + 1 < min_run:
+                if b - a + 1 < max(5, min_run // 2):
                     continue
-                if A is not None and A.shape[1] == S.shape[1] and not is_gripper(sn[j]):
+                # a gripper holding an object reads the same value while its command keeps
+                # squeezing: that is a grasp, not a dead encoder
+                if A is not None and A.shape[1] == S.shape[1] and not is_gripper(sn[j]) and j not in grip:
                     cmd = A[a: b + 1, j]
                     # only count time AFTER the command has clearly left the frozen value,
                     # so normal servo start-up delay is not called a frozen encoder
@@ -240,7 +278,11 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                     c = a + int(np.argmax(away))
                     dur = b - c + 1
                     travel = float(np.nanmax(np.abs(A[c: b + 1, j] - x[a])))
-                    if dur >= min_run and travel > 0.15 * sc[j].range and travel > 10 * max(sc[j].dabs_med, 1e-9):
+                    # 1 s is enough for a modest move; a command that travels a
+                    # third of the joint's range while the reading stays exactly put
+                    # is already clear after half a second
+                    need = min_run if travel <= 0.3 * sc[j].range else max(5, min_run // 2)
+                    if dur >= need and travel > 0.15 * sc[j].range and travel > 10 * max(sc[j].dabs_med, 1e-9):
                         lo_all, hi_all = ext[j]
                         tol = 0.05 * max(hi_all - lo_all, 1e-9)
                         cmd_run = A[c: b + 1, j]
@@ -261,4 +303,55 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                                            f"(up to {travel:.3g}, {100 * travel / sc[j].range:.0f}% of range): encoder frozen or dropped",
                                            episode=ep.index, frames=(c, b), joint=sn[j], value=travel))
                         break
+    return out
+
+
+def check_duplicate_episodes(ds: Dataset, ctx: Context) -> list[Finding]:
+    """Two episodes with the same joint trajectory (also when one starts a few frames later): the
+    same recording saved twice, which weights it double in training and leaks across splits."""
+    out: list[Finding] = []
+    eps = []
+    for e in ds.episodes:
+        parts = [x for x in (e.state, e.action) if x is not None and x.ndim == 2]
+        if len(parts) == 2 and len(parts[0]) != len(parts[1]):
+            parts = parts[:1]
+        X = np.concatenate(parts, axis=1) if parts else None   # a copy repeats both what the arm did and was told
+        if X is not None and len(X) >= 20 and np.isfinite(X).all():
+            eps.append((e.index, X))
+    if len(eps) < 2:
+        return out
+    allx = np.concatenate([x for _, x in eps])
+    rng = np.maximum(np.ptp(allx, axis=0), 1e-9)
+    if not np.any(np.ptp(allx, axis=0) > 0):
+        return out
+    feats = np.array([np.concatenate([np.median(x, axis=0) / rng, [len(x) / 1000.0]]) for _, x in eps])
+    order = np.argsort(feats[:, 0])
+    dup_of: dict[int, tuple[int, int]] = {}
+    for a_pos, ia in enumerate(order):
+        for ib in order[a_pos + 1: a_pos + 40]:
+            if feats[ib, 0] - feats[ia, 0] > 0.06:
+                break
+            if np.max(np.abs(feats[ia] - feats[ib])) > 0.1:
+                continue
+            (ea, xa), (eb, xb) = eps[ia], eps[ib]
+            if eb in dup_of or ea in dup_of:
+                continue
+            for off in range(-10, 11):
+                a0, b0 = max(0, off), max(0, -off)
+                n = min(len(xa) - a0, len(xb) - b0)
+                if n < 0.9 * min(len(xa), len(xb)):
+                    continue
+                mid = n // 2
+                if np.max(np.abs(xa[a0 + mid] - xb[b0 + mid]) / rng) >= 1e-4:
+                    continue
+                d = np.abs(xa[a0:a0 + n] - xb[b0:b0 + n]) / rng
+                if np.max(d) < 1e-4:
+                    first, second = sorted((ea, eb))
+                    dup_of[second] = (first, off)
+                    break
+    for e2, (e1, off) in sorted(dup_of.items()):
+        shift = f", shifted by {abs(off)} frame{'s' if abs(off) != 1 else ''}" if off else ""
+        out.append(Finding("integrity", "integrity.duplicate_episode", ERROR,
+                           f"same joint trajectory as episode {e1}{shift}: the recording was saved twice, so it counts "
+                           f"double in training and can land in both train and test", episode=e2, value=float(e1)))
     return out

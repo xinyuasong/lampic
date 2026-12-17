@@ -132,6 +132,8 @@ def check_stats_file(ds: Dataset, ctx: Context) -> list[Finding]:
         return out
     feats = {k: v for k, v in (ds.features or {}).items()
              if isinstance(v, dict) and k not in _INDEX_KEYS and v.get("dtype") not in ("string", "bool", "language", "dict", "struct")}
+    if any(f.code == "flat.stats_skipped" for f in ds.load_findings):
+        return out
     if feats and not ds.stats:
         out.append(Finding("flat", "flat.no_stats", WARN,
                            "no meta/stats.json (or meta/episodes_stats.jsonl for v2.1): normalisation has nothing to use (run the dataset's stats step "
@@ -181,7 +183,7 @@ def check_stats_file(ds: Dataset, ctx: Context) -> list[Finding]:
                                    f"{'; '.join(bad[:3])}{' ...' if len(bad) > 3 else ''}. It was computed on other data "
                                    f"(more or fewer episodes, or before an edit), so the policy is normalised for data it "
                                    f"never sees. Recompute stats (`lampic export` does)", joint=feat, value=float(len(bad))))
-        idx = sorted(e.index for e in ds.episodes)
+        idx = sorted(getattr(ctx, "all_indices", None) or [e.index for e in ds.episodes])
         if idx and idx != list(range(idx[0], idx[0] + len(idx))):
             gaps = sorted(set(range(idx[0], idx[-1] + 1)) - set(idx))
             out.append(Finding("schema", "schema.episode_gap", WARN,

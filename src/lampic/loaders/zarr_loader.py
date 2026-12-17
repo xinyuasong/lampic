@@ -129,20 +129,41 @@ def is_zarr(path: str) -> bool:
     return _find_root(path) is not None
 
 
-def _read(store: _Store, key: str, rows: tuple[int, int] | None = None) -> np.ndarray:
-    """Read array KEY (rows [a, b) along axis 0 if given) decoding only the chunks needed."""
+# Only plain compressors and numeric filters are decoded. Codecs such as
+# "pickle" run code from the file, so a store that names one is refused.
+_SAFE_CODECS = {"blosc", "zstd", "lz4", "zlib", "gzip", "bz2", "lzma", "delta", "fixedscaleoffset",
+                "quantize", "packbits", "astype", "shuffle", "bitround", "crc32", "adler32"}
+_MAX_READ_BYTES = 4 << 30  # one array read is capped at 4 GB
+
+
+def _codec(cfg: dict, key: str):
     import numcodecs
 
+    cid = str((cfg or {}).get("id", "")).lower()
+    if cid not in _SAFE_CODECS:
+        raise ValueError(f"{key}: codec {cid!r} is not allowed (lampic only decodes plain compressors; "
+                         "codecs like pickle can run code from the file)")
+    return numcodecs.get_codec(cfg)
+
+
+def _read(store: _Store, key: str, rows: tuple[int, int] | None = None) -> np.ndarray:
+    """Read array KEY (rows [a, b) along axis 0 if given) decoding only the chunks needed."""
     meta = json.loads(store.get(f"{key}/.zarray"))
     if meta.get("zarr_format", 2) != 2:
         raise ValueError(f"{key}: only zarr format 2 is supported")
     shape, chunks = list(meta["shape"]), list(meta["chunks"])
     dtype = np.dtype(meta["dtype"])
     sep = meta.get("dimension_separator", ".")
-    comp = numcodecs.get_codec(meta["compressor"]) if meta.get("compressor") else None
-    filters = [numcodecs.get_codec(f) for f in (meta.get("filters") or [])]
+    comp = _codec(meta["compressor"], key) if meta.get("compressor") else None
+    filters = [_codec(f, key) for f in (meta.get("filters") or [])]
+    if dtype.kind == "O":
+        raise ValueError(f"{key}: object arrays are not supported")
     a, b = rows if rows is not None else (0, shape[0])
-    out_shape = [b - a] + shape[1:]
+    a, b = max(0, int(a)), min(int(shape[0]), int(b))
+    out_shape = [max(0, b - a)] + shape[1:]
+    nbytes = int(np.prod(out_shape, dtype=np.float64)) * dtype.itemsize
+    if nbytes > _MAX_READ_BYTES:
+        raise ValueError(f"{key}: reading {nbytes / 1e9:.1f} GB at once is over lampic's limit")
     fill = meta.get("fill_value")
     out = np.full(out_shape, fill if fill is not None else 0, dtype=dtype)
     if b <= a:
