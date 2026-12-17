@@ -24,7 +24,7 @@ TAIL = 0.2
 
 
 def _features(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]] | None,
-              roles: dict[str, str] | None) -> tuple[list[int], np.ndarray] | None:
+              roles: dict[str, str] | None, extra: dict | None = None) -> tuple[list[int], np.ndarray] | None:
     eps = sorted(ds.episodes, key=lambda e: e.index)
     cams = sorted({vf.camera for vfs in (videos or {}).values() for vf in vfs
                    if vf.mean_img is not None and (roles or {}).get(vf.camera) != "mounted"})
@@ -32,11 +32,12 @@ def _features(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]] 
     rows, ids = [], []
     for e in eps:
         parts = []
-        byc = {vf.camera: vf for vf in (videos or {}).get(e.index, [])}
+        imgs = {vf.camera: vf.mean_img for vf in (videos or {}).get(e.index, []) if vf.mean_img is not None}
+        imgs.update((extra or {}).get(e.index, {}))
         if cams:
-            if not all(c in byc and byc[c].mean_img is not None for c in cams):
+            if not all(c in imgs for c in cams):
                 continue
-            parts += [byc[c].mean_img.reshape(-1).astype(np.float64) for c in cams]
+            parts += [imgs[c].reshape(-1).astype(np.float64) for c in cams]
         if e.state is not None and len(e.state) and sc and e.state.shape[1] == len(sc):
             w = np.array([max(s.hi - s.lo, 1e-9) for s in sc])
             end = np.nan_to_num(e.state[-1] / w)
@@ -56,11 +57,11 @@ def _features(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]] 
 
 
 def check_split(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]] | None = None,
-                roles: dict[str, str] | None = None) -> list[Finding]:
+                roles: dict[str, str] | None = None, mean_imgs: dict | None = None) -> list[Finding]:
     out: list[Finding] = []
     if not ctx.all_loaded:
         return out
-    f = _features(ds, ctx, videos, roles)
+    f = _features(ds, ctx, videos, roles, mean_imgs)
     if f is None:
         return out
     ids, X = f

@@ -16,11 +16,21 @@ dataset errors), 2 = could not read or write the input.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
 
 from . import __version__
+
+
+def _target(name: str) -> str:
+    from .checks.gripper import resolve_target
+
+    try:
+        return resolve_target(name)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def _parse_episodes(s: str | None):
@@ -37,11 +47,18 @@ def _parse_episodes(s: str | None):
     return out
 
 
+VIDEO_SAMPLE = 10
+
+
 def _add_source_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("source")
     sp.add_argument("--episodes", help="e.g. 0-49,60")
     sp.add_argument("--max-episodes", type=int)
     sp.add_argument("--no-video", action="store_true", help="skip video decoding (checks 6 and 7)")
+    sp.add_argument("--full-video", action="store_true",
+                    help="decode video for every episode (default for audit: an evenly spread sample, see --video-episodes)")
+    sp.add_argument("--video-episodes", type=int, default=VIDEO_SAMPLE, metavar="N",
+                    help=f"audit: decode video for N evenly spread episodes (default {VIDEO_SAMPLE})")
     sp.add_argument("--workers", type=int, help="video decode processes (default: CPU count, max 8)")
     sp.add_argument("--revision", help="Hugging Face dataset revision")
     sp.add_argument("--cache-dir", help="where Hugging Face downloads go (default ~/.cache/lampic)")
@@ -50,8 +67,9 @@ def _add_source_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--mcap-time", choices=["log", "header"], default="log",
                     help="MCAP: use log time or header.stamp as the sample time")
     sp.add_argument("--fps", type=float, help="HDF5: override sampling rate (Hz) when not stored in file")
-    sp.add_argument("--target", choices=["openvla", "libero", "droid", "openpi-aloha"],
-                    help="model you will train: check the gripper direction and range against its convention")
+    sp.add_argument("--target", type=_target, metavar="MODEL",
+                    help="model you will train: openvla, libero, droid, openpi-aloha (also openpi-droid, "
+                         "openpi-libero). Checks the gripper direction and range against that model's convention")
     sp.add_argument("--gripper", action="append", default=None, metavar="NAME",
                     help="state joint name (or index) that is a gripper, if not named so")
     sp.add_argument("--norm-stats", metavar="FILE", help="stats a model will normalise with: OpenPI norm_stats.json, LeRobot stats.json, a LeRobot normaliser .safetensors, or a checkpoint folder")
@@ -63,8 +81,9 @@ def _load_source(args, log):
     from .loaders import load, resolve
 
     t0 = time.time()
-    path = resolve(args.source, cache_dir=args.cache_dir, revision=args.revision)
     eps = _parse_episodes(args.episodes)
+    path = resolve(args.source, cache_dir=args.cache_dir, revision=args.revision,
+                   episodes=eps, max_episodes=args.max_episodes, video=not args.no_video)
     ds = load(
         path,
         episodes=eps,
@@ -73,6 +92,7 @@ def _load_source(args, log):
         action_topic=args.action_topic,
         time_source=args.mcap_time,
         fps=args.fps,
+        video=not args.no_video,
     )
     log(f"loaded {len(ds.episodes)} episodes ({ds.fmt} {ds.version}, {ds.fps:g} fps) in {time.time() - t0:.1f} s")
     return ds, eps
@@ -104,6 +124,7 @@ def _run_audit_cmd(args, log) -> int:
 
     res = run_audit(ds, th, workers=args.workers, video=not args.no_video,
                     all_loaded=(eps is None and args.max_episodes is None), progress=progress,
+                    video_episodes=None if args.full_video else args.video_episodes,
                     **_check_args(args))
     os.makedirs(args.out, exist_ok=True)
     qpath = os.path.join(args.out, "quarantine.json")
@@ -144,6 +165,12 @@ def _run_export_cmd(args, log) -> int:
     try:
         if args.quarantine:
             keep, _ = quarantine.load_clean_episodes(args.quarantine, exclude_warn=args.exclude_warn)
+            with open(args.quarantine) as f:
+                qd = json.load(f)
+            if any(d.get("code") == "video.sampled" for d in qd.get("dataset_findings", [])):
+                print("lampic: warning: that audit decoded video for a sample of episodes only, so camera "
+                      "problems in the rest were not checked. For a clean export, audit with --full-video "
+                      "first (or run export without --quarantine).", file=sys.stderr)
         else:
             def progress(done, total):
                 if not args.quiet and (done == total or done % 20 == 0):
@@ -290,8 +317,9 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--action-topic", help="MCAP: command/leader topic")
     w.add_argument("--mcap-time", choices=["log", "header"], default="log",
                    help="MCAP: use log time or header.stamp as the sample time")
-    w.add_argument("--target", choices=["openvla", "libero", "droid", "openpi-aloha"],
-                   help="model you will train: check the gripper direction and range against its convention")
+    w.add_argument("--target", type=_target, metavar="MODEL",
+                   help="model you will train: openvla, libero, droid, openpi-aloha (also openpi-droid, "
+                        "openpi-libero). Checks the gripper direction and range against that model's convention")
     w.add_argument("--gripper", action="append", default=None, metavar="NAME",
                    help="state joint name (or index) that is a gripper, if not named so")
     w.add_argument("--norm-stats", metavar="FILE", help="stats a model will normalise with: OpenPI norm_stats.json, LeRobot stats.json, a LeRobot normaliser .safetensors, or a checkpoint folder")

@@ -1,0 +1,314 @@
+"""Loader for RLDS datasets (Open X-Embodiment, DROID, BridgeData V2) stored as TFDS TFRecord shards.
+
+No TensorFlow needed: a TFRecord file is a sequence of length-prefixed records, and each RLDS
+episode is one tf.train.Example whose step features are flattened lists ("steps/observation/state"
+holds T x D floats, "steps/observation/image" holds T JPEG/PNG byte strings). We read features.json
+(written by TFDS next to the shards) for the names and shapes, and decode the protobuf wire format
+directly. Episodes are read in shard order and reading stops once enough episodes are loaded.
+
+Layout written by TFDS: <dir>/features.json, <dir>/dataset_info.json, <dir>/<name>-<split>.tfrecord-NNNNN-of-MMMMM
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import struct
+
+import numpy as np
+
+from ..schema import INFO, WARN, Dataset, Episode, Finding, VideoRef
+
+# Control rates from each dataset's paper / OXE spreadsheet; RLDS itself does not record them.
+KNOWN_FPS = {"droid": 15.0, "bridge": 5.0, "fractal20220817_data": 3.0, "kuka": 10.0, "taco_play": 15.0,
+             "jaco_play": 10.0, "berkeley_autolab_ur5": 5.0, "language_table": 10.0, "toto": 30.0,
+             "libero": 20.0, "furniture_bench": 10.0, "viola": 20.0, "austin": 20.0}
+
+SHARD = re.compile(r"\.tfrecord(-\d+-of-\d+)?$")
+
+
+# ---------------------------------------------------------------- TFRecord + protobuf wire format
+
+def iter_records(path: str):
+    """Yield the raw bytes of each record in a TFRecord file (CRCs are not checked)."""
+    with open(path, "rb") as f:
+        while True:
+            head = f.read(12)
+            if len(head) < 12:
+                return
+            (n,) = struct.unpack("<Q", head[:8])
+            data = f.read(n)
+            f.read(4)
+            if len(data) < n:
+                raise ValueError(f"{os.path.basename(path)}: truncated record")
+            yield data
+
+
+def _varint(b: bytes, i: int) -> tuple[int, int]:
+    out = shift = 0
+    while True:
+        c = b[i]
+        i += 1
+        out |= (c & 0x7F) << shift
+        if c < 0x80:
+            return out, i
+        shift += 7
+
+
+def _fields(b: bytes):
+    """Yield (field number, wire type, value) for a protobuf message. Length-delimited values are
+    returned as memoryview slices."""
+    i, n = 0, len(b)
+    mv = memoryview(b)
+    while i < n:
+        key, i = _varint(b, i)
+        fn, wt = key >> 3, key & 7
+        if wt == 0:
+            v, i = _varint(b, i)
+        elif wt == 1:
+            v = mv[i:i + 8]
+            i += 8
+        elif wt == 2:
+            ln, i = _varint(b, i)
+            v = mv[i:i + ln]
+            i += ln
+        elif wt == 5:
+            v = mv[i:i + 4]
+            i += 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wt}")
+        yield fn, wt, v
+
+
+def _signed(v: int) -> int:
+    return v - (1 << 64) if v >= 1 << 63 else v
+
+
+def _feature(b) -> tuple[str, object]:
+    """tf.train.Feature -> ("bytes", [bytes]) | ("float", ndarray) | ("int", ndarray)."""
+    for fn, _, lst in _fields(bytes(b)):
+        lst = bytes(lst)
+        if fn == 1:
+            return "bytes", [bytes(v) for f2, _, v in _fields(lst) if f2 == 1]
+        if fn == 2:
+            parts = []
+            for f2, wt, v in _fields(lst):
+                if f2 == 1:
+                    parts.append(np.frombuffer(bytes(v), dtype="<f4"))
+            return "float", (np.concatenate(parts) if parts else np.zeros(0, np.float32))
+        if fn == 3:
+            vals: list[int] = []
+            for f2, wt, v in _fields(lst):
+                if f2 != 1:
+                    continue
+                if wt == 0:
+                    vals.append(_signed(v))
+                else:  # packed
+                    vb, j = bytes(v), 0
+                    while j < len(vb):
+                        x, j = _varint(vb, j)
+                        vals.append(_signed(x))
+            return "int", np.asarray(vals, dtype=np.int64)
+    return "float", np.zeros(0, np.float32)
+
+
+def parse_example(b: bytes) -> dict[str, tuple[str, object]]:
+    """tf.train.Example bytes -> {feature key: (kind, values)}."""
+    out: dict[str, tuple[str, object]] = {}
+    for fn, _, feats in _fields(b):
+        if fn != 1:
+            continue
+        for f2, _, entry in _fields(bytes(feats)):
+            if f2 != 1:
+                continue
+            key, val = None, None
+            for f3, _, v in _fields(bytes(entry)):
+                if f3 == 1:
+                    key = bytes(v).decode()
+                elif f3 == 2:
+                    val = v
+            if key is not None and val is not None:
+                out[key] = _feature(val)
+    return out
+
+
+# ---------------------------------------------------------------- features.json
+
+def _walk_features(d: dict, prefix: str, out: dict[str, dict]) -> None:
+    """Flatten TFDS features.json into {"steps/observation/state": {"kind", "dtype", "shape"}}."""
+    if not isinstance(d, dict):
+        return
+    if "featuresDict" in d:
+        for k, v in d["featuresDict"].get("features", {}).items():
+            _walk_features(v, f"{prefix}/{k}" if prefix else k, out)
+        return
+    if "sequence" in d:
+        _walk_features(d["sequence"].get("feature", {}), prefix, out)
+        return
+    if "image" in d:
+        dims = d["image"].get("shape", {}).get("dimensions", [])
+        out[prefix] = {"kind": "image", "dtype": "uint8", "shape": [int(x) if str(x).lstrip("-").isdigit() else -1 for x in dims]}
+        return
+    if "tensor" in d:
+        t = d["tensor"]
+        dims = t.get("shape", {}).get("dimensions", [])
+        out[prefix] = {"kind": "tensor", "dtype": t.get("dtype", "float32"),
+                       "shape": [int(x) if str(x).lstrip("-").isdigit() else -1 for x in dims]}
+        return
+    for k, v in d.items():
+        if isinstance(v, dict):
+            _walk_features(v, prefix, out)
+
+
+def read_features(root: str) -> dict[str, dict]:
+    with open(os.path.join(root, "features.json")) as f:
+        spec = json.load(f)
+    out: dict[str, dict] = {}
+    _walk_features(spec, "", out)
+    return out
+
+
+# ---------------------------------------------------------------- dataset
+
+def _shards(root: str) -> list[str]:
+    if os.path.isfile(root):
+        return [root]
+    files = [p for p in glob.glob(os.path.join(root, "*")) if SHARD.search(p)]
+    # train before val/test, then shard number
+    return sorted(files, key=lambda p: ("-train." not in os.path.basename(p), os.path.basename(p)))
+
+
+def is_rlds(path: str) -> bool:
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    return os.path.isfile(os.path.join(d, "features.json")) and bool(_shards(path))
+
+
+def _guess_fps(root: str) -> float | None:
+    parts = [p.lower() for p in os.path.abspath(root).split(os.sep)]
+    for p in reversed(parts):
+        for k, v in KNOWN_FPS.items():
+            if re.search(rf"(^|[^a-z0-9]){re.escape(k)}([^a-z]|$)", p):
+                return v
+    return None
+
+
+def _matrix(kind_vals, T: int) -> np.ndarray | None:
+    kind, vals = kind_vals
+    if kind == "bytes" or T <= 0:
+        return None
+    a = np.asarray(vals, dtype=np.float64)
+    if a.size == 0 or a.size % T:
+        return None
+    return a.reshape(T, -1)
+
+
+def _episode(ex: dict, feats: dict[str, dict], index: int, fps: float, video: bool) -> Episode:
+    findings: list[Finding] = []
+    # number of steps: any scalar step feature
+    T = 0
+    for k in ("steps/is_first", "steps/is_last", "steps/reward", "steps/discount"):
+        if k in ex:
+            T = len(ex[k][1])
+            break
+    if not T:
+        for k, spec in feats.items():
+            if k.startswith("steps/") and spec["kind"] == "tensor" and k in ex and ex[k][0] != "bytes":
+                d = int(np.prod([max(s, 1) for s in spec["shape"]])) if spec["shape"] else 1
+                T = len(ex[k][1]) // max(d, 1)
+                break
+    signals: dict[str, np.ndarray] = {}
+    names: dict[str, list[str]] = {}
+    obs_parts: list[tuple[str, np.ndarray]] = []
+    action_dict: dict[str, np.ndarray] = {}
+    videos: list[VideoRef] = []
+    t = np.arange(T, dtype=np.float64) / fps
+    for k, spec in feats.items():
+        if not k.startswith("steps/") or k not in ex:
+            continue
+        short = k[len("steps/"):]
+        if spec["kind"] == "image":
+            if video and ex[k][0] == "bytes":
+                frames = [(float(t[i]), b) for i, b in enumerate(ex[k][1][:T]) if b]
+                if frames:
+                    videos.append(VideoRef(key=short.replace("/", "."), kind="frames", frames=frames))
+            continue
+        if spec["dtype"] in ("string", "bool") or short in ("is_first", "is_last", "is_terminal", "discount", "reward"):
+            continue
+        m = _matrix(ex[k], T)
+        if m is None:
+            continue
+        if short == "action":
+            signals["action"] = m
+        elif short.startswith("action_dict/") or short.startswith("action/"):
+            action_dict[short.split("/", 1)[1]] = m
+        elif short.startswith("observation/"):
+            obs_parts.append((short.split("/", 1)[1], m))
+        else:
+            signals[short.replace("/", ".")] = m
+    # measured state: "state" if the dataset has one, else every numeric observation in order
+    st = [p for p in obs_parts if p[0] in ("state", "proprio", "robot_state")]
+    use = st[:1] or obs_parts
+    if use:
+        signals["observation.state"] = np.concatenate([m for _, m in use], axis=1)
+        names["observation.state"] = [n if m.shape[1] == 1 else f"{n}[{i}]" for n, m in use for i in range(m.shape[1])]
+    for n, m in obs_parts:
+        signals[f"observation.{n}"] = m
+        names[f"observation.{n}"] = [n if m.shape[1] == 1 else f"{n}[{i}]" for i in range(m.shape[1])]
+    if "action" not in signals and action_dict:
+        parts = list(action_dict.items())
+        signals["action"] = np.concatenate([m for _, m in parts], axis=1)
+        names["action"] = [n if m.shape[1] == 1 else f"{n}[{i}]" for n, m in parts for i in range(m.shape[1])]
+    elif "action" in signals:
+        a = signals["action"]
+        nm = [f"action[{i}]" for i in range(a.shape[1])]
+        # name action columns that equal a 1-wide action_dict entry (DROID: the last column is
+        # action_dict/gripper_position), so the gripper check can find the gripper command
+        for n, m in action_dict.items():
+            if m.shape[1] == 1:
+                for i in range(a.shape[1]):
+                    if np.allclose(a[:, i], m[:, 0], atol=1e-6, equal_nan=True):
+                        nm[i] = n
+                        break
+        names["action"] = nm
+    for k in signals:
+        names.setdefault(k, [f"{k}[{i}]" for i in range(signals[k].shape[1])])
+    return Episode(index=index, fps=fps, t=t, frame_index=np.arange(T), signals=signals, names=names,
+                   videos=videos, expected_length=T, load_findings=findings)
+
+
+def load_rlds(path: str, episodes=None, max_episodes=None, fps: float | None = None, video: bool = True) -> Dataset:
+    root = path if os.path.isdir(path) else os.path.dirname(path)
+    feats = read_features(root)
+    ds_findings: list[Finding] = []
+    rate = fps or _guess_fps(root)
+    if not rate:
+        rate = 10.0
+        ds_findings.append(Finding("schema", "schema.fps_unknown", WARN,
+                                   "RLDS does not store the control rate and this dataset is not in the known list: "
+                                   "assuming 10 Hz. Pass --fps for correct durations, idle times and camera lag"))
+    wanted = set(episodes) if episodes is not None else None
+    eps: list[Episode] = []
+    i = 0
+    shards = _shards(path)
+    for shard in shards:
+        try:
+            for rec in iter_records(shard):
+                if max_episodes is not None and len(eps) >= max_episodes:
+                    break
+                if wanted is not None and i not in wanted:
+                    i += 1
+                    continue
+                eps.append(_episode(parse_example(rec), feats, i, rate, video))
+                i += 1
+        except ValueError as e:
+            ds_findings.append(Finding("schema", "schema.unreadable_file", "error", f"{e}"))
+        if max_episodes is not None and len(eps) >= max_episodes:
+            break
+        if wanted is not None and i > max(wanted):
+            break
+    ds_findings.append(Finding("schema", "schema.rlds", INFO,
+                               f"RLDS / TFRecord: {len(shards)} shard file(s) here, {len(eps)} episodes loaded at {rate:g} Hz"))
+    return Dataset(root=root, fmt="rlds", version="tfds", fps=rate, episodes=eps, stats={}, features={},
+                   load_findings=ds_findings, robot_type=os.path.basename(os.path.normpath(root)))

@@ -15,7 +15,7 @@ Checks:
   gripper.polarity_flip     error  an episode whose gripper closes the other way (state AND command
                                    flipped, e.g. a batch recorded with another driver or merged from
                                    another dataset). sign.inverted already covers command-only flips.
-  gripper.scale_mixed       error  an episode whose gripper span is >4x off the dataset's (0..1 vs 0..100)
+  gripper.scale_mixed       error  an episode whose gripper span is >10x off the dataset's (0..1 vs 0..100)
   gripper.convention_mismatch  error  with --target: dataset closes the opposite way to the model
   gripper.range_mismatch    warn   with --target: values are outside the range the model expects
   gripper.unknown           info   no command stream or no grasp seen, so the direction is not known
@@ -32,7 +32,7 @@ import numpy as np
 
 from ..context import Context, is_gripper
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
-from ._util import _corr
+from ._util import _corr, _strip
 
 
 @dataclass(frozen=True)
@@ -61,6 +61,27 @@ CONVENTIONS: dict[str, Convention] = {
         "openpi src/openpi/policies/aloha_policy.py _gripper_to_angular maps [0,1] onto "
         "PUPPET_GRIPPER_POSITION_CLOSE 0.01844 .. OPEN 0.05800 (act/constants.py)"),
 }
+
+
+# Other names people type for the same conventions. Plain "openpi" is ambiguous on purpose:
+# OpenPI ships different gripper conventions per robot (ALOHA, DROID, LIBERO).
+TARGET_ALIASES = {
+    "openpi-aloha": "openpi-aloha", "pi0-aloha": "openpi-aloha", "pi05-aloha": "openpi-aloha", "aloha": "openpi-aloha",
+    "openpi-droid": "droid", "pi0-droid": "droid", "pi05-droid": "droid", "droid": "droid",
+    "openpi-libero": "libero", "pi0-libero": "libero", "pi05-libero": "libero", "libero": "libero",
+    "openvla": "openvla", "oxe": "openvla", "open-x": "openvla", "rlds": "openvla",
+}
+
+
+def resolve_target(name: str) -> str:
+    key = name.strip().lower().replace("_", "-").replace("π", "pi")
+    if key in TARGET_ALIASES:
+        return TARGET_ALIASES[key]
+    if key in ("openpi", "pi0", "pi05", "pi0.5"):
+        raise ValueError(f"--target {name} is ambiguous: OpenPI uses a different gripper convention per robot. "
+                         "Use openpi-aloha, openpi-droid or openpi-libero")
+    raise ValueError(f"unknown --target {name!r}; choose from openvla, libero, droid, openpi-aloha "
+                     "(also accepted: openpi-droid, openpi-libero, pi0-aloha, oxe)")
 
 
 @dataclass
@@ -101,6 +122,9 @@ def _fix(conv: Convention, lo: float, hi: float, flip: bool) -> str:
 
 # Known layouts whose joints are often unnamed (motor_0 ... motor_13).
 LAYOUTS = {"aloha": (14, [6, 13])}
+# Layouts where state and action differ (end-effector deltas plus a gripper command):
+# key in robot type or path -> (state dim, state gripper index, action dim, action gripper index)
+SPLIT_LAYOUTS = {"libero": (8, 6, 7, 6)}
 
 
 def gripper_joints(ds: Dataset, names: list[str], explicit: list[str] | None = None) -> list[int]:
@@ -113,23 +137,69 @@ def gripper_joints(ds: Dataset, names: list[str], explicit: list[str] | None = N
     for key, (dim, idx) in LAYOUTS.items():
         if key in rt and len(names) == dim:
             return idx
+    for key, (sd, si, ad, ai) in SPLIT_LAYOUTS.items():
+        if key in rt and len(names) == sd:
+            return [si]
     return []
 
 
+def _action_index(ds: Dataset, j: int, sn: list[str], an: list[str]) -> int | None:
+    """Which action channel commands state gripper j."""
+    if len(sn) == len(an) and _strip(sn[j]) == _strip(an[j]):
+        return j
+    hits = [k for k, n in enumerate(an) if _strip(n) == _strip(sn[j])]
+    if len(hits) == 1:
+        return hits[0]
+    if len(sn) == len(an):
+        return j
+    rt = f"{ds.robot_type or ''} {ds.root or ''}".lower()
+    for key, (sd, si, ad, ai) in SPLIT_LAYOUTS.items():
+        if key in rt and len(sn) == sd and len(an) == ad and j == si:
+            return ai
+    named = [k for k, n in enumerate(an) if is_gripper(n)]
+    return named[0] if len(named) == 1 else None
+
+
 def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[str, dict]:
-    """Per gripper joint: votes, dataset direction, span. Used by the check and by the report."""
+    """Per gripper joint: votes, dataset direction, span. Used by the check and by the report.
+
+    "closing" is reported for the ACTION channel (what a model learns to output). When the command
+    is in other units than the measured gripper (LIBERO: a -1/+1 command against finger positions in
+    metres), the command is first mapped onto the measured range, keeping its direction."""
     res: dict[str, dict] = {}
     eps = [e for e in ds.episodes if e.state is not None and e.length > 20]
     if not eps:
         return res
     names = eps[0].names.get("observation.state") or []
+    anames = eps[0].names.get("action") or []
     sc = ctx.scales.get("observation.state", [])
+    asc = ctx.scales.get("action", [])
+    used: set[int] = set()
     for j in gripper_joints(ds, names, explicit):
         name = names[j]
         if j >= len(sc):
             continue
+        ja = _action_index(ds, j, names, anames) if anames else None
+        if ja is not None and ja in used:
+            continue  # second finger of the same gripper: one command, report it once
+        if ja is not None:
+            used.add(ja)
+        same_units = False
+        if ja is not None and ja < len(asc):
+            # same units when the command and the measurement cover about the same range
+            # (DROID: both 0..1); LIBERO's -1/+1 command against finger metres is not
+            xs_lo, xs_hi, us_lo, us_hi = sc[j].lo, sc[j].hi, asc[ja].lo, asc[ja].hi
+            w = max(xs_hi - xs_lo, us_hi - us_lo, 1e-9)
+            same_units = (abs(xs_lo - us_lo) < 0.5 * w and abs(xs_hi - us_hi) < 0.5 * w
+                          and 0.33 < (us_hi - us_lo + 1e-12) / (xs_hi - xs_lo + 1e-12) < 3)
         votes: list[Vote] = []
         spans: dict[int, tuple[float, float]] = {}
+        sign = 1
+        if ja is not None and not same_units:
+            xs = np.concatenate([e.state[:, j] for e in eps if e.action is not None])
+            us = np.concatenate([e.action[:, ja] for e in eps if e.action is not None])
+            c = _corr(us, xs)
+            sign = -1 if np.isfinite(c) and c < 0 else 1
         for e in eps:
             x = e.state[:, j]
             fx = x[np.isfinite(x)]
@@ -137,13 +207,20 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
                 continue
             spans[e.index] = (float(np.percentile(fx, 2)), float(np.percentile(fx, 98)))
             a = e.action
-            if a is None or a.shape[1] != e.state.shape[1]:
+            if a is None or ja is None or ja >= a.shape[1]:
                 continue
-            u = a[:, j]
-            # a command-only flip is sign.inverted's job; its stall votes would be noise here
-            if np.nanstd(u) > 0 and np.nanstd(x) > 0 and _corr(u, x) < 0:
-                continue
+            u = a[:, ja]
             lo, hi = spans[e.index]
+            if same_units:
+                # a command-only flip is sign.inverted's job; its stall votes would be noise here
+                if np.nanstd(u) > 0 and np.nanstd(x) > 0 and _corr(u, x) < 0:
+                    continue
+            else:
+                ulo, uhi = float(np.nanmin(u)), float(np.nanmax(u))
+                if uhi - ulo <= 1e-9 or hi - lo <= 1e-9:
+                    continue
+                f = (u - ulo) / (uhi - ulo)
+                u = lo + (f if sign > 0 else 1 - f) * (hi - lo)
             v = _vote(x, u, hi - lo)
             if v:
                 v.episode = e.index
@@ -154,23 +231,30 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
         direction = 0
         if len(strong) >= 3 and max(up, down) >= 0.8 * len(strong):
             direction = 1 if up > down else -1
-        res[name] = {"joint": j, "votes": votes, "closing": direction, "up": up, "down": down,
-                     "spans": spans, "lo": sc[j].lo, "hi": sc[j].hi}
+        if ja is not None and ja < len(asc):
+            alo, ahi = asc[ja].lo, asc[ja].hi
+        else:
+            alo, ahi = sc[j].lo, sc[j].hi
+        res[name] = {"joint": j, "action_joint": ja, "same_units": same_units, "votes": votes,
+                     "closing": direction * sign, "state_closing": direction, "up": up, "down": down,
+                     "spans": spans, "lo": alo, "hi": ahi,
+                     "action_name": anames[ja] if ja is not None and ja < len(anames) else name}
     return res
 
 
 def _overload(ds: Dataset, name: str, j: int, closing: int, spans: dict, gap_min: float,
-              min_s: float) -> list[Finding]:
+              min_s: float, ja: int | None = None) -> list[Finding]:
     """Blocked squeezes: the gripper has stopped (on an object) while the command sits well past it
     in the closing direction, for at least min_s seconds in one stretch."""
     hits: list[tuple[int, float, float]] = []
     n = 0
     for e in ds.episodes:
-        if e.state is None or e.action is None or e.action.shape[1] != e.state.shape[1] or e.index not in spans:
+        ja = j if ja is None else ja
+        if e.state is None or e.action is None or ja >= e.action.shape[1] or e.index not in spans:
             continue
         lo, hi = spans[e.index]
         span = hi - lo
-        x, u = e.state[:, j], e.action[:, j]
+        x, u = e.state[:, j], e.action[:, ja]
         if span <= 0 or len(x) < 20:
             continue
         n += 1
@@ -224,7 +308,7 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
         typical = float(np.median([w for w in widths.values() if w > 0])) if widths else 0.0
         if typical > 0 and len(widths) >= 4:
             for k, w in widths.items():
-                if w > 0 and (w / typical > 4 or w / typical < 0.25):
+                if w > 0 and (w / typical > 10 or w / typical < 0.1):  # unit mix-ups are 57x (rad/deg) to 100x (0..1/0..100)
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
                                        f"gripper '{name}' spans {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here "
                                        f"but {typical:.3g} wide in a typical episode: this episode uses a different scale",
@@ -235,13 +319,19 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
             out.append(Finding("gripper", "gripper.unknown", INFO,
                                f"gripper '{name}': closing direction not determined ({why})", joint=name))
             if conv:
+                lo, hi = g["lo"], g["hi"]
+                span = conv.hi - conv.lo
+                rng = (f"; it also runs {lo:.4g}..{hi:.4g} where {conv.label} expects {conv.lo:g}..{conv.hi:g}"
+                       if lo < conv.lo - 0.1 * span or hi > conv.hi + 0.1 * span or hi - lo < 0.2 * span else "")
                 out.append(Finding("gripper", "gripper.range_mismatch", WARN,
                                    f"gripper '{name}': cannot confirm the {conv.label} convention "
-                                   f"({'bigger = more open' if conv.higher_is_open else 'bigger = more closed'}); check one episode by eye",
-                                   joint=name))
+                                   f"({'bigger = more open' if conv.higher_is_open else 'bigger = more closed'}){rng}; "
+                                   f"check one episode by eye", joint=name))
             continue
         higher_open = d < 0
         n_vote = g["up"] + g["down"]
+        if g["action_name"] != name and _strip(g["action_name"]) != _strip(name):
+            name = f"{g['action_name']} (command for {name})"
         matches = [k for k, c in CONVENTIONS.items() if c.higher_is_open == higher_open]
         out.append(Finding("gripper", "gripper.convention", INFO,
                            f"gripper '{name}': bigger value = more {'open' if higher_open else 'closed'} "
@@ -249,14 +339,16 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                            f"squeezing past where the gripper stopped). Same direction as: {', '.join(matches)}",
                            joint=name, value=float(-d)))
         for v in g["votes"]:
-            if v.closing != d and v.agree >= 0.8 and v.frames >= 8 and v.strength >= 0.08:
+            if v.closing != g["state_closing"] and v.agree >= 0.8 and v.frames >= 8 and v.strength >= 0.08:
                 out.append(Finding("gripper", "gripper.polarity_flip", ERROR,
                                    f"gripper '{name}' closes the other way in this episode: on {v.frames} stalled frames the "
                                    f"command pushes {'up' if v.closing > 0 else 'down'} past the measured position, while "
-                                   f"{max(g['up'], g['down'])} other episodes push {'up' if d > 0 else 'down'}. "
+                                   f"{max(g['up'], g['down'])} other episodes push {'up' if g['state_closing'] > 0 else 'down'}. "
                                    f"Both state and command look flipped (different driver or merged dataset)",
                                    episode=v.episode, joint=name, value=float(v.closing)))
-        out += _overload(ds, name, g["joint"], d, g["spans"], overload_gap, overload_s)
+        if g["same_units"]:
+            out += _overload(ds, name, g["joint"], g["state_closing"], g["spans"], overload_gap, overload_s,
+                             g["action_joint"])
         if conv:
             lo, hi = g["lo"], g["hi"]
             flip = conv.higher_is_open != higher_open
@@ -264,13 +356,16 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                 out.append(Finding("gripper", "gripper.convention_mismatch", ERROR,
                                    f"gripper '{name}': this dataset has bigger = more {'open' if higher_open else 'closed'}, "
                                    f"{conv.label} expects bigger = more {'open' if conv.higher_is_open else 'closed'} "
-                                   f"[{conv.source}]. A policy trained as-is will open when it should grasp. "
-                                   f"Fix: {_fix(conv, lo, hi, True)}",
+                                   f"[{conv.source}]. The recording itself is fine; it just uses the opposite "
+                                   f"convention to the model you picked with --target. Train {conv.label} on it "
+                                   f"without flipping and the policy opens when it should grasp. "
+                                   f"Fix: {_fix(conv, lo, hi, True)} (in your data transform)",
                                    joint=name))
             span = conv.hi - conv.lo
             if lo < conv.lo - 0.1 * span or hi > conv.hi + 0.1 * span:
                 out.append(Finding("gripper", "gripper.range_mismatch", WARN,
-                                   f"gripper '{name}' runs {lo:.4g}..{hi:.4g}, {conv.label} expects "
-                                   f"{conv.lo:g}..{conv.hi:g}. Map with: {_fix(conv, lo, hi, flip)}",
+                                   f"gripper '{name}' runs {lo:.4g}..{hi:.4g}, {conv.label} (your --target) expects "
+                                   f"{conv.lo:g}..{conv.hi:g}. Not a recording error; map it in your data transform: "
+                                   f"{_fix(conv, lo, hi, flip)}",
                                    joint=name))
     return out

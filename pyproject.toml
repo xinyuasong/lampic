@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lampic"
-version = "0.2.0"
+version = "0.3.0"
 description = "Pre-training data-quality gate for robot learning datasets (LeRobot, MCAP, HDF5)"
 readme = "README.md"
 license = "MIT"
@@ -29,7 +29,8 @@ Source = "https://github.com/xinyuasong/lampic"
 Issues = "https://github.com/xinyuasong/lampic/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "ruff>=0.4"]
+dev = ["pytest>=7", "ruff>=0.4", "numcodecs>=0.12"]
+zarr = ["numcodecs>=0.12"]
 
 [project.scripts]
 lampic = "lampic.cli:main"

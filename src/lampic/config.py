@@ -28,6 +28,8 @@ class Thresholds:
     lag_warn_ms: float = 50.0        # deviation from the dataset's typical lag
     lag_error_ms: float = 100.0
     lag_abs_warn_ms: float = 100.0   # dataset-wide median lag worth a warning
+    lag_desync_min_corr: float = 0.5 # a single-episode desync (even a warning) needs this motion match;
+                                     # 0.39-0.48 matches on plain walls and bowls gave false alarms
     lag_error_min_corr: float = 0.5  # an error needs at least this motion match
     lag_max_spread_ms: float = 40.0  # cameras whose per-episode estimates scatter more are not judged
 

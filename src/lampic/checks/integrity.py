@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 
 from ..context import Context, is_gripper
 from ..schema import ERROR, WARN, Dataset, Finding
-from ._util import _corr, _runs, _strip
+from ._util import action_is_delta, _corr, _runs, _strip
 
 
 def check_schema(ds: Dataset, ctx: Context) -> list[Finding]:
@@ -66,6 +68,10 @@ def _key_swaps(ds: Dataset) -> list[Finding]:
         out.append(Finding("schema", "schema.name_order", WARN,
                            f"action names {an} do not match observation.state names {sn} in order"))
     D = eps[0].state.shape[1]
+    if action_is_delta(ds):
+        # a velocity command should be compared with how fast each joint moves, not where it is
+        eps = [dataclasses.replace(e, signals={**e.signals, "observation.state": np.diff(e.state, axis=0),
+                                               "action": e.action[:-1]}) for e in eps]
 
     def best_match(A, S):
         C = np.array([[_corr(A[:, j], S[:, k]) for k in range(D)] for j in range(D)])
@@ -151,6 +157,10 @@ def check_nan_inf(ds: Dataset, ctx: Context) -> list[Finding]:
 def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
     """A joint reads exactly the same value for >= 1 s while its command moves."""
     out = []
+    mats = [e.state for e in ds.episodes if e.state is not None and len(e.state)]
+    D = max((m.shape[1] for m in mats), default=0)
+    ext = [(min(float(np.nanmin(m[:, j])) for m in mats if m.shape[1] > j),
+            max(float(np.nanmax(m[:, j])) for m in mats if m.shape[1] > j)) for j in range(D)]
     for ep in ds.episodes:
         S, A = ep.state, ep.action
         if S is None:
@@ -166,6 +176,17 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
             margin = 0.05 * max(sc[j].hi_nz - sc[j].lo_nz, 1e-9)
             if sc[j].lo_nz - margin > 0 or sc[j].hi_nz + margin < 0:
                 for a, b in _runs(x == 0.0):
+                    if A is not None and A.shape[1] == S.shape[1] and b - a + 1 >= min_run:
+                        cmd = A[a: b + 1, j]
+                        if np.nanmedian(np.abs(cmd)) <= margin:
+                            continue  # commanded to 0 and reads 0 (a gripper closed all the way): normal
+                    if b - a + 1 >= 0.95 * len(x):
+                        out.append(Finding("integrity", "integrity.zero_episode", WARN,
+                                           f"'{sn[j]}' reads exactly 0.0 for the whole episode, while other episodes read "
+                                           f"{sc[j].lo_nz:.3g} to {sc[j].hi_nz:.3g}: this joint was not recorded here "
+                                           f"(driver off or topic empty); drop the channel or the episode",
+                                           episode=ep.index, frames=(a, b), joint=sn[j], value=float((b - a + 1) / ep.fps)))
+                        break
                     if b - a + 1 >= min_run:
                         out.append(Finding("integrity", "integrity.stuck_zero", ERROR,
                                            f"'{sn[j]}' reads exactly 0.0 for {(b - a + 1) / ep.fps:.1f} s; its normal range is "
@@ -188,6 +209,21 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                     dur = b - c + 1
                     travel = float(np.nanmax(np.abs(A[c: b + 1, j] - x[a])))
                     if dur >= min_run and travel > 0.15 * sc[j].range and travel > 10 * max(sc[j].dabs_med, 1e-9):
+                        lo_all, hi_all = ext[j]
+                        tol = 0.05 * max(hi_all - lo_all, 1e-9)
+                        cmd_run = A[c: b + 1, j]
+                        at_top = x[a] >= hi_all - tol and np.nanmax(cmd_run) > x[a]
+                        at_bottom = x[a] <= lo_all + tol and np.nanmin(cmd_run) < x[a]
+                        if at_top or at_bottom:
+                            # the reading sits at the very edge of everything this joint ever reads
+                            # while the command asks to go further: a limit or an obstacle, not a dead sensor
+                            want = float(np.nanmax(cmd_run) if at_top else np.nanmin(cmd_run))
+                            out.append(Finding("integrity", "integrity.at_limit", WARN,
+                                               f"'{sn[j]}' sits at the {'top' if at_top else 'bottom'} end of its range ({x[a]:g}) for "
+                                               f"{dur / ep.fps:.1f} s while its command asks for {want:.4g}: the joint is at a limit "
+                                               f"or blocked, so this stretch teaches commands the arm cannot follow",
+                                               episode=ep.index, frames=(c, b), joint=sn[j], value=abs(want - float(x[a]))))
+                            break
                         out.append(Finding("integrity", "integrity.frozen_encoder", ERROR,
                                            f"'{sn[j]}' reads exactly {x[a]:g} for {dur / ep.fps:.1f} s after its command moved away "
                                            f"(up to {travel:.3g}, {100 * travel / sc[j].range:.0f}% of range): encoder frozen or dropped",

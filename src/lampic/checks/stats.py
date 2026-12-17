@@ -53,6 +53,8 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
                                                joint=nm[j]))
     # data itself: joints that never move anywhere
     for feat, scales in ctx.scales.items():
+        if feat.startswith(("next.", "complementary_info")) or feat in RL_BOOKKEEPING:
+            continue  # done/success/reward flags are not model inputs; constant 0 is normal when unused
         for j, s in enumerate(scales):
             if s.hi - s.lo <= 1e-9 and feat in names0 and j < len(names0[feat]):
                 sd = np.asarray(ds.stats.get(feat, {}).get("std", []), dtype=float).reshape(-1)
@@ -68,14 +70,17 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
     return out
 
 
+RL_BOOKKEEPING = {"discrete_penalty", "reward", "done", "success", "is_terminal", "is_first", "is_last"}
+
+
 def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: float = 2.0,
                min_tail_frac: float = 0.25, max_idle_share: float = 0.5) -> list[Finding]:
     out = []
     n_idle = n_all = 0
     for ep in ds.episodes:
         m = ctx.motion.get(ep.index)
-        if m is None or ep.length < 5:
-            continue
+        if m is None or ep.length < 5 or (ep.state is None and ep.action is None):
+            continue  # no joint data to judge motion from: say nothing rather than "still"
         # also count commanded motion, so a robot waiting on a slow command is not "idle"
         if ep.action is not None and "action" in ctx.scales:
             d = np.abs(np.diff(ep.action, axis=0))
@@ -126,7 +131,7 @@ def check_stats_file(ds: Dataset, ctx: Context) -> list[Finding]:
     if ds.fmt != "lerobot":
         return out
     feats = {k: v for k, v in (ds.features or {}).items()
-             if isinstance(v, dict) and k not in _INDEX_KEYS and v.get("dtype") not in ("string", "bool")}
+             if isinstance(v, dict) and k not in _INDEX_KEYS and v.get("dtype") not in ("string", "bool", "language", "dict", "struct")}
     if feats and not ds.stats:
         out.append(Finding("flat", "flat.no_stats", WARN,
                            "no meta/stats.json (or meta/episodes_stats.jsonl for v2.1): normalisation has nothing to use (run the dataset's stats step "
@@ -147,7 +152,9 @@ def check_stats_file(ds: Dataset, ctx: Context) -> list[Finding]:
             out.append(Finding("flat", "flat.missing_stats", WARN,
                                f"stats.json '{k}' lacks {', '.join(miss)} that other features have: a policy "
                                f"using {'quantile' if 'q01' in miss or 'q99' in miss else 'that'} normalisation "
-                               f"on it will fail or fall back", joint=k))
+                               f"on it will fail or fall back"
+                               + (" (LeRobot pi0.5 stops with a ValueError at startup)" if "q01" in miss else ""),
+                               joint=k))
     # stats computed on other data than what is here
     if ctx.all_loaded:
         for feat in ("observation.state", "action"):

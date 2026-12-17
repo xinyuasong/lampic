@@ -96,6 +96,16 @@ def _load_stats(root: str) -> dict[str, dict[str, np.ndarray]]:
 
 def _to_matrix(col) -> np.ndarray:
     """Turn a parquet column of fixed-size lists (or scalars) into a float (T, D) array."""
+    import pyarrow as pa
+
+    if isinstance(col, pa.ChunkedArray):
+        col = col.combine_chunks()
+    n = len(col)
+    if n and pa.types.is_fixed_size_list(col.type) and pa.types.is_fixed_size_list(col.type.value_type):
+        flat = col  # nested fixed-size lists, e.g. shape [24, 3]: flatten to (T, 72)
+        while pa.types.is_fixed_size_list(flat.type):
+            flat = flat.flatten()
+        return np.asarray(flat.to_numpy(zero_copy_only=False), dtype=np.float64).reshape(n, -1)
     arr = col.to_numpy(zero_copy_only=False)
     if len(arr) == 0:
         return np.zeros((0, 0))
@@ -103,6 +113,43 @@ def _to_matrix(col) -> np.ndarray:
     if isinstance(first, (list, tuple, np.ndarray)):
         return np.stack([np.asarray(x, dtype=np.float64) for x in arr]).reshape(len(arr), -1)
     return np.asarray(arr, dtype=np.float64).reshape(-1, 1)
+
+
+def _combine_split_keys(signals: dict[str, np.ndarray], names: dict[str, list[str]]) -> None:
+    """Some datasets (Unitree G1, other humanoids) split the robot into observation.state.<part> and
+    action.<part> instead of one observation.state and one action vector. The motion, lag, gripper
+    and swap checks look at observation.state and action, so build those from the parts that exist
+    on both sides with the same width, in the same order, so channel i of one matches channel i of
+    the other. The part columns are kept as they are too."""
+    # older conversions (physical-intelligence/libero and other OpenPI-era datasets) call them
+    # "state" and "actions"
+    for alias, canon in (("state", "observation.state"), ("observation/state", "observation.state"),
+                         ("actions", "action")):
+        if canon not in signals and alias in signals:
+            signals[canon] = signals.pop(alias)
+            nm = names.pop(alias)
+            names[canon] = [n if n != f"{alias}[{i}]" else f"{canon}[{i}]" for i, n in enumerate(nm)]
+    if "observation.state" in signals or "action" in signals:
+        return
+    parts = []
+    for k, a in signals.items():
+        if not k.startswith("action."):
+            continue
+        part = k[len("action."):]
+        st = signals.get("observation.state." + part)
+        if st is not None and st.shape == a.shape:
+            parts.append(part)
+    if not parts:
+        # no matching parts: still give the motion checks a measured state to look at
+        st_keys = [k for k in signals if k.startswith("observation.state.")]
+        if st_keys:
+            signals["observation.state"] = np.concatenate([signals[k] for k in st_keys], axis=1)
+            names["observation.state"] = [f"{k[len('observation.state.'):]}.{n}" for k in st_keys for n in names[k]]
+        return
+    signals["observation.state"] = np.concatenate([signals["observation.state." + p] for p in parts], axis=1)
+    signals["action"] = np.concatenate([signals["action." + p] for p in parts], axis=1)
+    for side, pre in (("observation.state", "observation.state."), ("action", "action.")):
+        names[side] = [f"{p}.{n}" for p in parts for n in names[pre + p]]
 
 
 def _episode_from_table(
@@ -115,7 +162,7 @@ def _episode_from_table(
     names: dict[str, list[str]] = {}
     for feat, spec in features.items():
         dtype = spec.get("dtype")
-        if dtype in ("video", "image", "string") or feat in NON_SIGNAL:
+        if dtype in ("video", "image", "string", "language", "dict", "struct") or feat in NON_SIGNAL:
             continue
         if feat not in cols:
             findings.append(Finding(
@@ -140,6 +187,8 @@ def _episode_from_table(
                 episode=ep_index))
         signals[feat] = m
         names[feat] = _names(feat, spec, m.shape[1])
+
+    _combine_split_keys(signals, names)
 
     if "timestamp" in cols:
         t = tbl.column("timestamp").to_numpy(zero_copy_only=False).astype(np.float64).reshape(-1)
@@ -167,15 +216,21 @@ def _episode_from_table(
     )
 
 
-def load_lerobot(root: str, episodes: list[int] | None = None, max_episodes: int | None = None) -> Dataset:
+def load_lerobot(root: str, episodes: list[int] | None = None, max_episodes: int | None = None,
+                 video: bool = True) -> Dataset:
     with open(os.path.join(root, "meta", "info.json")) as f:
         info = json.load(f)
     version = str(info.get("codebase_version", "unknown"))
     fps = float(info.get("fps") or 30)
     features: dict[str, Any] = info.get("features", {})
-    video_keys = [k for k, v in features.items() if v.get("dtype") == "video"]
+    # with video off, mp4 files are neither needed nor downloaded: don't look for them
+    video_keys = [k for k, v in features.items() if v.get("dtype") == "video"] if video else []
     ds_findings: list[Finding] = []
     stats = _load_stats(root)
+    for alias, canon in (("state", "observation.state"), ("observation/state", "observation.state"),
+                         ("actions", "action")):
+        if alias in features and canon not in features and alias in stats:
+            stats[canon] = stats[alias]
 
     if version.startswith("v3"):
         eps = _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_findings)
@@ -226,7 +281,12 @@ def _load_v2(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
             ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
                                        f"data file missing: {os.path.relpath(fp, root)}", episode=i))
             continue
-        tbl = pq.read_table(fp)
+        try:
+            tbl = pq.read_table(fp)
+        except Exception as e:  # truncated or corrupt parquet
+            ds_findings.append(Finding("schema", "schema.unreadable_file", ERROR,
+                                       f"cannot read {os.path.relpath(fp, root)}: {e}", episode=i))
+            continue
         vids = []
         for k in video_keys:
             vp = os.path.join(root, video_tpl.format(episode_chunk=chunk, video_key=k, episode_index=i))
@@ -258,10 +318,18 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
         raise ValueError("v3 dataset without meta/episodes/*/*.parquet")
     import pyarrow as pa
 
-    meta = pa.concat_tables([pq.read_table(m) for m in meta_files], promote_options="default")
+    # per-episode stats columns are skipped: files written by different LeRobot versions can store
+    # the same stat as int64 in one file and double in another, which makes concatenation fail
+    parts = []
+    for m in meta_files:
+        names = [c for c in pq.read_schema(m).names if not c.startswith("stats/")]
+        parts.append(pq.read_table(m, columns=names))
+    try:
+        meta = pa.concat_tables(parts, promote_options="permissive")
+    except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError):
+        meta = pa.Table.from_pylist([r for t in parts for r in t.to_pylist()])
     mcols = set(meta.column_names)
-    keep = [c for c in meta.column_names if not c.startswith("stats/")]
-    rows = meta.select(keep).to_pylist()
+    rows = meta.to_pylist()
     cands: dict[int, list[dict]] = {}
     for r in rows:
         cands.setdefault(int(r["episode_index"]), []).append(r)
@@ -296,8 +364,15 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
             continue
         if fp not in table_cache:
             table_cache.clear()  # keep one file in memory at a time
-            table_cache[fp] = pq.read_table(fp)
+            try:
+                table_cache[fp] = pq.read_table(fp)
+            except Exception as e:  # truncated or corrupt parquet
+                table_cache[fp] = e
         tbl = table_cache[fp]
+        if isinstance(tbl, Exception):
+            ds_findings.append(Finding("schema", "schema.unreadable_file", ERROR,
+                                       f"cannot read {os.path.relpath(fp, root)}: {tbl}", episode=i))
+            continue
         ep_col = tbl.column("episode_index").to_numpy()
         sel = np.nonzero(ep_col == i)[0]
         if not len(sel):

@@ -20,7 +20,7 @@ def test_export_lerobot_v21_to_v3_with_quarantine(tmp_path):
     src = synth.write_v21(str(tmp_path / "src_v21"), n_episodes=synth.N_EPISODES, seed=2, n_frames=180)
     report_dir = tmp_path / "report"
     p1 = subprocess.run(
-        [sys.executable, "-m", "lampic", "audit", src, "--out", str(report_dir), "--workers", "1"],
+        [sys.executable, "-m", "lampic", "audit", src, "--out", str(report_dir), "--workers", "1", "--full-video"],
         capture_output=True, text=True,
     )
     assert p1.returncode == 1, p1.stdout + p1.stderr

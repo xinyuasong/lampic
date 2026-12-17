@@ -45,14 +45,19 @@ def _open(path: str):
 
 
 def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> Decoded:
-    c = _open(path)
-    s = c.streams.video[0]
-    tb = float(s.time_base)
+    ts, thumbs, gray, errors = [], [], [], []
+    try:
+        c = _open(path)
+        s = c.streams.video[0]
+        tb = float(s.time_base)
+        c.seek(max(0, int((from_ts - 1.0) / tb)), stream=s, backward=True, any_frame=False)
+    except Exception as e:  # missing, truncated or not a video file
+        _containers.pop(path, None)
+        errors.append(f"cannot open video: {type(e).__name__}: {e}")
+        return Decoded(np.zeros(0), [], [], errors)
     half = 0.5 / fps
     start = from_ts - half
     end = (to_ts - half) if to_ts is not None else float("inf")
-    c.seek(max(0, int((from_ts - 1.0) / tb)), stream=s, backward=True, any_frame=False)
-    ts, thumbs, gray, errors = [], [], [], []
     try:
         for frame in c.decode(s):
             if frame.pts is None:
@@ -70,6 +75,35 @@ def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> De
     except Exception as e:  # corrupt packets
         errors.append(f"decode error after {len(ts)} frames: {e}")
     return Decoded(np.asarray(ts, dtype=np.float64), thumbs, gray, errors)
+
+
+def mean_image_mp4(path: str, from_ts: float, to_ts: float | None, n: int = 12) -> np.ndarray | None:
+    """Average 16x12 colour picture of an episode from N frames found by seeking (not decoding the
+    whole clip). Used to compare episodes with each other when the full video is not decoded."""
+    try:
+        c = _open(path)
+        s = c.streams.video[0]
+        tb = float(s.time_base)
+        end = to_ts
+        if end is None:
+            dur = s.duration * tb if s.duration else (c.duration / 1e6 if c.duration else None)
+            end = dur
+        if end is None or end <= from_ts:
+            return None
+        acc = np.zeros((12, 16, 3), dtype=np.float64)
+        k = 0
+        for t in np.linspace(from_ts, end, n + 2)[1:-1]:
+            c.seek(int(t / tb), stream=s, backward=True, any_frame=False)
+            for frame in c.decode(s):
+                if frame.pts is not None and frame.pts * tb >= t - 0.5:
+                    rgb = frame.to_ndarray(format="rgb24", width=THUMB_W, height=THUMB_H)
+                    acc += cv2.resize(rgb, (16, 12), interpolation=cv2.INTER_AREA)
+                    k += 1
+                    break
+        return (acc / k).astype(np.float32) if k else None
+    except Exception:
+        _containers.pop(path, None)
+        return None
 
 
 def decode_frames(frames: list[tuple[float, bytes]]) -> Decoded:

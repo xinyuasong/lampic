@@ -194,7 +194,8 @@ def camera_role_from_name(key: str) -> str | None:
 
 
 def check_camera_roles(videos: dict[int, list[VideoFeatures]], min_episodes: int = 3,
-                       mounted_share: float = 0.85) -> tuple[dict[str, str], list[Finding]]:
+                       mounted_share: float = 0.85, still_episodes: set[int] | None = None,
+                       ) -> tuple[dict[str, str], list[Finding]]:
     """Does each camera behave like its name says: riding on the arm (wrist) or standing still?
 
     A camera on the arm sees almost every pixel change during an episode (the whole view slides);
@@ -205,7 +206,9 @@ def check_camera_roles(videos: dict[int, list[VideoFeatures]], min_episodes: int
     per-episode fingerprint check cannot see (every episode agrees with the others)."""
     out: list[Finding] = []
     per: dict[str, list[float]] = {}
-    for vfs in videos.values():
+    for ei, vfs in videos.items():
+        if still_episodes and ei in still_episodes:
+            continue  # the arm never moves: a wrist camera sees a still picture there too
         for vf in vfs:
             if vf.changing is not None:
                 per.setdefault(vf.camera, []).append(vf.changing)

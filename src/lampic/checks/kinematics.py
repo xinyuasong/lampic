@@ -7,7 +7,7 @@ import numpy as np
 
 from ..context import Context, is_gripper
 from ..schema import ERROR, WARN, Dataset, Finding
-from ._util import _corr, _runs
+from ._util import _corr, _runs, action_is_delta
 
 
 def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
@@ -20,7 +20,10 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 continue
             nm = ep.names[feat]
             # whole frame of exact zeros between non-zero frames: a dropped message
+            # (not for velocity commands, where all zeros just means "hold still")
             allzero = np.all(X == 0, axis=1)
+            if feat == "action" and action_is_delta(ds):
+                allzero[:] = False
             for a, b in _runs(allzero):
                 if a > 0 and b < len(X) - 1 and np.any(X[a - 1] != 0) and np.any(X[b + 1] != 0):
                     out.append(Finding("spikes", "spikes.zero_frame", ERROR,
@@ -31,8 +34,14 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 s = sc[j]
                 if s.range <= 1e-9:
                     continue
-                thr = max(6.0 * s.dabs_p99, 0.08 * s.range)
                 d = np.diff(x)
+                # one or two encoder ticks on a joint that is otherwise still is sensor noise,
+                # not a glitch: never call a jump smaller than a few quantisation steps a spike
+                nz = np.abs(d[np.abs(d) > 0])
+                tick = float(nz.min()) if len(nz) else 0.0
+                grip = is_gripper(nm[j])
+                # grippers snap open/shut in a frame or two by design (often binary commands)
+                thr = max(6.0 * s.dabs_p99, (0.25 if grip else 0.08) * s.range, 3.0 * tick)
                 big = np.nonzero(np.abs(d) > thr)[0]
                 reported = set()
                 # short runs of exactly 0.0 between readings that are clearly away from zero
@@ -63,7 +72,9 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                                 what = "drops to exactly 0.0" if zero else f"jumps by {d[i]:+.3g}"
                                 out.append(Finding("spikes", code, ERROR,
                                                    f"{feat} '{nm[j]}' {what} for {k} frame(s) and returns "
-                                                   f"({abs(d[i]) / max(s.dabs_p99, 1e-9):.0f}x its normal p99 step)",
+                                                   + (f"({abs(d[i]) / s.dabs_p99:.0f}x its normal p99 step)"
+                                                      if s.dabs_p99 > 0.01 * s.range else
+                                                      f"({abs(d[i]) / s.range * 100:.0f}% of its range; it is usually still)"),
                                                    episode=ep.index, frames=(int(i + 1), int(i + k)), joint=nm[j],
                                                    value=float(d[i])))
                                 reported.update(range(i, i + k + 1))
@@ -71,11 +82,14 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                     else:
                         pass
                 # sustained step discontinuities (no return): teleports or wrap-arounds
-                steps = [i for i in big if i not in reported and abs(d[i]) > max(10 * s.dabs_p99, 0.3 * s.range)]
+                steps = [] if grip else [i for i in big if i not in reported and abs(d[i]) > max(10 * s.dabs_p99, 0.3 * s.range)]
                 if steps:
                     i = steps[0]
+                    wrap = abs(abs(d[i]) - 2 * np.pi) < 0.3 or abs(abs(d[i]) - 360) < 15
+                    why = ("an angle wrapping around a full turn (unwrap it, e.g. np.unwrap, if a policy predicts it)"
+                           if wrap else "wrap-around or teleport")
                     out.append(Finding("spikes", "spikes.step", WARN,
-                                       f"{feat} '{nm[j]}' jumps {d[i]:+.3g} in one frame ({len(steps)}x in episode; {abs(d[i]) / s.range * 100:.0f}% of its range) without returning: wrap-around or teleport",
+                                       f"{feat} '{nm[j]}' jumps {d[i]:+.3g} in one frame ({len(steps)}x in episode; {abs(d[i]) / s.range * 100:.0f}% of its range) without returning: {why}",
                                        episode=ep.index, frames=(int(i), int(i + 1)), joint=nm[j], value=float(d[i])))
     return out
 

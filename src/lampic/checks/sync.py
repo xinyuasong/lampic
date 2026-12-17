@@ -306,8 +306,8 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
                                f"but are not judged on their own",
                                camera=cam, value=float(len(short))))
         for e in good:
-            if dur.get(e.episode, 0.0) < th.lag_min_episode_s:
-                continue
+            if dur.get(e.episode, 0.0) < th.lag_min_episode_s or e.corr < th.lag_desync_min_corr:
+                continue  # weak motion match: counts toward the typical lag, too noisy to judge alone
             dev = e.lag_ms - med
             if abs(dev) >= lim_w:
                 # an outlier needs a trustworthy "typical": with few episodes it is only a warning

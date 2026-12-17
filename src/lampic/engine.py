@@ -16,7 +16,7 @@ from .checks import video as video_checks
 from .checks._util import _runs
 from .config import Thresholds
 from .context import Context, build_context
-from .schema import ERROR, SEVERITY_RANK, Dataset, Finding, VideoFeatures
+from .schema import ERROR, INFO, SEVERITY_RANK, Dataset, Finding, VideoFeatures
 
 CHECKS = [
     ("schema", "Schema / key swaps"),
@@ -107,10 +107,25 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
     return ei, vf
 
 
+def _mean_job(job):
+    _, ref = job
+    return vd.mean_image_mp4(ref.path, ref.from_ts, ref.to_ts)
+
+
+def _map_jobs(fn, jobs, workers):
+    if workers == 1 or len(jobs) < 4:
+        return list(map(fn, jobs))
+    try:
+        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+            return list(pool.map(fn, jobs, chunksize=4))
+    except PermissionError:
+        return list(map(fn, jobs))
+
+
 def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = None,
               video: bool = True, all_loaded: bool = True, progress=None,
               target: str | None = None, grippers: list[str] | None = None,
-              norm_stats: dict | None = None) -> AuditResult:
+              norm_stats: dict | None = None, video_episodes: int | None = None) -> AuditResult:
     th = th or Thresholds()
     t0 = time.time()
     ctx = build_context(ds)
@@ -132,8 +147,23 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
     videos: dict[int, list[VideoFeatures]] = {}
     lag: list[sync.LagEstimate] = []
     jobs = []
+    light_jobs: list = []
+    mean_imgs: dict[int, dict[str, np.ndarray]] = {}
     if video:
-        for ep in ds.episodes:
+        vids = [ep for ep in ds.episodes if ep.videos]
+        if video_episodes is not None and len(vids) > video_episodes > 0:
+            # decoding every frame is most of the run time; an evenly spread sample still measures
+            # the dataset's typical camera lag, camera roles and swaps
+            pick = sorted({int(round(i)) for i in np.linspace(0, len(vids) - 1, video_episodes)})
+            findings.append(Finding("video", "video.sampled", INFO,
+                                    f"video decoded for {len(pick)} of {len(vids)} episodes, evenly spread "
+                                    f"(episodes {', '.join(str(vids[i].index) for i in pick)}); the joint checks cover "
+                                    f"all {len(ds.episodes)}. Run with --full-video to check every episode's video",
+                                    value=float(len(pick))))
+            # every episode (sampled ones too, so all pictures are made the same way)
+            light_jobs = [(ep.index, ref) for ep in vids for ref in ep.videos if ref.kind == "mp4"]
+            vids = [vids[i] for i in pick]
+        for ep in vids:
             for ref in ep.videos:
                 exp = ep.length if ds.fmt in ("lerobot", "hdf5") else None
                 jobs.append((ep.index, ref, ep.fps, exp, th))
@@ -161,16 +191,23 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                             progress(done, len(jobs))
             except PermissionError:
                 _run_serial()
+        if light_jobs:
+            # the episodes left out of the sample still get an average picture (a dozen seeks each)
+            # so the split check can compare every episode with its neighbours
+            for (ei, ref), img in zip(light_jobs, _map_jobs(_mean_job, light_jobs, workers)):
+                if img is not None:
+                    mean_imgs.setdefault(ei, {})[ref.key] = img
         sees = video_checks.camera_sees_motion(ctx, videos, ds, th)
         findings += video_checks.check_video(ds, ctx, videos, th, sees)
         findings += video_checks.check_camera_swap(videos)
-        roles, rf = video_checks.check_camera_roles(videos)
+        still = {ei for ei, m in ctx.motion.items() if len(m) and float(np.mean(m > th.idle_deadband)) < 0.1}
+        roles, rf = video_checks.check_camera_roles(videos, still_episodes=still)
         findings += rf
         lf, lag = sync.check_lag(ds, ctx, videos, th, roles)
         findings += lf
         checks_run += ["video", "lag"]
     else:
         roles = {}
-    findings += split.check_split(ds, ctx, videos, roles)
+    findings += split.check_split(ds, ctx, videos, roles, mean_imgs)
     checks_run.append("split")
     return AuditResult(ds, ctx, findings, lag, videos, th, time.time() - t0, checks_run)

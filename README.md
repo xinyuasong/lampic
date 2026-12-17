@@ -1,8 +1,9 @@
 # lampic
 
 A pre-training data-quality gate for robot learning datasets. Point it at a LeRobot dataset
-(local folder or Hugging Face id), a folder of MCAP teleop recordings, or HDF5 episodes
-(ALOHA / robomimic style). It checks every episode, exits non-zero if any episode should not
+(local folder or Hugging Face id), a folder of MCAP teleop recordings, HDF5 episodes
+(ALOHA / robomimic style), an RLDS / Open X-Embodiment TFRecord dataset (no TensorFlow needed),
+or a Zarr replay buffer (Diffusion Policy / UMI). It checks every episode, exits non-zero if any episode should not
 go into training, and writes:
 
 - `quarantine.json`: a verdict per episode plus a `clean_episodes` list a training script can filter on
@@ -15,10 +16,18 @@ lampic audit ./my_dataset --target openvla                    # check gripper co
 lampic audit ./my_dataset --norm-stats norm_stats.json        # check OpenPI norm stats against the data
 lampic audit ./bags/ --action-topic /leader/joint_states      # MCAP, one file per episode
 lampic audit ./hdf5_episodes/ --fps 50                        # HDF5, one file per episode
+lampic audit gs://gresearch/robotics/droid_100/1.0.0 --max-episodes 20   # RLDS, only the shards needed
+lampic audit ./pusht_cchi_v7_replay.zarr --fps 10             # Zarr replay buffer (pip install "lampic[zarr]")
+lampic audit https://real.stanford.edu/umi/data/zarr_datasets/cup_in_the_wild.zarr.zip --max-episodes 8  # 18 GB zip: fetches only the pose arrays it needs
 lampic export ./my_dataset --out clean_v3/                    # write only the clean episodes as LeRobot v3.0
 ```
 
 Exit codes: `0` gate passed, `1` gate failed, `2` input could not be read.
+
+Speed: with a Hugging Face id, `--episodes` / `--max-episodes` download only those episodes' files,
+and `--no-video` never downloads videos. Video checks decode an evenly spread sample of 10 episodes
+by default (`--video-episodes N` to change it, `--full-video` for every episode; use `--full-video`
+before exporting a clean set).
 
 ## What it catches that a training run will not tell you
 
@@ -52,12 +61,20 @@ Gripper conventions (`--target`) were read from each project's source code:
 | `droid` | 0 = open, 1 = closed |
 | `openpi-aloha` | linear, 1 = open |
 
+`openpi-droid` and `openpi-libero` are accepted as names for `droid` and `libero` (OpenPI uses a
+different convention per robot, so plain `openpi` asks you to pick one). A convention or range
+mismatch does not mean the recording is broken: it means the data needs a transform before that
+model trains on it, and the finding gives the formula.
+
 ## Limits
 
 - Lag is an estimate. With a good motion match (r >= 0.6) it is usually within about one frame.
   The match r is printed with every value, and a lag error needs at least 8 well-matched episodes.
 - Gripper joints are found by name. Unnamed motors (for example raw ALOHA) need `--gripper 6`.
 - MCAP: JSON and ROS 2 (CDR) encodings. Protobuf schemas are not supported yet.
+- RLDS: images are decoded from the episode records; the rate is not stored in RLDS, so it is
+  guessed for known datasets (DROID 15 Hz, Bridge 5 Hz, ...) and otherwise needs `--fps`.
+- Zarr: zarr format 2 only; camera arrays are not decoded yet (video checks are skipped).
 
 ## Tests
 
