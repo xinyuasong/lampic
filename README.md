@@ -73,6 +73,10 @@ stop on the object while the command keeps squeezing.
 - `--key` is the dataset name your training config uses (an entry of `OXE_STANDARDIZATION_TRANSFORMS`).
 - `--env libero` also checks the eval script's deploy lines. Leave it out to check training only.
 - `--json` prints the result for scripts. Exit codes: `0` OK, `1` mismatch, `2` could not tell.
+- Which way the recording closes is read from grasps where the fingers stop on the object. When the
+  data can't show it (big objects the fingers never close far on, as in LIBERO-Object), it says so;
+  pass `--closes-at VALUE` (the command value that closes the gripper, e.g. `1` for LIBERO RLDS) and
+  the output says the convention was stated, not measured.
 - The recording can be a LeRobot dataset, a local RLDS folder, or RLDS kept on Hugging Face
   (`openvla/modified_libero_rlds`: `--key` picks the dataset folder). Only the first few shards are downloaded.
 - If the gripper reaches training outside 0..1, it reads your config's `action_normalization_mask` and

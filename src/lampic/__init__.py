@@ -1,3 +1,3 @@
 """lampic: a pre-training data-quality gate for robot learning datasets."""
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"

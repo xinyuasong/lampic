@@ -269,3 +269,17 @@ def test_hf_rlds_folder_picked_by_key():
     assert _rlds_dirs(files) == ["libero_10_no_noops/1.0.0", "libero_goal_no_noops/1.0.0"]
     hit = [d for d in _rlds_dirs(files) if "libero_10_no_noops" in d.split("/")]
     assert hit == ["libero_10_no_noops/1.0.0"]
+
+
+def test_closes_at_when_grasps_cant_show_it(libero_like, tmp_path):
+    import copy
+    ds = copy.deepcopy(libero_like)
+    for e in ds.episodes:          # no measured gripper: the physics can't tell
+        e.state[:, -1] = 0.0
+    repo = fake_openvla(tmp_path)
+    r = check_openvla(ds, repo, "libero_10_no_noops", env="libero")
+    assert r.status == "unknown" and "--closes-at" in r.lines[-1]
+    r = check_openvla(ds, repo, "libero_10_no_noops", env="libero", closes_at=1)
+    assert r.status == "ok" and "you said it closes at 1" in r.lines[1], r.lines
+    r = check_openvla(ds, repo, "libero_10_no_noops", env="libero", closes_at=-1)
+    assert r.status == "mismatch"

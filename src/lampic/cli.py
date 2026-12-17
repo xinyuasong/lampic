@@ -128,7 +128,8 @@ def _run_setup_check_cmd(args, log) -> int:
         return 2
     try:
         ds, _ = _load_source(args, log)
-        r = check_openvla(ds, args.repo, args.key, env=args.env, explicit_gripper=args.gripper)
+        r = check_openvla(ds, args.repo, args.key, env=args.env, explicit_gripper=args.gripper,
+                          closes_at=args.closes_at)
     except (FileNotFoundError, OSError, ValueError) as ex:
         print(f"lampic setup-check: {ex}", file=sys.stderr)
         return 2
@@ -440,6 +441,9 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--max-episodes", type=int, help="episodes to read (default 20)")
     sc.add_argument("--gripper", action="append", default=None, metavar="NAME",
                     help="state joint name (or index) that is a gripper, if not named so")
+    sc.add_argument("--closes-at", type=float, metavar="VALUE",
+                    help="the gripper command value that closes it, when the grasps in the data can't show it "
+                         "(e.g. big objects the fingers never close far on)")
     sc.add_argument("--revision", help="Hugging Face dataset revision")
     sc.add_argument("--cache-dir", help="where Hugging Face downloads go (default ~/.cache/lampic)")
     sc.add_argument("--json", action="store_true", help="print the result as JSON")

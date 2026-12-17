@@ -61,7 +61,7 @@ def _note_convention(note: str) -> bool | None:
 
 
 def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
-                  explicit_gripper: list[str] | None = None) -> SetupResult:
+                  explicit_gripper: list[str] | None = None, closes_at: float | None = None) -> SetupResult:
     r = SetupResult("unknown")
     try:
         ov = open_openvla(repo, key, env)
@@ -76,18 +76,40 @@ def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
     eps = [e for e in ds.episodes if e.action is not None and e.length > 20]
     last = eps[0].action.shape[1] - 1 if eps else -1
     g = next((v for v in info.values() if v.get("action_joint") == last), None)
-    if g is None or not g["closing"]:
-        why = "no gripper joint found" if g is None else f"not enough clear grasps ({g['up']} vs {g['down']} votes)"
-        r.lines.append(f"recording  cannot tell which way this recording closes the gripper: {why}")
+    measured = g is not None and bool(g["closing"])
+    why = ("no gripper joint found" if g is None else
+           f"not enough clear grasps ({g['up']} vs {g['down']} votes)" if not g["closing"] else "")
+    if not measured and closes_at is None:
+        r.lines.append(f"recording  cannot tell which way this recording closes the gripper: {why}. If you know "
+                       f"which command value closes it, pass --closes-at VALUE")
         return r
-    closing = g["closing"]  # +1: a bigger command closes
-    lo, hi = g["lo"], g["hi"]
+    if g is not None:
+        lo, hi, name = g["lo"], g["hi"], g["action_name"]
+    else:
+        a = np.concatenate([e.action[:, last] for e in eps])
+        lo, hi = float(np.nanmin(a)), float(np.nanmax(a))
+        name = (eps[0].names.get("action") or [f"action[{last}]"] * (last + 1))[last] if eps else "?"
     mid = (lo + hi) / 2
+    if closes_at is not None:
+        closing = 1 if closes_at >= mid else -1
+        said = ("you said it closes at " + _fmt(closes_at) + "; "
+                + ("the grasps agree" if measured and g["closing"] == closing else
+                   "the grasps say the opposite, check that" if measured else
+                   f"the grasps here don't show it, {why}"))
+    else:
+        closing = g["closing"]  # +1: a bigger command closes
     close_val = hi if closing > 0 else lo
     open_val = lo if closing > 0 else hi
-    nv = len([v for v in g["votes"] if v.agree >= 0.7])
-    r.lines.append(f"recording  the gripper command '{g['action_name']}' closes at {_fmt(close_val)} and opens at "
-                   f"{_fmt(open_val)} (read from {nv} grasps where the fingers stop on the object)")
+    if closes_at is not None:
+        src = said
+        r.data["closes_at_stated"] = float(closes_at)
+        if measured and g["closing"] != closing:
+            r.data["stated_disagrees_with_grasps"] = True
+    else:
+        nv = len([v for v in g["votes"] if v.agree >= 0.7])
+        src = f"read from {nv} grasps where the fingers stop on the object"
+    r.lines.append(f"recording  the gripper command '{name}' closes at {_fmt(close_val)} and opens at "
+                   f"{_fmt(open_val)} ({src})")
 
     # 2. the stack's own train transform, replayed on the recording
     taught_c, taught_o, steps, xs, cms, us = [], [], [], [], [], []
