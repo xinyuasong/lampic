@@ -141,6 +141,7 @@ rows:
     command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
     expected_exit: 0
     expected_verdict_prefix: "OK"
+    expected_not_contains: ["warning"]
 
   - id: 4a-18
     group: 4a

@@ -85,11 +85,15 @@ def _run_pty(
                 except OSError:
                     break
             break
-    elapsed = time.monotonic() - t0
     if proc.poll() is None:
-        proc.kill()
-        proc.wait()
-        chunks.append(b"\n[TIMEOUT]")
+        remaining = max(0.0, timeout - (time.monotonic() - t0))
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            chunks.append(b"\n[TIMEOUT]")
+    elapsed = time.monotonic() - t0
     os.close(master)
     return int(proc.returncode or 0), b"".join(chunks).decode("utf-8", "replace"), elapsed
 
@@ -201,16 +205,18 @@ def _eval_row(
 
         verdict_line = _first_verdict_line(output)
         exp_prefix = row.get("expected_verdict_prefix")
-        if exp_prefix:
-            matched = any(
-                ln.strip().startswith(exp_prefix) for ln in output.splitlines()
+        if exp_prefix and not verdict_line.startswith(exp_prefix):
+            reasons.append(
+                f"first verdict line {verdict_line!r} does not start with {exp_prefix!r}"
             )
-            if not matched:
-                reasons.append(f"verdict prefix {exp_prefix!r} not found")
 
         for needle in row.get("expected_contains", []) or []:
             if needle not in output:
                 reasons.append(f"missing substring {needle!r}")
+
+        for needle in row.get("expected_not_contains", []) or []:
+            if needle in output:
+                reasons.append(f"unexpected substring {needle!r}")
 
         if is_audit and out_dir is not None:
             keep_out, codes = _parse_quarantine(out_dir)
