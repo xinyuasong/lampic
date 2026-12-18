@@ -672,9 +672,21 @@ def _run_watch(args: argparse.Namespace) -> int:
 
 
 
+def _quiet_hf() -> None:
+    """No Hugging Face download bars or sign-in nags on the first screen."""
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    try:
+        from huggingface_hub.utils import logging as hf_logging
+
+        hf_logging.set_verbosity_error()
+    except Exception:
+        pass
+
+
 def _run_diff_runs_cmd(args, log) -> int:
     from .diff_runs import diff_runs
 
+    _quiet_hf()
     try:
         doc, rc = diff_runs(args.good, args.bad, args.out)
     except Exception as e:
@@ -687,7 +699,10 @@ def _run_diff_runs_cmd(args, log) -> int:
         return rc
     n = int(doc["differences_count"])
     headline = "1 setting differs" if n == 1 else f"{n} settings differ"
-    print(f"{headline} ({doc['good_name']} vs {doc['bad_name']})")
+    skipped = [row["setting"] for row in doc["rows"] if row["status"] == "not available"]
+    if skipped:
+        headline += f" (not compared: {', '.join(skipped)})"
+    print(f"{headline}: {doc['good_name']} vs {doc['bad_name']}")
     for row in doc["rows"]:
         if row["status"] == "differs":
             line = f"  - {row['setting']}"

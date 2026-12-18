@@ -717,6 +717,9 @@ def _render_html(doc: dict[str, Any]) -> str:
     diffs = [r for r in doc["rows"] if r["status"] == "differs"]
     n_diff = len(diffs)
     headline = f"{n_diff} setting{'s' if n_diff != 1 else ''} differ" if n_diff != 1 else "1 setting differs"
+    skipped = [r["setting"] for r in doc["rows"] if r["status"] == "not available"]
+    if skipped:
+        headline += f" (not compared: {', '.join(skipped)})"
 
     diff_cards = []
     for r in diffs:
