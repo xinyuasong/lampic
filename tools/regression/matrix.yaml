@@ -530,3 +530,38 @@ rows:
     command: ["setup-check", "lerobot/robocasa_target_human_unified", "--stack", "lerobot", "--policy", "lerobot/smolvla_robocasa", "--eval-dataset", "lerobot/this-dataset-does-not-exist-99999"]
     expected_exit: 2
     expected_verdict_prefix: "CANNOT TELL:"
+
+  # WP-D: "What changed between these two runs?" (diff-runs)
+  - id: wpD-robocasa-diff
+    group: wpD
+    cwd: "."
+    stdin: none
+    requires_video: true
+    command: ["diff-runs", "{runs}/robocasa_good.json", "{runs}/robocasa_bad.json"]
+    expected_exit: 1
+    expected_contains: ["2 settings differ", "Camera mapping", "Task text", "OpenDrawer", "--rename_map"]
+
+  - id: wpD-robocasa-control
+    group: wpD
+    cwd: "."
+    stdin: none
+    requires_video: true
+    command: ["diff-runs", "{runs}/robocasa_good.json", "{runs}/robocasa_good.json"]
+    expected_exit: 0
+    expected_contains: ["0 settings differ"]
+
+  - id: wpD-openvla-brka
+    group: wpD
+    cwd: "."
+    stdin: none
+    command: ["diff-runs", "{runs}/openvla_good.json", "{runs}/openvla_bad_brka.json"]
+    expected_exit: 1
+    expected_contains: ["1 setting differs", "Action transform", "transforms.py:"]
+
+  - id: wpD-missing-policy
+    group: wpD
+    cwd: "."
+    stdin: none
+    command: ["diff-runs", "{runs}/robocasa_good.json", "{runs}/missing_policy.json"]
+    expected_exit: 2
+    expected_contains: ["lampic diff-runs:", "policy not found"]

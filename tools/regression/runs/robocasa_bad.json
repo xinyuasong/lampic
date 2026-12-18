@@ -1,0 +1,13 @@
+{
+  "name": "docs config",
+  "stack": "lerobot",
+  "policy": "lerobot/smolvla_robocasa",
+  "policy_revision": null,
+  "dataset": "lerobot/robocasa_target_human_unified",
+  "rename_map": {
+    "observation.images.robot0_agentview_left": "observation.images.camera1",
+    "observation.images.robot0_eye_in_hand": "observation.images.camera2",
+    "observation.images.robot0_agentview_right": "observation.images.camera3"
+  },
+  "eval_prompt": "open the right drawer"
+}

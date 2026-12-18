@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import pty
+import re
 import select
 import subprocess
 import sys
@@ -171,15 +172,18 @@ def _eval_row(
     if not cwd.exists():
         return "FAIL", -1, f"missing checkout dir: {cwd}", 0.0, [f"missing cwd {cwd}"]
 
-    cmd = [sys.executable, "-m", "lampic", *row["command"]]
-    is_audit = bool(row["command"] and row["command"][0] == "audit")
+    runs_dir = str(MATRIX_PATH.parent / "runs")
+    expanded = [str(arg).replace("{runs}", runs_dir) for arg in row["command"]]
+    cmd = [sys.executable, "-m", "lampic", *expanded]
+    is_audit = bool(expanded and expanded[0] == "audit")
+    is_diff = bool(expanded and expanded[0] == "diff-runs")
     env = os.environ.copy()
     if offline:
         env["HF_HUB_OFFLINE"] = "1"
 
-    tmp_ctx = tempfile.TemporaryDirectory(prefix="lampic-reg-") if is_audit else None
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="lampic-reg-") if (is_audit or is_diff) else None
     out_dir = Path(tmp_ctx.name) if tmp_ctx else None
-    if is_audit and out_dir is not None and "--out" not in cmd:
+    if (is_audit or is_diff) and out_dir is not None and "--out" not in cmd:
         cmd.extend(["--out", str(out_dir)])
 
     try:
@@ -231,6 +235,29 @@ def _eval_row(
             for code in row.get("expected_finding_codes", []) or []:
                 if code not in codes and code not in output:
                     reasons.append(f"missing finding code {code!r}")
+
+        if is_diff and out_dir is not None and rc in (0, 1):
+            from lampic.diff_runs import BANNED_WORDS, FOOTER_TEXT
+
+            html_path = out_dir / "report.html"
+            json_path = out_dir / "diff.json"
+            if not html_path.is_file() or not json_path.is_file():
+                reasons.append("diff-runs did not write report.html and diff.json")
+            else:
+                html_txt = html_path.read_text(encoding="utf-8")
+                json_txt = json_path.read_text(encoding="utf-8")
+                if len(html_txt.encode("utf-8")) >= 5 * 1024 * 1024:
+                    reasons.append("report.html exceeds 5 MB")
+                if FOOTER_TEXT not in html_txt:
+                    reasons.append("missing verbatim footer in report.html")
+                html_no_footer = html_txt.replace(FOOTER_TEXT, "")
+                for w in BANNED_WORDS:
+                    pat = re.compile(r"\b" + re.escape(w) + r"\b", re.IGNORECASE)
+                    if pat.search(html_no_footer) or pat.search(json_txt):
+                        reasons.append(f"banned word {w!r} found in diff report")
+                for attr in re.findall(r'(?:src|href)\s*=\s*["\']([^"\']*)["\']', html_txt, re.IGNORECASE):
+                    if "http" in attr.lower():
+                        reasons.append(f"network URL in HTML src/href: {attr}")
 
         if reasons:
             if row.get("known_unreproduced"):

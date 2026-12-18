@@ -1,0 +1,7 @@
+{
+  "name": "stock openvla",
+  "stack": "openvla",
+  "repo": "openvla",
+  "dataset": "physical-intelligence/libero",
+  "key": "libero_10_no_noops"
+}

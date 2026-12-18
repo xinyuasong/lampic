@@ -1,0 +1,7 @@
+{
+  "name": "missing policy",
+  "stack": "lerobot",
+  "policy": "lerobot/definitely-does-not-exist-lampic-test-999999",
+  "dataset": "lerobot/robocasa_target_human_unified",
+  "eval_prompt": "OpenDrawer"
+}

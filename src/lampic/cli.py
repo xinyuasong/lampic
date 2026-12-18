@@ -11,6 +11,8 @@
 
     lampic setup-check <path-or-hf-id> --stack openvla --repo PATH --key DATASET_KEY [--env libero]
 
+    lampic diff-runs GOOD.json BAD.json [--out diff-report/]
+
 Exit codes: 0 = gate passed / export succeeded, 1 = gate failed (quarantined episodes or
 dataset errors), 2 = could not read or write the input.
 """
@@ -669,6 +671,36 @@ def _run_watch(args: argparse.Namespace) -> int:
     return rc
 
 
+
+def _run_diff_runs_cmd(args, log) -> int:
+    from .diff_runs import diff_runs
+
+    try:
+        doc, rc = diff_runs(args.good, args.bad, args.out)
+    except Exception as e:
+        if os.environ.get("LAMPIC_DEBUG"):
+            traceback.print_exc()
+        _err(f"lampic diff-runs: {e}")
+        return 2
+    if args.json:
+        print(json.dumps(doc, indent=2))
+        return rc
+    n = int(doc["differences_count"])
+    headline = "1 setting differs" if n == 1 else f"{n} settings differ"
+    print(f"{headline} ({doc['good_name']} vs {doc['bad_name']})")
+    for row in doc["rows"]:
+        if row["status"] == "differs":
+            line = f"  - {row['setting']}"
+            if row.get("to_test"):
+                line += f"  |  to test: {row['to_test']}"
+            print(line)
+    if not args.quiet:
+        out_dir = os.path.normpath(args.out)
+        print(f"  wrote {os.path.join(out_dir, 'report.html')}")
+        print(f"  wrote {os.path.join(out_dir, 'diff.json')}")
+    return rc
+
+
 EXTRA_FOR = {"cv2": "video", "av": "video", "h5py": "hdf5", "mcap": "mcap", "mcap_ros2": "mcap",
              "rich": "live", "numcodecs": "zarr"}
 
@@ -786,6 +818,13 @@ def _main(argv: list[str] | None = None) -> int:
     sc.add_argument("--json", action="store_true", help="print the result as JSON")
     sc.add_argument("--quiet", action="store_true")
 
+    dr = sub.add_parser("diff-runs", help="compare two run configs side by side and write a self-contained HTML diff report")
+    dr.add_argument("good", help="JSON file describing the working (good) run")
+    dr.add_argument("bad", help="JSON file describing the failing (bad) run")
+    dr.add_argument("--out", default="diff-report", help="output folder (report.html, diff.json)")
+    dr.add_argument("--json", action="store_true", help="print diff.json to stdout instead of the summary")
+    dr.add_argument("--quiet", action="store_true")
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if not raw_argv:
         print(START_HERE)
@@ -802,6 +841,8 @@ def _main(argv: list[str] | None = None) -> int:
     log = (lambda *x: None) if args.quiet else (lambda *x: (sys.stdout.flush(), print(*x, file=sys.stderr, flush=True)))
     if args.cmd == "audit":
         return _run_audit_cmd(args, log)
+    if args.cmd == "diff-runs":
+        return _run_diff_runs_cmd(args, log)
     if args.cmd == "setup-check":
         for k in ("state_topic", "action_topic", "fps"):
             setattr(args, k, None)
