@@ -617,3 +617,11 @@ rows:
     expected_exit: 0
     expected_verdict_prefix: "PASS"
     expected_not_contains: ["Glitches and spikes", "joint_0"]
+
+  - id: wpA-batch-audit
+    group: wpA
+    cwd: empty
+    stdin: none
+    command: ["audit", "lerobot/svla_so101_pickplace", "lerobot/svla_so100_stacking", "--no-video"]
+    expected_exit: 1
+    expected_contains: ["BATCH  2 datasets: 1 passed, 1 failed", "summary.html", "summary.json"]

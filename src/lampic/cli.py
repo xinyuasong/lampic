@@ -55,8 +55,11 @@ def _parse_episodes(s: str | None):
 VIDEO_SAMPLE = 10
 
 
-def _add_source_args(sp: argparse.ArgumentParser) -> None:
-    sp.add_argument("source")
+def _add_source_args(sp: argparse.ArgumentParser, multi: bool = False) -> None:
+    if multi:
+        sp.add_argument("sources", nargs="+", metavar="source")
+    else:
+        sp.add_argument("source")
     sp.add_argument("--episodes", help="e.g. 0-49,60")
     sp.add_argument("--max-episodes", type=int)
     sp.add_argument("--no-video", action="store_true", help="skip video decoding (checks 6 and 7)")
@@ -428,6 +431,82 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
     return 0 if s["passed"] else 1
 
 
+def _run_batch_audit_cmd(args, log) -> int:
+    import argparse as _ap
+
+    from .report import batch as batch_report
+
+    os.makedirs(args.out, exist_ok=True)
+    used_slugs: set[str] = set()
+    rows: list[dict] = []
+    for src in args.sources:
+        slug = batch_report.slug_for_source(src, used_slugs)
+        sub_out = os.path.join(args.out, slug)
+        sub_args = _ap.Namespace(**vars(args))
+        sub_args.source = src
+        sub_args.out = sub_out
+        sub_args.json = False
+        sub_args.quiet = True
+        rc = _run_audit_cmd(sub_args, lambda *x: None)
+        qpath = os.path.join(sub_out, "quarantine.json")
+        if rc in (0, 1) and os.path.isfile(qpath):
+            with open(qpath, encoding="utf-8") as f:
+                qdoc = json.load(f)
+            s = qdoc["summary"]
+            checked = int(s.get("episodes_checked") or 0)
+            held = int(s.get("quarantined") or 0)
+            if args.fail_on == "warn":
+                held = len(set(qdoc.get("quarantine_episodes") or []) | set(qdoc.get("warn_episodes") or []))
+            kept = max(0, checked - held)
+            not_checked_checks = [
+                c["label"] for c in (s.get("checks") or {}).values()
+                if isinstance(c, dict) and not c.get("ran", True)
+            ]
+            rows.append({
+                "source": src,
+                "slug": slug,
+                "exit_code": rc,
+                "verdict": "PASS" if rc == 0 else "FAIL",
+                "episodes_checked": checked,
+                "kept": kept,
+                "held": held,
+                "warned": int(s.get("warned") or 0),
+                "not_checked_episodes": 0,
+                "not_checked_checks": not_checked_checks,
+                "report": f"{slug}/autopsy.html",
+                "quarantine": f"{slug}/quarantine.json",
+            })
+        else:
+            rows.append({
+                "source": src,
+                "slug": slug,
+                "exit_code": rc if rc >= 2 else 2,
+                "verdict": "ERROR",
+                "episodes_checked": 0,
+                "kept": 0,
+                "held": 0,
+                "warned": 0,
+                "not_checked_episodes": 0,
+                "not_checked_checks": ["all (could not read)"],
+                "report": None,
+                "quarantine": None,
+            })
+
+    summary = batch_report.write(rows, args.out)
+    worst_rc = int(summary["exit_code"])
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2))
+    elif not args.quiet:
+        t = summary["totals"]
+        print(f"\nBATCH  {t['datasets']} datasets: {t['passed']} passed, {t['failed']} failed, {t['errors']} error(s) | {t['kept']} kept, {t['held']} held")
+        for r in rows:
+            nc = ", ".join(r["not_checked_checks"]) if r["not_checked_checks"] else "0"
+            print(f"  {r['verdict']:<5} {r['source']}  (kept={r['kept']}, held={r['held']}, not checked={nc})")
+        print(f"\nBatch summary: {os.path.join(args.out, 'summary.html')}")
+        print(f"Batch JSON:    {os.path.join(args.out, 'summary.json')}")
+    return worst_rc
+
+
 _SHOW_EPISODES = 15
 
 
@@ -764,8 +843,8 @@ def _main(argv: list[str] | None = None) -> int:
     p.add_argument("--version", action="version", version=f"lampic {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    a = sub.add_parser("audit", help="check a LeRobot, MCAP, or HDF5 dataset")
-    _add_source_args(a)
+    a = sub.add_parser("audit", help="check one or more LeRobot, MCAP, or HDF5 datasets")
+    _add_source_args(a, multi=True)
     a.add_argument("--out", default="lampic-report", help="output folder (quarantine.json, autopsy.html)")
     a.add_argument("--json", action="store_true",
                    help="print quarantine.json to stdout instead of the summary (files are still written)")
@@ -861,7 +940,10 @@ def _main(argv: list[str] | None = None) -> int:
         return _run_watch(args)
     log = (lambda *x: None) if args.quiet else (lambda *x: (sys.stdout.flush(), print(*x, file=sys.stderr, flush=True)))
     if args.cmd == "audit":
-        return _run_audit_cmd(args, log)
+        if len(args.sources) == 1:
+            args.source = args.sources[0]
+            return _run_audit_cmd(args, log)
+        return _run_batch_audit_cmd(args, log)
     if args.cmd == "diff-runs":
         return _run_diff_runs_cmd(args, log)
     if args.cmd == "setup-check":

@@ -142,3 +142,36 @@ def test_wpA3_grouped_holds_in_terminal_and_html() -> None:
     html = html_report.render(res, doc)
     assert "Robot never moved: 37, 38, 39" in html
     assert "Glitches and dropouts: 20" in html
+
+
+def test_wpA4_batch_audit_reports_and_worst_exit(tmp_path) -> None:
+    """lampic audit A B --out batch/ writes per-dataset reports + summary.html/json and returns worst exit code."""
+    import json
+    from lampic.cli import main as cli_main
+    from tests import synth
+
+    ds_a = synth.write_v21(str(tmp_path / "ds_a"), n_episodes=4, seed=1, n_frames=120)
+    ds_b = synth.write_v21(str(tmp_path / "ds_b"), n_episodes=4, seed=2, n_frames=120)
+    out = tmp_path / "batch"
+    rc = cli_main(["audit", ds_a, ds_b, "--no-video", "--out", str(out)])
+    assert rc in (0, 1)
+    assert (out / "summary.html").is_file()
+    assert (out / "summary.json").is_file()
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["totals"]["datasets"] == 2
+    assert summary["exit_code"] == rc
+    assert rc == max(r["exit_code"] for r in summary["datasets"])
+    html_txt = (out / "summary.html").read_text(encoding="utf-8")
+    for r in summary["datasets"]:
+        assert (out / r["report"]).is_file()
+        assert (out / r["quarantine"]).is_file()
+        assert r["report"] in html_txt
+        assert "kept" in r and "held" in r
+
+    # Adding an unreadable dataset forces worst exit code = 2 while still writing summary
+    out2 = tmp_path / "batch_err"
+    rc2 = cli_main(["audit", ds_a, str(tmp_path / "does_not_exist"), "--no-video", "--out", str(out2)])
+    assert rc2 == 2
+    s2 = json.loads((out2 / "summary.json").read_text(encoding="utf-8"))
+    assert s2["exit_code"] == 2
+    assert s2["totals"]["errors"] == 1
