@@ -6,7 +6,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..context import Context, is_gripper
-from ._util import DELTA_NAME, discrete_channel, orientation_channels
+from ._util import DELTA_NAME, discrete_channel, gripper_like_channels, orientation_channels
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
 from ._util import _corr, _runs, action_is_delta, paired_spaces
 
@@ -38,6 +38,7 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                            f"{noop_share:.0%} of action frames are all zeros, in {n_noop} episodes: a 'no-op' / hold "
                            f"command, not dropped messages. Some recipes drop these frames before training "
                            f"(OpenVLA's no_noops) so the policy doesn't learn to stand still", value=noop_share))
+    inferred_grip = {f: gripper_like_channels(ds, f) for f in ("observation.state", "action")}
     for ep in ds.episodes:
         for feat in ("observation.state", "action"):
             X = ep.signals.get(feat)
@@ -72,7 +73,7 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 # not a glitch: never call a jump smaller than a few quantisation steps a spike
                 nz = np.abs(d[np.abs(d) > 0])
                 tick = float(nz.min()) if len(nz) else 0.0
-                grip = is_gripper(nm[j])
+                grip = is_gripper(nm[j]) or (j in inferred_grip.get(feat, ()))
                 # grippers snap open/shut in a frame or two by design (often binary commands)
                 thr = max(6.0 * s.dabs_p99, (0.25 if grip else 0.08) * s.range, 3.0 * tick)
                 big = np.nonzero(np.abs(d) > thr)[0]

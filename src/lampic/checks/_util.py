@@ -112,3 +112,53 @@ def action_is_delta(ds) -> bool:
     except AttributeError:
         pass
     return out
+
+
+def gripper_like_channels(ds, feat: str = "observation.state") -> set[int]:
+    """Unnamed channels that behave like a gripper: span 0..1 (or ~0..100), spend most
+    frames near two levels, and snap between them in a frame or two across episodes."""
+    cache = getattr(ds, "_gripper_like_channels", None)
+    if cache is None:
+        cache = {}
+        try:
+            ds._gripper_like_channels = cache
+        except AttributeError:
+            pass
+    if feat in cache:
+        return set(cache[feat])
+    arrays = [e.signals[feat] for e in ds.episodes if feat in e.signals and len(e.signals[feat]) >= 4]
+    if not arrays:
+        cache[feat] = set()
+        return set()
+    D = min(a.shape[1] for a in arrays)
+    out: set[int] = set()
+    for j in range(D):
+        cols = [a[:, j] for a in arrays]
+        cat = np.concatenate(cols)
+        fin = cat[np.isfinite(cat)]
+        if len(fin) < 20:
+            continue
+        lo, hi = float(fin.min()), float(fin.max())
+        rng = hi - lo
+        is_unit = lo >= -0.05 and hi <= 1.05 and 0.5 <= rng <= 1.1
+        is_pct = lo >= -5.0 and hi <= 105.0 and 50.0 <= rng <= 110.0
+        if not (is_unit or is_pct):
+            continue
+        near_lo = float(np.mean(fin <= lo + 0.15 * rng))
+        near_hi = float(np.mean(fin >= hi - 0.15 * rng))
+        if near_lo < 0.05 or near_hi < 0.05 or (near_lo + near_hi) < 0.80:
+            continue
+        snap_eps = 0
+        for c in cols:
+            if len(c) < 3:
+                continue
+            d1 = np.abs(np.diff(c))
+            d2 = np.abs(c[2:] - c[:-2])
+            if (np.any(np.isfinite(d1) & (d1 >= 0.20 * rng))
+                    or np.any(np.isfinite(d2) & (d2 >= 0.30 * rng))):
+                snap_eps += 1
+        min_eps = 2 if len(arrays) >= 3 else 1
+        if snap_eps >= min_eps:
+            out.add(j)
+    cache[feat] = out
+    return set(out)

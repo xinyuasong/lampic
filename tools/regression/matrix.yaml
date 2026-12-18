@@ -607,3 +607,13 @@ rows:
     command: ["diff-runs", "{runs}/wpD2_case3_no_harness.json", "{runs}/wpD2_case5_no_tc.json"]
     expected_exit: 0
     expected_contains: ["0 settings differ", "not compared:"]
+
+  # WP-A: acceptance-report gaps
+  - id: wpA-extend-robotics-gripper-like
+    group: wpA
+    cwd: empty
+    stdin: none
+    command: ["audit", "extend-robotics/pick-and-plug-msd-connector", "--no-video"]
+    expected_exit: 0
+    expected_verdict_prefix: "PASS"
+    expected_not_contains: ["Glitches and spikes", "joint_0"]
