@@ -42,11 +42,19 @@ lampic audit ./pusht_cchi_v7_replay.zarr --fps 10             # Zarr replay buff
 lampic audit https://real.stanford.edu/umi/data/zarr_datasets/cup_in_the_wild.zarr.zip --max-episodes 8  # 18 GB zip: fetches only the pose arrays it needs
 lampic audit lerobot/svla_so100_stacking --detect            # also name what moved in the picture (person, ...)
 lampic audit ./my_dataset --no-video --json > result.json     # print the quarantine document for CI scripts
+lampic audit lerobot/svla_so101_pickplace ./batch_0412 --out batch/   # several datasets: one folder each + batch/summary.html
 lampic export ./my_dataset --out clean_v3/                    # write only the clean episodes as LeRobot v3.0
 ```
 
 Exit codes: `0` gate passed, `1` gate failed, `2` input could not be read or nothing was checked
 (for example an `--episodes` range that matches no episode).
+
+With several sources, each dataset gets its own folder under `--out`, and `summary.html` /
+`summary.json` list every dataset with kept, held back and not-checked counts. The exit code is
+the worst one of the batch. Episodes held back for the same reason are grouped under one heading
+in the terminal and in `autopsy.html`. A channel with no gripper name that spans 0..1 (or 0..100)
+and snaps between two levels is treated as a gripper (shown as "inferred, not named"), so its
+open/close jumps are not reported as joint spikes.
 
 `export` never writes into the source dataset or a folder inside it, and refuses a folder that
 already has files unless you pass `--overwrite`. Each episode's video is cut or padded to its
