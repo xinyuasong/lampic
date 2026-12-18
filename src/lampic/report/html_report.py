@@ -29,7 +29,7 @@ th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #f0f1f3;vertical-
 .card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px 16px;margin:12px 0}
 .card.q{border-left:4px solid #dc2626}.card.w{border-left:4px solid #d97706}
 .card ul{margin:8px 0 6px;padding-left:18px}.thumbs{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
-.thumbs figure{margin:0}.thumbs img{width:128px;height:96px;border-radius:4px;border:1px solid #e5e7eb;display:block}
+.thumbs figure{margin:0}.thumb-wrap{position:relative;display:inline-block;width:128px;height:96px}.thumbs img{width:128px;height:96px;border-radius:4px;border:1px solid #e5e7eb;display:block}.det-ov{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .thumbs figcaption{font-size:11px;color:#6b7280}.legend span{margin-right:10px;font-size:12px}
 details summary{cursor:pointer;color:#374151}svg text{font:10px sans-serif;fill:#6b7280}
 .toc a{margin-right:8px}
@@ -40,9 +40,74 @@ def _e(s) -> str:
     return html.escape(str(s))
 
 
-def _img(b: bytes, cap: str) -> str:
-    return (f'<figure><img alt="{_e(cap)}" src="data:image/jpeg;base64,{base64.b64encode(b).decode()}">'
-            f"<figcaption>{_e(cap)}</figcaption></figure>")
+def _det_index(detections: dict | None) -> dict[tuple[int, str], dict]:
+    """Index ONLY flagged=True detector tracks by (episode, camera)."""
+    idx: dict[tuple[int, str], dict] = {}
+    if not isinstance(detections, dict):
+        return idx
+    for ep_scan in detections.get("episodes") or []:
+        if not isinstance(ep_scan, dict):
+            continue
+        ei = ep_scan.get("episode")
+        cam = ep_scan.get("camera")
+        if ei is None or not cam:
+            continue
+        flagged = [t for t in (ep_scan.get("tracks") or []) if isinstance(t, dict) and t.get("flagged") is True]
+        idx[(int(ei), str(cam))] = {
+            "width": int(ep_scan.get("width") or 1),
+            "height": int(ep_scan.get("height") or 1),
+            "every": int(ep_scan.get("sampled_every") or 3),
+            "tracks": flagged,
+        }
+    return idx
+
+
+def _boxes_for_frame(scan: dict | None, frame: int | None) -> list[tuple[str, list[float]]]:
+    if not scan or frame is None:
+        return []
+    tol = max(1, int(scan.get("every") or 3))
+    out: list[tuple[str, list[float]]] = []
+    for t in scan.get("tracks") or []:
+        if not t.get("flagged"):
+            continue
+        frames = t.get("frames") or []
+        boxes = t.get("boxes_xywh") or []
+        if not frames or len(frames) != len(boxes):
+            continue
+        best_i = None
+        best_d = tol + 1
+        for k, fr in enumerate(frames):
+            d = abs(int(fr) - int(frame))
+            if d < best_d:
+                best_d = d
+                best_i = k
+        if best_i is not None and best_d <= tol:
+            out.append((str(t.get("label") or ""), [float(v) for v in boxes[best_i]]))
+    return out
+
+
+def _img(b: bytes, cap: str, scan: dict | None = None, frame: int | None = None) -> str:
+    img_tag = f'<img alt="{_e(cap)}" src="data:image/jpeg;base64,{base64.b64encode(b).decode()}">'
+    boxes = _boxes_for_frame(scan, frame)
+    if boxes and scan:
+        W, H = max(1, int(scan["width"])), max(1, int(scan["height"]))
+        sw = max(2.0, min(W, H) * 0.008)
+        fs = max(14.0, min(W, H) * 0.045)
+        rects = []
+        for lab, (x, y, w, h) in boxes:
+            ty = max(fs + 2.0, y - 4.0)
+            rects.append(
+                f'<rect class="det-box" data-track-label="{_e(lab)}" x="{x:.1f}" y="{y:.1f}" '
+                f'width="{w:.1f}" height="{h:.1f}" fill="none" stroke="#dc2626" stroke-width="{sw:.1f}"/>'
+                f'<text x="{x:.1f}" y="{ty:.1f}" fill="#dc2626" font-size="{fs:.1f}" font-weight="700">{_e(lab)}</text>'
+            )
+        inner = (
+            f'<div class="thumb-wrap">{img_tag}'
+            f'<svg class="det-ov" viewBox="0 0 {W} {H}" preserveAspectRatio="none">{"".join(rects)}</svg></div>'
+        )
+    else:
+        inner = img_tag
+    return f"<figure>{inner}<figcaption>{_e(cap)}</figcaption></figure>"
 
 
 def _plot(t: np.ndarray, series: list[tuple[str, np.ndarray, str, bool]], shade: list[tuple[float, float, str]],
@@ -123,7 +188,7 @@ def _finding_li(f: Finding) -> str:
             f'{" <span class=muted>(" + _e(", ".join(loc)) + ")</span>" if loc else ""}</li>')
 
 
-def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str) -> str:
+def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str, det_idx: dict[tuple[int, str], dict] | None = None) -> str:
     ds = result.dataset
     ep = next((e for e in ds.episodes if e.index == ei), None)
     label = ds.episode_labels.get(ei)
@@ -138,8 +203,9 @@ def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str)
     # evidence thumbnails from findings
     th = []
     for f in fs:
+        scan = (det_idx or {}).get((ei, f.camera)) if f.camera else None
         for fr, b in f.thumbs[:4]:
-            th.append(_img(b, f"{(f.camera or '').split('.')[-1]} frame {fr} · {f.code.split('.')[-1]}"))
+            th.append(_img(b, f"{(f.camera or '').split('.')[-1]} frame {fr} · {f.code.split('.')[-1]}", scan=scan, frame=fr))
     if th:
         body.append('<div class="thumbs">' + "".join(th[:12]) + "</div>")
     # joint plots for the joints named in findings (or all joints if the finding is episode-wide)
@@ -169,7 +235,7 @@ def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str)
     for vf in result.videos.get(ei, []):
         if vf.strip:
             body.append(f'<details{" open" if not th else ""}><summary class="muted">' + _e(vf.camera) + " filmstrip</summary><div class=thumbs>"
-                        + "".join(_img(b, f"frame {i}") for i, b in vf.strip) + "</div></details>")
+                        + "".join(_img(b, f"frame {i}", scan=(det_idx or {}).get((ei, vf.camera)), frame=i) for i, b in vf.strip) + "</div></details>")
     lag = [e for e in result.lag if e.episode == ei and e.lag_ms == e.lag_ms]
     if lag:
         body.append('<div class="muted mono">lag: ' + " · ".join(
@@ -177,7 +243,7 @@ def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str)
     return head + "".join(body) + "</div>"
 
 
-def render(result: AuditResult, doc: dict) -> str:
+def render(result: AuditResult, doc: dict, detections: dict | None = None) -> str:
     ds = result.dataset
     s = doc["summary"]
     passed = s["passed"]
@@ -196,12 +262,13 @@ def render(result: AuditResult, doc: dict) -> str:
     for f in result.findings:
         if f.episode is not None:
             per_ep.setdefault(f.episode, []).append(f)
+    det_idx = _det_index(detections)
     cards = []
     shown = 0
     for ei in q + w:
         if shown >= MAX_CARDS:
             break
-        cards.append(_episode_card(result, ei, per_ep.get(ei, []), "quarantine" if ei in q else "warn"))
+        cards.append(_episode_card(result, ei, per_ep.get(ei, []), "quarantine" if ei in q else "warn", det_idx=det_idx))
         shown += 1
     more = len(q) + len(w) - shown
     toc = " ".join(f'<a class="mono" href="#ep{i}">{i}</a>' for i in q[:400])
@@ -228,8 +295,8 @@ optical-flow magnitude with joint speed; treat values with low match r as rough.
 </main></body></html>"""
 
 
-def write(result: AuditResult, doc: dict, path: str) -> None:
+def write(result: AuditResult, doc: dict, path: str, detections: dict | None = None) -> None:
     with open(path, "w", encoding="utf-8") as f:
-        f.write(render(result, doc))
+        f.write(render(result, doc, detections=detections))
 
 

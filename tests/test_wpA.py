@@ -61,3 +61,55 @@ def test_wpA1_real_arm_joint_still_flags_spikes_step() -> None:
     ctx = build_context(ds)
     sp = check_spikes(ds, ctx)
     assert any(f.code == "spikes.step" and f.episode == 2 and f.joint == "joint_1" for f in sp)
+
+
+def test_wpA2_detector_boxes_only_on_flagged_tracks() -> None:
+    """HTML report draws --detect boxes only for tracks with flagged=True."""
+    import re
+    from lampic.config import Thresholds
+    from lampic.engine import AuditResult
+    from lampic.report import html_report, quarantine
+    from lampic.schema import ERROR, Finding
+
+    ep = _make_ep(55, np.zeros((60, 2)), np.zeros((60, 2)))
+    ds = Dataset(root="mem", fmt="lerobot", version="3.0", fps=30.0, episodes=[ep])
+    ctx = build_context(ds)
+    f = Finding(
+        "video",
+        "video.scene_change",
+        ERROR,
+        "something moved in the camera while the robot was still",
+        episode=55,
+        camera="observation.images.top",
+        frames=(24, 60),
+        thumbs=[(30, b"fakejpeg")],
+    )
+    res = AuditResult(
+        dataset=ds,
+        thresholds=Thresholds(),
+        ctx=ctx,
+        findings=[f],
+        lag=[],
+        videos={},
+        seconds=0.1,
+    )
+    doc = quarantine.build(res, "mem", "error")
+    dets = {
+        "model": "YOLOX-Tiny",
+        "episodes": [
+            {
+                "episode": 55,
+                "camera": "observation.images.top",
+                "width": 640,
+                "height": 480,
+                "sampled_every": 3,
+                "tracks": [
+                    {"id": 0, "label": "person", "flagged": True, "score": 0.81, "frames": [30], "boxes_xywh": [[10, 20, 100, 150]]},
+                    {"id": 1, "label": "cube", "flagged": False, "score": 0.52, "frames": [30], "boxes_xywh": [[200, 200, 40, 40]]},
+                ],
+            }
+        ],
+    }
+    html = html_report.render(res, doc, detections=dets)
+    labels = re.findall(r'data-track-label="([^"]+)"', html)
+    assert labels == ["person"]

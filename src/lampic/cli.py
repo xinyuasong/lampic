@@ -401,6 +401,7 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
                     **_check_args(args))
     os.makedirs(args.out, exist_ok=True)
     dpath = None
+    det_doc = None
     if getattr(args, "detect", False):
         if args.no_video:
             print("lampic: --detect needs video; ignored with --no-video", file=sys.stderr)
@@ -417,7 +418,7 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
     qpath = os.path.join(args.out, "quarantine.json")
     hpath = os.path.join(args.out, "autopsy.html")
     doc = quarantine.write(res, qpath, args.source, args.fail_on)
-    html_report.write(res, doc, hpath)
+    html_report.write(res, doc, hpath, detections=det_doc)
 
     s = doc["summary"]
     if getattr(args, "json", False):
