@@ -265,7 +265,8 @@ def load_mcap(path: str, episodes=None, max_episodes=None, state_topic=None, act
     ep_map: dict[str, int] = {}
     if ep_map_path and os.path.isfile(ep_map_path):
         try:
-            ep_map = json.loads(open(ep_map_path, encoding="utf-8").read())
+            with open(ep_map_path, encoding="utf-8") as _ef:
+                ep_map = json.loads(_ef.read())
         except Exception:
             ep_map = {}
     indexed_files = [

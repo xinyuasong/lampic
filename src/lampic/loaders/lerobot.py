@@ -7,6 +7,7 @@ v3.0: many episodes per parquet/mp4 file, metadata in meta/episodes/*.parquet
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import json
 import os
@@ -57,11 +58,11 @@ def _aggregate_episode_stats(path: str) -> dict:
             if all("mean" in r for r in rows):
                 means = [np.asarray(r["mean"], float) for r in rows]
                 w = n / n.sum()
-                mu = sum(wi * m for wi, m in zip(w, means))
+                mu = sum(wi * m for wi, m in zip(w, means, strict=False))
                 out["mean"] = mu
                 if all("std" in r for r in rows):
                     var = sum(wi * (np.asarray(r["std"], float) ** 2 + (m - mu) ** 2)
-                              for wi, r, m in zip(w, rows, means))
+                              for wi, r, m in zip(w, rows, means, strict=False))
                     out["std"] = np.sqrt(var)
             if all("min" in r for r in rows):
                 out["min"] = np.min([np.asarray(r["min"], float) for r in rows], axis=0)
@@ -87,10 +88,8 @@ def _load_stats(root: str) -> dict[str, dict[str, np.ndarray]]:
             continue
         out[feat] = {}
         for k, v in d.items():
-            try:
+            with contextlib.suppress(TypeError, ValueError):
                 out[feat][k] = np.asarray(v, dtype=np.float64)
-            except (TypeError, ValueError):
-                pass
     return out
 
 
@@ -179,10 +178,8 @@ def _episode_from_table(
                 episode=ep_index))
             continue
         shape = spec.get("shape") or [m.shape[1]]
-        if any(not isinstance(d, (int, float)) for d in shape):
-            want = m.shape[1]  # variable-size feature (shape like [null]): nothing to compare
-        else:
-            want = int(np.prod(shape))
+        # variable-size feature (shape like [null]): nothing to compare
+        want = m.shape[1] if any(not isinstance(d, (int, float)) for d in shape) else int(np.prod(shape))
         if m.shape[1] != want:
             findings.append(Finding(
                 "schema", "schema.shape_mismatch", ERROR,
@@ -207,7 +204,7 @@ def _episode_from_table(
     for feat, spec in features.items():
         if spec.get("dtype") == "image" and feat in cols:
             frames = []
-            for ts, cell in zip(t, tbl.column(feat).to_pylist()):
+            for ts, cell in zip(t, tbl.column(feat).to_pylist(), strict=False):
                 if isinstance(cell, dict) and cell.get("bytes"):
                     frames.append((float(ts), cell["bytes"]))
             if frames:
@@ -595,7 +592,7 @@ def _check_video_segments(eps: list[Episode], fps: float, ds_findings: list[Find
             by_file.setdefault((v.key, v.path), []).append((v.from_ts, v.to_ts, ep.index))
     for (key, path), segs in by_file.items():
         segs.sort()
-        for (a0, a1, ea), (b0, b1, eb) in zip(segs, segs[1:]):
+        for (a0, a1, ea), (b0, b1, eb) in zip(segs, segs[1:], strict=False):
             if b0 < a1 - 0.5 / fps:
                 for e, other in ((ea, eb), (eb, ea)):
                     ds_findings.append(Finding(

@@ -12,6 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from rich.console import Console
+from synth import FPS, NAMES, H, W, make_episode, write_mp4
 
 from lampic.cli import main as cli_main
 from lampic.live import (
@@ -25,7 +26,6 @@ from lampic.live import (
     wrap_lerobot_dataset,
     write_shift_report,
 )
-from synth import FPS, H, NAMES, W, make_episode, write_mp4
 
 
 class _SimulatedLeRobotRecorder:

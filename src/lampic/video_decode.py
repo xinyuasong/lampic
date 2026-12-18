@@ -7,6 +7,7 @@ enough to measure *when* the scene moves, which is all the lag check needs.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 
 import cv2
@@ -33,10 +34,8 @@ def _open(path: str):
     if c is None:
         if len(_containers) > 8:
             for old in list(_containers.values()):
-                try:
+                with contextlib.suppress(Exception):
                     old.close()
-                except Exception:
-                    pass
             _containers.clear()
         c = av.open(path)
         c.streams.video[0].codec_context.thread_type = "AUTO"

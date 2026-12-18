@@ -69,7 +69,8 @@ def download(url: str, dst: str | None = None, expect_size: int | None = None, m
     saved_meta: dict = {}
     if meta_path and os.path.isfile(meta_path):
         try:
-            saved_meta = json.loads(open(meta_path, encoding="utf-8").read())
+            with open(meta_path, encoding="utf-8") as _mf:
+                saved_meta = json.loads(_mf.read())
         except Exception:
             saved_meta = {}
     stalls, last_err, warned_429 = 0, None, False
@@ -136,8 +137,7 @@ def download(url: str, dst: str | None = None, expect_size: int | None = None, m
                     if meta_path:
                         with open(meta_path, "w", encoding="utf-8") as mf:
                             json.dump(saved_meta, mf)
-                f = open(part, "ab") if part else contextlib.nullcontext(buf)
-                with f as out:
+                with (open(part, "ab") if part else contextlib.nullcontext(buf)) as out:
                     for b in chunks:
                         out.write(b)
                         have += len(b)

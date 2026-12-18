@@ -79,7 +79,8 @@ def test_v3_metadata_edits_4976_4143(tmp_path):
     d = str(tmp_path / "v21_len")
     shutil.copytree(src, d)
     p = os.path.join(d, "meta", "episodes.jsonl")
-    rows = [json.loads(line) for line in open(p)]
+    with open(p) as f:
+        rows = [json.loads(line) for line in f]
     rows[1]["length"] = 0
     with open(p, "w") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)

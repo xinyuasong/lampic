@@ -196,9 +196,7 @@ def _is_image_dataset(name: str, ds) -> bool:
         if _TEXT_NAME_HINT.search(name):
             return False
         return _looks_like_encoded_image(ds)
-    if ds.ndim == 2 and ds.dtype == np.uint8 and (_IMG_NAME_HINT.search(name) or ds.shape[1] >= 256):
-        return True
-    return False
+    return bool(ds.ndim == 2 and ds.dtype == np.uint8 and (_IMG_NAME_HINT.search(name) or ds.shape[1] >= 256))
 
 
 def _to_2d_float(arr: np.ndarray) -> np.ndarray:
@@ -421,7 +419,7 @@ def _is_robomimic_file(f) -> bool:
 
     if "data" not in f or not isinstance(f["data"], h5py.Group):
         return False
-    return any(isinstance(f["data"][k], h5py.Group) for k in f["data"].keys())
+    return any(isinstance(f["data"][k], h5py.Group) for k in f["data"])
 
 
 def load_hdf5(
@@ -450,13 +448,13 @@ def load_hdf5(
                 if robot_type is None:
                     robot_type = _attr_robot_type(f)
                 if "data" in f and isinstance(f["data"], h5py.Group) and len(f["data"].keys()) == 0 \
-                        and not any(isinstance(f[k], h5py.Dataset) for k in f.keys()):
+                        and not any(isinstance(f[k], h5py.Dataset) for k in f):
                     raise ValueError("the /data group holds no demos (an empty file: every demo was filtered "
                                      "out or the conversion failed)")
                 if _is_robomimic_file(f):
                     kinds_seen.add("robomimic")
                     demos = sorted(
-                        [k for k in f["data"].keys() if isinstance(f["data"][k], h5py.Group)],
+                        [k for k in f["data"] if isinstance(f["data"][k], h5py.Group)],
                         key=_natkey,
                     )
                     for d in demos:
@@ -478,7 +476,8 @@ def load_hdf5(
     if os.path.isfile(ep_map_path):
         try:
             import json as _json
-            ep_map = _json.loads(open(ep_map_path, encoding="utf-8").read())
+            with open(ep_map_path, encoding="utf-8") as _ef:
+                ep_map = _json.loads(_ef.read())
         except Exception:
             ep_map = {}
 

@@ -25,7 +25,8 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import cv2
 import numpy as np
@@ -687,7 +688,7 @@ def run_lerobot_record_wrapped(
             raise RuntimeError(
                 "lerobot is not installed in this Python environment; pass --dataset.root=<dir> "
                 "so lampic can watch the output folder alongside the lerobot-record subprocess."
-            )
+            ) from None
         print(
             "lampic watch: lerobot is not importable here, so lerobot-record runs as a subprocess and "
             "lampic can only watch its folder. Keep/re-record cannot reach the recorder in this mode, "

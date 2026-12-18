@@ -8,8 +8,8 @@ import sys
 import h5py
 import numpy as np
 import pytest
-
 import synth
+
 from lampic.checks.norm import check_norm
 from lampic.context import build_context
 from lampic.engine import run_audit
@@ -76,11 +76,13 @@ def test_video_size_mismatch(tmp_path, v21):
     root = str(tmp_path / "ds")
     shutil.copytree(v21, root)
     p = os.path.join(root, "meta", "info.json")
-    info = json.load(open(p))
+    with open(p) as _f:
+        info = json.load(_f)
     k = next(k for k, v in info["features"].items() if v["dtype"] == "video")
     info["features"][k]["shape"] = [119, 159, 3]
     info["features"][k]["names"] = ["height", "width", "channels"]
-    json.dump(info, open(p, "w"))
+    with open(p, "w") as _f:
+        json.dump(info, _f)
     ds = load(root)
     assert any(f.code == "schema.video_size" and f.camera == k for f in ds.load_findings)
 

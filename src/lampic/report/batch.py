@@ -32,10 +32,7 @@ def _e(s: Any) -> str:
 
 def slug_for_source(source: str, used: set[str]) -> str:
     s = source.rstrip("/\\")
-    if os.path.exists(source):
-        base = os.path.basename(os.path.abspath(s)) or "dataset"
-    else:
-        base = s.replace("/", "__")
+    base = os.path.basename(os.path.abspath(s)) or "dataset" if os.path.exists(source) else s.replace("/", "__")
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("_") or "dataset"
     cand = slug
     n = 2

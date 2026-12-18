@@ -95,7 +95,7 @@ def _literal(node: ast.AST) -> tuple[bool, Any]:
         return True, tuple(items) if isinstance(node, ast.Tuple) else items
     if isinstance(node, ast.Dict):
         d = {}
-        for k, v in zip(node.keys, node.values):
+        for k, v in zip(node.keys, node.values, strict=False):
             if k is None:
                 return False, None
             ok1, kv = _literal(k)

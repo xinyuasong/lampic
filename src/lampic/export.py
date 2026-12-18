@@ -61,7 +61,7 @@ def _read_source_tasks(ds: Dataset) -> dict[int, list[str]]:
         try:
             tbl = pa.concat_tables([pq.read_table(m) for m in meta_files], promote_options="default")
             if "episode_index" in tbl.column_names and "tasks" in tbl.column_names:
-                for ei, t in zip(tbl.column("episode_index").to_pylist(), tbl.column("tasks").to_pylist()):
+                for ei, t in zip(tbl.column("episode_index").to_pylist(), tbl.column("tasks").to_pylist(), strict=False):
                     if isinstance(t, list) and t:
                         out[int(ei)] = [str(x) for x in t]
                     elif isinstance(t, str) and t:
@@ -268,7 +268,7 @@ def _compute_stats(episodes: list[Episode], signal_keys: list[str]) -> dict[str,
                 out["mean"].append(float(np.mean(fin)))
                 out["std"].append(float(np.std(fin)))
                 qs = np.percentile(fin, [1, 10, 50, 90, 99])
-                for k, qv in zip(("q01", "q10", "q50", "q90", "q99"), qs):
+                for k, qv in zip(("q01", "q10", "q50", "q90", "q99"), qs, strict=False):
                     out[k].append(float(qv))
         stats[feat] = {**out, "count": [int(n)]}
     return stats
@@ -328,11 +328,11 @@ def export_lerobot_v3(
     # Signal features present across all kept episodes (consistent shape)
     all_sig_keys: list[str] = []
     for ep in kept:
-        for k in ep.signals.keys():
+        for k in ep.signals:
             if k not in all_sig_keys:
                 all_sig_keys.append(k)
     common_signals = [
-        k for k in kept[0].signals.keys()
+        k for k in kept[0].signals
         if all(k in ep.signals and ep.signals[k].shape[1] == kept[0].signals[k].shape[1] for ep in kept)
     ]
     dropped_signals: dict[str, int] = {}
@@ -570,8 +570,6 @@ def export_lerobot_v3(
         "episode_index_map": {str(new_i): old_i for new_i, old_i in enumerate(kept_orig)},
         "video_keys": cam_order,
         "video_length_fixes": video_fixes,
-        "dropped_signals": dropped_signals,
-        "dropped_cameras": dropped_cameras,
     }
     with open(os.path.join(out_dir, "meta", "lampic_export.json"), "w") as f:
         json.dump(manifest, f, indent=2)

@@ -8,8 +8,8 @@ import h5py
 import numpy as np
 import pyarrow.parquet as pq
 import pytest
-
 import synth
+
 from lampic.export import export_lerobot_v3
 from lampic.loaders import load
 
@@ -67,7 +67,8 @@ def test_odd_episode_is_quarantined_not_a_crash(tmp_path, kw):
     _h5(str(d / "ep2.hdf5"), **kw)
     rc, out = _lampic("audit", str(d), "--out", str(tmp_path / "o"), "--no-video")
     assert rc == 1, out
-    q = json.load(open(tmp_path / "o" / "quarantine.json"))
+    with open(tmp_path / "o" / "quarantine.json") as _qf:
+        q = json.load(_qf)
     assert q["quarantine_episodes"] == [2]
 
 
@@ -135,6 +136,7 @@ def test_export_matches_lerobot_layout(tmp_path):
     v = src.episodes[0].videos[0]
     import av
     import cv2
+
     from lampic.schema import VideoRef
 
     c = av.open(v.path)
@@ -161,8 +163,10 @@ def test_export_matches_lerobot_layout(tmp_path):
 def test_duplicate_identical_meta_rows_are_flagged(tmp_path):
     src = synth.write_v21(str(tmp_path / "src"), n_episodes=3, seed=1, n_frames=120)
     p = os.path.join(src, "meta", "episodes.jsonl")
-    lines = open(p).read().splitlines()
-    open(p, "w").write("\n".join(lines + [lines[1]]) + "\n")
+    with open(p) as _f:
+        lines = _f.read().splitlines()
+    with open(p, "w") as _f:
+        _f.write("\n".join(lines + [lines[1]]) + "\n")
     ds = load(src)
     assert any(f.code == "schema.duplicate_episode_meta" for f in ds.load_findings)
 

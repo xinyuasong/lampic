@@ -342,10 +342,7 @@ class StreamingMonitor:
 
         # Downsample to 80x60 gray (matches video_decode.py)
         arr = np.asarray(img)
-        if arr.ndim == 3:
-            gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY) if arr.shape[2] == 3 else arr[:, :, 0]
-        else:
-            gray = arr
+        gray = (cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY) if arr.shape[2] == 3 else arr[:, :, 0]) if arr.ndim == 3 else arr
         small = cv2.resize(gray, (80, 60), interpolation=cv2.INTER_AREA)
 
         lstd = float(small.std())

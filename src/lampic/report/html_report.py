@@ -131,10 +131,10 @@ def _plot(t: np.ndarray, series: list[tuple[str, np.ndarray, str, bool]], shade:
     for a, b, col in shade:
         x0, x1 = px(a), max(px(b), px(a) + 2)
         parts.append(f'<rect x="{x0:.1f}" y="2" width="{x1 - x0:.1f}" height="{h - 14}" fill="{col}" opacity="0.18"/>')
-    for (name, _, col, dashed), y in zip(series, ys):
+    for (_name, _, col, dashed), y in zip(series, ys, strict=False):
         pts = []
         segs = []
-        for x, v in zip(tt, y):
+        for x, v in zip(tt, y, strict=False):
             if math.isfinite(v):
                 pts.append(f"{px(x):.1f},{py(v):.1f}")
             elif pts:
@@ -163,7 +163,8 @@ def _lag_chart(result: AuditResult) -> str:
         lo, hi = min(-100.0, lags.min() - 20), max(100.0, lags.max() + 20)
         n = len(es)
         med = float(np.median(lags))
-        py = lambda v: 8 + (hi - v) / (hi - lo) * (h - 26)  # noqa: E731
+        def py(v, _hi=hi, _lo=lo, _h=h):
+            return 8 + (_hi - v) / (_hi - _lo) * (_h - 26)
         parts = [f'<div class="muted mono">{_e(cam)}: lag per episode (ms, positive = video late). Median {med:.0f} ms.</div>',
                  f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
                  f'<line x1="36" x2="{w}" y1="{py(0):.1f}" y2="{py(0):.1f}" stroke="#d1d5db"/>',

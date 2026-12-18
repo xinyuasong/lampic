@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 import numpy as np
 
 
-
 class _LazyVideo:
     """video_decode needs OpenCV (the "video" extra); import it only when a camera is decoded."""
 
@@ -28,7 +27,7 @@ from .checks import video as video_checks
 from .checks._util import _runs
 from .config import Thresholds
 from .context import Context, build_context
-from .schema import ERROR, INFO, WARN, SEVERITY_RANK, Dataset, Finding, VideoFeatures
+from .schema import ERROR, INFO, SEVERITY_RANK, WARN, Dataset, Finding, VideoFeatures
 
 CHECKS = [
     ("schema", "Broken or mislabelled columns"),
@@ -279,7 +278,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         if light_jobs:
             # the episodes left out of the sample still get an average picture (a dozen seeks each)
             # so the split check can compare every episode with its neighbours
-            for (ei, ref), img in zip(light_jobs, _map_jobs(_mean_job, light_jobs, workers)):
+            for (ei, ref), img in zip(light_jobs, _map_jobs(_mean_job, light_jobs, workers), strict=False):
                 if img is not None:
                     mean_imgs.setdefault(ei, {})[ref.key] = img
         sees = video_checks.camera_sees_motion(ctx, videos, ds, th)

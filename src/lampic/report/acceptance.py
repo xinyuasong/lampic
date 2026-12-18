@@ -530,10 +530,7 @@ def render_single(
     created = str(doc.get("created_utc") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     ver = str(doc.get("tool_version") or __version__)
 
-    if held == 0:
-        headline = f"Accept all {total} episodes."
-    else:
-        headline = f"Accept {kept} of {total} episodes. Hold back {held}."
+    headline = f"Accept all {total} episodes." if held == 0 else f"Accept {kept} of {total} episodes. Hold back {held}."
 
     lead_parts = []
     if sec["groups"]:

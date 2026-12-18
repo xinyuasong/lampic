@@ -120,7 +120,7 @@ def track(dets: list[tuple[int, list]], max_miss: int = 4, min_iou: float = 0.2)
         used = set()
         for tr in sorted(live, key=lambda t: -t["scores"][-1]):
             best, bi = min_iou, None
-            for i, (lab, sc, box) in enumerate(ds):
+            for i, (lab, _sc, box) in enumerate(ds):
                 if i in used or lab != tr["label"]:
                     continue
                 v = _iou(tr["boxes"][-1], box)
@@ -185,7 +185,7 @@ def scan_episode(det: Detector, ref, fps: float, still: np.ndarray | None = None
     robot arm that a COCO model also calls "person"."""
     dets, motion, W, H, n = [], {}, 0, 0, 0
     prev = []
-    for i, (t, rgb) in enumerate(read_frames(ref.path, ref.from_ts, ref.to_ts, fps)):
+    for i, (_t, rgb) in enumerate(read_frames(ref.path, ref.from_ts, ref.to_ts, fps)):
         n = i + 1
         H, W = rgb.shape[:2]
         g = cv2.cvtColor(cv2.resize(rgb, (W // 4, H // 4), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
@@ -201,7 +201,7 @@ def scan_episode(det: Detector, ref, fps: float, still: np.ndarray | None = None
     out = []
     for tr in tracks:
         moved, looked = 0, 0
-        for f, (x, y, w, h) in zip(tr["frames"], tr["boxes"]):
+        for f, (x, y, w, h) in zip(tr["frames"], tr["boxes"], strict=False):
             if f not in motion or (still is not None and (f >= len(still) or not still[f])):
                 continue
             m = motion[f][int(y / 4): int((y + h) / 4) + 1, int(x / 4): int((x + w) / 4) + 1]
@@ -238,8 +238,8 @@ def name_what_moved(res, workers_note: bool = False, every: int = 3, min_share: 
         scan = scan_episode(det, ref, ep.fps, still, every=every)
         area = float(scan["width"] * scan["height"]) or 1.0
 
-        def big(t):  # a box over most of the picture is the model guessing at the whole scene
-            return float(np.median([b[2] * b[3] for b in t["boxes_xywh"]])) > 0.5 * area
+        def big(t, _area=area):  # a box over most of the picture is the model guessing at the whole scene
+            return float(np.median([b[2] * b[3] for b in t["boxes_xywh"]])) > 0.5 * _area
 
         named = [t for t in scan["tracks"] if (t["moved_while_still"] or 0) >= min_share
                  and t["last_frame"] - t["first_frame"] >= every and t["score"] >= 0.5 and not big(t)]

@@ -3,6 +3,7 @@ import subprocess
 import sys
 
 import synth
+
 from lampic.cli import START_HERE, _summary_text
 from lampic.engine import CHECKS
 

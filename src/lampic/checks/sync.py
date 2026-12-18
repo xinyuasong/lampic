@@ -115,7 +115,7 @@ def _nnls(X: np.ndarray, y: np.ndarray) -> np.ndarray:
     for _ in range(X.shape[1]):
         cols = active + [X.shape[1]]
         sol, *_ = np.linalg.lstsq(X1[:, cols], y, rcond=None)
-        neg = [c for c, v in zip(active, sol[:-1]) if v < 0]
+        neg = [c for c, v in zip(active, sol[:-1], strict=False) if v < 0]
         if not neg:
             w[:] = 0
             w[active] = sol[:-1]

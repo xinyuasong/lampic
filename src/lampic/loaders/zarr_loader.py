@@ -169,7 +169,7 @@ def _read(store: _Store, key: str, rows: tuple[int, int] | None = None) -> np.nd
     if b <= a:
         return out
     c0, c1 = a // chunks[0], (b - 1) // chunks[0]
-    rest = [range((s + c - 1) // c) for s, c in zip(shape[1:], chunks[1:])]
+    rest = [range((s + c - 1) // c) for s, c in zip(shape[1:], chunks[1:], strict=False)]
     for ci in range(c0, c1 + 1):
         for cj in itertools.product(*rest):
             idx = (ci,) + tuple(cj)
@@ -182,7 +182,7 @@ def _read(store: _Store, key: str, rows: tuple[int, int] | None = None) -> np.nd
             chunk = np.frombuffer(buf, dtype=dtype).reshape(chunks, order=meta.get("order", "C"))
             # clip the chunk to the array edge and to the wanted rows
             sl_src, sl_dst = [], []
-            for d, (i, c, s) in enumerate(zip(idx, chunks, shape)):
+            for d, (i, c, s) in enumerate(zip(idx, chunks, shape, strict=False)):
                 lo, hi = i * c, min((i + 1) * c, s)
                 if d == 0:
                     lo2, hi2 = max(lo, a), min(hi, b)

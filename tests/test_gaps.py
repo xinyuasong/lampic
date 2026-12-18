@@ -80,7 +80,7 @@ def test_episode_gap(tmp_path):
 
 
 def _fake(ds, ends):
-    for e, end in zip(ds.episodes, ends):
+    for e, end in zip(ds.episodes, ends, strict=False):
         e.signals["observation.state"] = e.signals["observation.state"].copy()
         e.signals["observation.state"][-1] = end
     ctx = build_context(ds)

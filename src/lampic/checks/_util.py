@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 
 import numpy as np
@@ -15,7 +16,7 @@ def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     d = np.diff(m.astype(np.int8))
     starts = np.nonzero(d == 1)[0]
     ends = np.nonzero(d == -1)[0] - 1
-    return list(zip(starts.tolist(), ends.tolist()))
+    return list(zip(starts.tolist(), ends.tolist(), strict=False))
 
 
 def _corr(a: np.ndarray, b: np.ndarray) -> float:
@@ -90,10 +91,8 @@ def action_is_delta(ds) -> bool:
         return cached
     names = next((e.names.get("action") for e in ds.episodes if e.names.get("action")), []) or []
     if names and sum(bool(DELTA_NAME.search(n)) for n in names) >= len(names) / 2:
-        try:
+        with contextlib.suppress(AttributeError):
             ds._action_is_delta = True
-        except AttributeError:
-            pass
         return True
     pos, vel = [], []
     for e in ds.episodes:
@@ -107,10 +106,8 @@ def action_is_delta(ds) -> bool:
                 pos.append(cp)
                 vel.append(cv)
     out = bool(vel) and float(np.median(vel)) > 0.5 and float(np.median(vel)) > float(np.median(pos)) + 0.2
-    try:
+    with contextlib.suppress(AttributeError):
         ds._action_is_delta = out
-    except AttributeError:
-        pass
     return out
 
 
@@ -120,10 +117,8 @@ def gripper_like_channels(ds, feat: str = "observation.state") -> set[int]:
     cache = getattr(ds, "_gripper_like_channels", None)
     if cache is None:
         cache = {}
-        try:
+        with contextlib.suppress(AttributeError):
             ds._gripper_like_channels = cache
-        except AttributeError:
-            pass
     if feat in cache:
         return set(cache[feat])
     arrays = [e.signals[feat] for e in ds.episodes if feat in e.signals and len(e.signals[feat]) >= 4]

@@ -67,7 +67,7 @@ def _write_rlds(root, n_eps=4, T=60, flip_ep=None):
         json.dump({"name": "toy"}, f)
     rng = np.random.default_rng(0)
     recs = []
-    for e in range(n_eps):
+    for _e in range(n_eps):
         t = np.linspace(0, 2 * np.pi, T)
         S = np.stack([np.sin(t + k) for k in range(4)], 1) + rng.normal(0, 1e-3, (T, 4))
         A = np.roll(S, -1, 0)
@@ -231,7 +231,7 @@ def test_velocity_actions_are_not_a_key_swap():
 
 def test_binary_gripper_command_is_not_a_spike():
     eps = []
-    for e in range(5):
+    for _e in range(5):
         T = 300
         t = np.arange(T) / 30.0
         arm = np.stack([np.sin(t + k) for k in range(3)], 1)

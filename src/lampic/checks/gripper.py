@@ -137,7 +137,7 @@ def gripper_joints(ds: Dataset, names: list[str], explicit: list[str] | None = N
     for key, (dim, idx) in LAYOUTS.items():
         if key in rt and len(names) == dim:
             return idx
-    for key, (sd, si, ad, ai) in SPLIT_LAYOUTS.items():
+    for key, (sd, si, _ad, _ai) in SPLIT_LAYOUTS.items():
         if key in rt and len(names) == sd:
             return [si]
     inferred = sorted(j for j in gripper_like_channels(ds, "observation.state") if j < len(names))

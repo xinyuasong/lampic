@@ -119,7 +119,7 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
             for a, b in _runs(still):
                 a0 = max(a - 1, 0)   # frame a repeats frame a-1
                 L = b - a0 + 1
-                if L < min_run:
+                if min_run > L:
                     continue
                 why = "the robot is moving"
                 if mv[a0: b + 1].mean() < 0.5:

@@ -23,9 +23,9 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
         q01, q99 = st.get("q01"), st.get("q99")
         mn, mx, sd = st.get("min"), st.get("max"), st.get("std")
         for j in range(len(nm)):
-            def g(a):
+            def g(a, _j=j):
                 try:
-                    return float(np.asarray(a).reshape(-1)[j])
+                    return float(np.asarray(a).reshape(-1)[_j])
                 except (IndexError, TypeError, ValueError):
                     return None
             if (feat, j) in dead:

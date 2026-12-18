@@ -94,7 +94,7 @@ def _feature(b) -> tuple[str, object]:
             return "bytes", [bytes(v) for f2, _, v in _fields(lst) if f2 == 1]
         if fn == 2:
             parts = []
-            for f2, wt, v in _fields(lst):
+            for f2, _wt, v in _fields(lst):
                 if f2 == 1:
                     parts.append(np.frombuffer(bytes(v), dtype="<f4"))
             return "float", (np.concatenate(parts) if parts else np.zeros(0, np.float32))
@@ -157,7 +157,7 @@ def _walk_features(d: dict, prefix: str, out: dict[str, dict]) -> None:
         out[prefix] = {"kind": "tensor", "dtype": t.get("dtype", "float32"),
                        "shape": [int(x) if str(x).lstrip("-").isdigit() else -1 for x in dims]}
         return
-    for k, v in d.items():
+    for _k, v in d.items():
         if isinstance(v, dict):
             _walk_features(v, prefix, out)
 

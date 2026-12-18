@@ -2,12 +2,11 @@
 import os
 
 import pytest
+import synth
 
 from lampic.cli import main
 from lampic.loaders import load
 from lampic.setupcheck.check import check_openvla
-
-import synth
 
 TRANSFORMS = '''from typing import Any, Dict
 import tensorflow as tf
@@ -301,8 +300,9 @@ def test_match_keys_from_dataset_names():
 def test_cli_detects_repo_key_env_from_inside_checkout(tmp_path, monkeypatch):
     repo = fake_openvla(tmp_path / "openvla")
     monkeypatch.chdir(os.path.join(repo, "prismatic"))
-    from lampic.cli import _detect_setup
     import argparse
+
+    from lampic.cli import _detect_setup
 
     args = argparse.Namespace(repo=None, key=None, env=None, source="lerobot/LIBERO_10-Cosmos3", json=True)
     detected = []

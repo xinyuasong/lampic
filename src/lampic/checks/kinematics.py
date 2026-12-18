@@ -6,9 +6,17 @@ from __future__ import annotations
 import numpy as np
 
 from ..context import Context, is_gripper
-from ._util import DELTA_NAME, discrete_channel, gripper_like_channels, orientation_channels
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
-from ._util import _corr, _runs, action_is_delta, paired_spaces
+from ._util import (
+    DELTA_NAME,
+    _corr,
+    _runs,
+    action_is_delta,
+    discrete_channel,
+    gripper_like_channels,
+    orientation_channels,
+    paired_spaces,
+)
 
 
 def _zero_action_convention(ds: Dataset) -> tuple[bool, int, float]:

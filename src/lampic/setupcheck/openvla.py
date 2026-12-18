@@ -121,9 +121,9 @@ class OpenVLA:
         for node in ast.walk(cfg.tree):
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict) and any(
                     getattr(t, "id", "") == "OXE_DATASET_CONFIGS" for t in node.targets):
-                for k, v in zip(node.value.keys, node.value.values):
+                for k, v in zip(node.value.keys, node.value.values, strict=False):
                     if isinstance(k, ast.Constant) and k.value == key and isinstance(v, ast.Dict):
-                        for kk, vv in zip(v.keys, v.values):
+                        for kk, vv in zip(v.keys, v.values, strict=False):
                             if isinstance(kk, ast.Constant) and kk.value == "action_encoding":
                                 enc = getattr(vv, "attr", None)
         if enc is None:
@@ -147,7 +147,7 @@ class OpenVLA:
         if not init:
             return None
         names = [a.arg for a in init.args.args]
-        defaults = dict(zip(names[len(names) - len(init.args.defaults):], init.args.defaults))
+        defaults = dict(zip(names[len(names) - len(init.args.defaults):], init.args.defaults, strict=False))
         lo, hi = defaults.get("min_action"), defaults.get("max_action")
         if not isinstance(lo, ast.Constant) and isinstance(lo, ast.UnaryOp) and isinstance(lo.operand, ast.Constant):
             lo = ast.Constant(-lo.operand.value)
@@ -168,7 +168,7 @@ class OpenVLA:
         for node in ast.walk(self.transforms.tree):
             if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "OXE_STANDARDIZATION_TRANSFORMS"
                                                     for t in node.targets) and isinstance(node.value, ast.Dict):
-                for k, v in zip(node.value.keys, node.value.values):
+                for k, v in zip(node.value.keys, node.value.values, strict=False):
                     if isinstance(k, ast.Constant) and isinstance(v, ast.Name):
                         fn = self.transforms.funcs.get(v.id)
                         out[k.value] = Registry(k.value, v.id, self.rel(self.transforms.path), k.lineno,

@@ -181,7 +181,8 @@ def test_download_resumes_after_cut_connections(tmp_path, monkeypatch):
     try:
         dst = str(tmp_path / "m.onnx")
         net.download(url, dst, expect_size=len(payload))
-        assert hashlib.sha256(open(dst, "rb").read()).digest() == hashlib.sha256(payload).digest()
+        with open(dst, "rb") as _f:
+            assert hashlib.sha256(_f.read()).digest() == hashlib.sha256(payload).digest()
         assert net.download(url) == payload
     finally:
         srv.shutdown()

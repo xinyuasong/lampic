@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lampic"
-version = "0.5.3"
+version = "0.5.4"
 description = "Check robot training data before you train: is the gripper backwards for your OpenVLA code, and which episodes to keep out (LeRobot, MCAP, HDF5, RLDS, Zarr)"
 readme = "README.md"
 license = "MIT"
@@ -41,3 +41,12 @@ where = ["src"]
 
 [tool.ruff]
 line-length = 130
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["F", "E9", "B", "UP", "SIM", "I"]
+
+[tool.pytest.ini_options]
+markers = [
+  "slow: optional tests that require extra packages (e.g. lerobot) or take longer",
+]

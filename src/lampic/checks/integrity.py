@@ -9,8 +9,8 @@ import numpy as np
 
 from ..context import Context, is_gripper
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
+from ._util import _corr, _runs, _strip, action_is_delta, orientation_channels, paired_spaces
 from .gripper import gripper_joints
-from ._util import action_is_delta, _corr, _runs, _strip, orientation_channels, paired_spaces
 
 
 def check_schema(ds: Dataset, ctx: Context) -> list[Finding]:

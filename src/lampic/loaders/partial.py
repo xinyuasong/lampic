@@ -10,6 +10,7 @@ schema.missing_file instead of the download failing.
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import json
 import os
@@ -85,10 +86,7 @@ def _episode_files_indexed(repo_files: list[str], episodes, max_episodes) -> lis
     from .hdf5_loader import _natkey
 
     mcap = sorted(f for f in repo_files if f.lower().endswith(MCAP_EXT))
-    if mcap:
-        files = mcap
-    else:
-        files = sorted((f for f in repo_files if f.lower().endswith(HDF5_EXT)), key=_natkey)
+    files = mcap or sorted((f for f in repo_files if f.lower().endswith(HDF5_EXT)), key=_natkey)
     idx = _select(range(len(files)), episodes, max_episodes)
     return [(i, files[i]) for i in idx]
 
@@ -205,7 +203,7 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
                 raise FileNotFoundError(f"{repo_id} has no folder {sub!r}") from None
             if _rlds_dirs(under):
                 return hf_rlds_download(repo_id, under, local, revision, episodes, max_episodes, hint)
-            raise FileNotFoundError(f"no meta/info.json or RLDS .tfrecord shards in {repo_id}/{sub}")
+            raise FileNotFoundError(f"no meta/info.json or RLDS .tfrecord shards in {repo_id}/{sub}") from None
         repo_files = api.list_repo_files(repo_id, repo_type="dataset", revision=revision)
         if _rlds_dirs(repo_files) and not _episode_files(repo_files, episodes, max_episodes):
             return hf_rlds_download(repo_id, repo_files, local, revision, episodes, max_episodes, hint)
@@ -218,11 +216,11 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
             if subs:
                 raise FileNotFoundError(
                     f"{repo_id} holds {len(subs)} LeRobot datasets in subfolders, for example "
-                    f"{', '.join(subs[:5])}. Pass one as {repo_id}/SUBFOLDER, e.g. {repo_id}/{subs[0]}")
+                    f"{', '.join(subs[:5])}. Pass one as {repo_id}/SUBFOLDER, e.g. {repo_id}/{subs[0]}") from None
             # unknown layout: never pull a whole large repo just to find out
             raise FileNotFoundError(
                 f"{repo_id}: no LeRobot meta/info.json, MCAP or HDF5 episodes found among its {len(repo_files)} "
-                f"files. Download it yourself and point lampic at the folder")
+                f"files. Download it yourself and point lampic at the folder") from None
         # small sidecar files (metadata.yaml, README, json) help some loaders and cost nothing
         need += [f for f in repo_files if f.lower().endswith((".yaml", ".yml", ".json")) and "/" not in f.strip("/")]
         _fetch(repo_id, sorted(set(need)), local, revision)
@@ -256,12 +254,10 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
                     json.dump({"episodes_stats.jsonl": int(p.size)}, f)
     cut = len(sub) + 1 if sub else 0
     if v3:
-        try:
+        with contextlib.suppress(EntryNotFoundError):
             meta += [e.path for e in api.list_repo_tree(repo_id, path_in_repo=pre("meta/episodes"), recursive=True,
                                                         repo_type="dataset", revision=revision)
                      if getattr(e, "size", None) is not None and _meta_needed(e.path[cut:])]
-        except EntryNotFoundError:
-            pass
     _fetch(repo_id, meta, local, revision)
     if v3:
         need = _v3_files(root, info, episodes, max_episodes, video)
@@ -309,10 +305,8 @@ def _v3_chase_stale(api, repo_id, root, info, episodes, max_episodes, revision, 
         files = sorted(glob.glob(os.path.join(root, "data", "**", "*.parquet"), recursive=True))
         seen = set()
         for fp in files:
-            try:
+            with contextlib.suppress(Exception):
                 seen |= {int(e) for e in pq.read_table(fp, columns=["episode_index"]).column("episode_index").to_pylist()}
-            except Exception:
-                pass
         if not files or wanted <= seen:
             return
         # next file after the last one we have, in the same chunk, then the next chunk

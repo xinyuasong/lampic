@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import ast
 import operator
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
@@ -37,7 +38,7 @@ class Module:
     funcs: dict[str, ast.FunctionDef] = field(default_factory=dict)
 
     @classmethod
-    def parse(cls, path: str) -> "Module":
+    def parse(cls, path: str) -> Module:
         with open(path, encoding="utf-8") as f:
             src = f.read()
         tree = ast.parse(src, filename=path)
@@ -124,12 +125,12 @@ class Replayer:
         env: dict[str, Any] = dict(extra_env or {})
         params = [a.arg for a in fn.args.args]
         defaults = fn.args.defaults
-        for p, d in zip(params[len(params) - len(defaults):], defaults):
+        for p, d in zip(params[len(params) - len(defaults):], defaults, strict=False):
             env[p] = self.expr(m, d, env)
-        for p, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+        for p, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=False):
             if d is not None:
                 env[p.arg] = self.expr(m, d, env)
-        for p, v in zip(params, args):
+        for p, v in zip(params, args, strict=False):
             env[p] = v
         env.update(kwargs or {})
         try:
@@ -175,7 +176,7 @@ class Replayer:
         if isinstance(st, ast.If):
             self.block(m, st.body if self.expr(m, st.test, env) else st.orelse, env)
             return
-        if isinstance(st, ast.Assert) or isinstance(st, ast.Pass):
+        if isinstance(st, (ast.Assert, ast.Pass)):
             return
         raise Unsupported(type(st).__name__, m.path, st.lineno)
 
@@ -187,7 +188,7 @@ class Replayer:
             vals = list(value)
             if len(vals) != len(target.elts):
                 raise Unsupported("unpacking of a different length", m.path, target.lineno)
-            for t, v in zip(target.elts, vals):
+            for t, v in zip(target.elts, vals, strict=False):
                 self.assign(m, t, v, env)
             return
         if isinstance(target, ast.Subscript):
@@ -255,7 +256,7 @@ class Replayer:
         if isinstance(node, (ast.List, ast.Tuple)):
             return [self.expr(m, e, env) for e in node.elts]
         if isinstance(node, ast.Dict):
-            return {self.expr(m, k, env): self.expr(m, v, env) for k, v in zip(node.keys, node.values) if k is not None}
+            return {self.expr(m, k, env): self.expr(m, v, env) for k, v in zip(node.keys, node.values, strict=False) if k is not None}
         if isinstance(node, ast.IfExp):
             return self.expr(m, node.body, env) if self.expr(m, node.test, env) else self.expr(m, node.orelse, env)
         if isinstance(node, ast.Call):

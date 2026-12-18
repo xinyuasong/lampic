@@ -7,8 +7,8 @@ joint motion line up exactly unless we deliberately break them.
 from __future__ import annotations
 
 import json
-from fractions import Fraction
 import os
+from fractions import Fraction
 
 import av
 import cv2
