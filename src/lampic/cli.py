@@ -467,15 +467,20 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
         out.append(f"\n{'PASS' if s['passed'] else 'FAIL'}  {head}: " + ", ".join(parts))
 
     if q:
+        from .report.html_report import group_holds
+
+        by_ep = {i: eps.get(str(i), {}).get("findings", []) for i in q}
         out.append("\nKeep out of training")
-        for i in q[:_SHOW_EPISODES]:
-            fs = eps.get(str(i), {}).get("findings", [])
+        for heading, ids in group_holds(q, by_ep):
+            ids_sorted = sorted(ids)
+            out.append(f"  {heading}: {_ep_list(ids_sorted)}")
+            ex_i = ids_sorted[0]
+            fs = by_ep.get(ex_i, [])
             errs = [f for f in fs if f["severity"] == "error"] or fs
             more = f" (+{len(fs) - 1} more)" if len(fs) > 1 else ""
             msg = errs[0]["message"] if errs else "could not be read"
-            out.append(f"  ep {i:<5} " + _wrap(msg + more, width - 11, indent=" " * 11))
-        if len(q) > _SHOW_EPISODES:
-            out.append(f"  … and {len(q) - _SHOW_EPISODES} more, listed in the report")
+            prefix = f"    e.g. ep {ex_i}: " if len(ids_sorted) > 1 else f"    ep {ex_i}: "
+            out.append(prefix + _wrap(msg + more, width - len(prefix), indent=" " * len(prefix)))
 
     if w:
         groups: dict[str, list] = {}

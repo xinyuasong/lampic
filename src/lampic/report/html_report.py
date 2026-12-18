@@ -32,7 +32,7 @@ th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #f0f1f3;vertical-
 .thumbs figure{margin:0}.thumb-wrap{position:relative;display:inline-block;width:128px;height:96px}.thumbs img{width:128px;height:96px;border-radius:4px;border:1px solid #e5e7eb;display:block}.det-ov{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .thumbs figcaption{font-size:11px;color:#6b7280}.legend span{margin-right:10px;font-size:12px}
 details summary{cursor:pointer;color:#374151}svg text{font:10px sans-serif;fill:#6b7280}
-.toc a{margin-right:8px}
+.toc a{margin-right:8px}.hold-group{margin:22px 0 8px;padding-bottom:4px;border-bottom:1px solid #e5e7eb;font-size:15.5px}
 """
 
 
@@ -179,6 +179,64 @@ def _lag_chart(result: AuditResult) -> str:
     return "".join(out)
 
 
+
+
+_HOLD_HEADINGS = {
+    "idle.never_moved": "Robot never moved",
+    "idle.dead_episode": "Robot never moved",
+    "idle.mostly_still": "Robot never moved",
+    "video.scene_change": "Something moved while robot was still",
+    "video.black": "Broken or frozen camera video",
+    "video.frozen": "Broken or frozen camera video",
+    "video.corrupt": "Broken or frozen camera video",
+    "video.decode_error": "Broken or frozen camera video",
+    "video.eof": "Broken or frozen camera video",
+    "spikes.glitch": "Glitches and dropouts",
+    "spikes.zero_dropout": "Glitches and dropouts",
+    "spikes.zero_frame": "Glitches and dropouts",
+    "sign.inverted": "Inverted joint or gripper sign",
+    "gripper.polarity_flip": "Inverted joint or gripper sign",
+    "gripper.scale_mixed": "Mixed gripper scale",
+    "integrity.nan": "Data integrity error",
+    "integrity.inf": "Data integrity error",
+    "integrity.duplicate_t": "Data integrity error",
+    "integrity.non_monotonic_t": "Data integrity error",
+}
+
+_CHECK_LABELS = dict(CHECKS)
+
+
+def hold_heading(code: str, check: str = "") -> str:
+    if code in _HOLD_HEADINGS:
+        return _HOLD_HEADINGS[code]
+    if check in _CHECK_LABELS:
+        return _CHECK_LABELS[check]
+    return code or check or "Other issue"
+
+
+def group_holds(
+    quarantine_ids: list[int],
+    findings_by_ep: dict[int, list[dict | Finding]],
+) -> list[tuple[str, list[int]]]:
+    """Group quarantined episodes by their primary hold reason heading."""
+    groups: dict[str, list[int]] = {}
+    for ei in quarantine_ids:
+        fs = findings_by_ep.get(ei) or []
+        errs = [
+            f for f in fs
+            if (f["severity"] if isinstance(f, dict) else f.severity) == "error"
+        ] or fs
+        if errs:
+            f0 = errs[0]
+            code = f0["code"] if isinstance(f0, dict) else f0.code
+            chk = f0["check"] if isinstance(f0, dict) else f0.check
+            heading = hold_heading(str(code), str(chk))
+        else:
+            heading = "Could not be read"
+        groups.setdefault(heading, []).append(ei)
+    return sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[1][0]))
+
+
 def _finding_li(f: Finding) -> str:
     loc = []
     if f.frames is not None:
@@ -265,11 +323,23 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
     det_idx = _det_index(detections)
     cards = []
     shown = 0
-    for ei in q + w:
+    for heading, ep_ids in group_holds(q, per_ep):
         if shown >= MAX_CARDS:
             break
-        cards.append(_episode_card(result, ei, per_ep.get(ei, []), "quarantine" if ei in q else "warn", det_idx=det_idx))
-        shown += 1
+        ep_list = ", ".join(str(i) for i in sorted(ep_ids))
+        cards.append(f'<h3 class="hold-group">{_e(heading)}: {_e(ep_list)}</h3>')
+        for ei in sorted(ep_ids):
+            if shown >= MAX_CARDS:
+                break
+            cards.append(_episode_card(result, ei, per_ep.get(ei, []), "quarantine", det_idx=det_idx))
+            shown += 1
+    if w and shown < MAX_CARDS:
+        cards.append(f'<h3 class="hold-group">Worth a look: {", ".join(str(i) for i in sorted(w[:MAX_CARDS - shown]))}</h3>')
+        for ei in w:
+            if shown >= MAX_CARDS:
+                break
+            cards.append(_episode_card(result, ei, per_ep.get(ei, []), "warn", det_idx=det_idx))
+            shown += 1
     more = len(q) + len(w) - shown
     toc = " ".join(f'<a class="mono" href="#ep{i}">{i}</a>' for i in q[:400])
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">

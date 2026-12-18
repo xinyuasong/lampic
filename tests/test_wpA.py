@@ -113,3 +113,32 @@ def test_wpA2_detector_boxes_only_on_flagged_tracks() -> None:
     html = html_report.render(res, doc, detections=dets)
     labels = re.findall(r'data-track-label="([^"]+)"', html)
     assert labels == ["person"]
+
+
+def test_wpA3_grouped_holds_in_terminal_and_html() -> None:
+    """Episodes held for the same reason are grouped under one heading in terminal and autopsy.html."""
+    from lampic.cli import _summary_text
+    from lampic.config import Thresholds
+    from lampic.engine import AuditResult
+    from lampic.report import html_report, quarantine
+    from lampic.schema import ERROR, Finding
+
+    eps = [_make_ep(i, np.zeros((30, 2)), np.zeros((30, 2))) for i in (20, 37, 38, 39)]
+    ds = Dataset(root="mem", fmt="lerobot", version="3.0", fps=30.0, episodes=eps)
+    ctx = build_context(ds)
+    findings = [
+        Finding("idle", "idle.never_moved", ERROR, "robot is still for 100% of the episode", episode=37),
+        Finding("idle", "idle.never_moved", ERROR, "robot is still for 100% of the episode", episode=38),
+        Finding("idle", "idle.never_moved", ERROR, "robot is still for 100% of the episode", episode=39),
+        Finding("spikes", "spikes.glitch", ERROR, "observation.state 'joint_0' jumps for 1 frame", episode=20),
+    ]
+    res = AuditResult(dataset=ds, thresholds=Thresholds(), ctx=ctx, findings=findings, lag=[], videos={}, seconds=0.1)
+    doc = quarantine.build(res, "mem", "error")
+
+    term = _summary_text(doc, "a.html", "q.json")
+    assert "Robot never moved: 37, 38, 39" in term
+    assert "Glitches and dropouts: 20" in term
+
+    html = html_report.render(res, doc)
+    assert "Robot never moved: 37, 38, 39" in html
+    assert "Glitches and dropouts: 20" in html

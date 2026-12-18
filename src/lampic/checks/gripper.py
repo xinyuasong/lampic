@@ -293,7 +293,7 @@ def _overload(ds: Dataset, name: str, j: int, closing: int, spans: dict, gap_min
     hits.sort(key=lambda h: -h[1])
     worst = ", ".join(f"ep {k} {d:.1f} s at {100 * g:.0f}%" for k, d, g in hits[:5])
     return [Finding("gripper", "gripper.overload", WARN,
-                    f"gripper '{label_name}': in {len(hits)} of {n} episodes the command keeps squeezing past a gripper that "
+                    f"gripper '{name}': in {len(hits)} of {n} episodes the command keeps squeezing past a gripper that "
                     f"has stopped on something for {min_s:g} s or more (worst: {worst} of its range past the jaws; an "
                     f"ordinary teleop grasp sits around 15-25%). "
                     f"A policy copies that command and holds the servo at stall. Fix: clip the gripper action to the "
@@ -391,7 +391,7 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                                    f"Both state and command look flipped (different driver or merged dataset)",
                                    episode=v.episode, joint=name, value=float(v.closing)))
         if g["same_units"]:
-            out += _overload(ds, name, g["joint"], g["state_closing"], g["spans"], overload_gap, overload_s,
+            out += _overload(ds, label_name, g["joint"], g["state_closing"], g["spans"], overload_gap, overload_s,
                              g["action_joint"])
         if conv:
             lo, hi = g["lo"], g["hi"]

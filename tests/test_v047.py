@@ -31,8 +31,8 @@ def test_summary_names_the_reason_for_each_quarantined_episode():
     })
     out = _summary_text(doc, "r/autopsy.html", "r/quarantine.json")
     assert "FAIL  10 episodes checked in 1.5 s: 2 to keep out of training, 1 worth a look" in out
-    assert "ep 3     episode has 1 row" in out
-    assert "ep 7     robot is still for 100% of the episode (+1 more)" in out
+    assert "ep 3: episode has 1 row" in out
+    assert "ep 7: robot is still for 100% of the episode (+1 more)" in out
     assert "Robot not moving: 1 episode (8)" in out
     assert "r/autopsy.html" in out
 
@@ -72,5 +72,5 @@ def test_audit_terminal_lists_reasons_end_to_end(tmp_path):
     assert p.returncode in (0, 1), p.stderr
     assert "episodes checked in" in p.stdout
     if p.returncode == 1:
-        assert "Keep out of training\n  ep " in p.stdout
+        assert "Keep out of training\n  " in p.stdout
     assert "Why, with plots and frames:" in p.stdout
