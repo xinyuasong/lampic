@@ -83,12 +83,19 @@ BUILTINS: dict[str, Callable] = {
     "asarray": lambda x, *a, **k: np.asarray(x, dtype=np.float64),
     "array": lambda x, *a, **k: np.asarray(x, dtype=np.float64),
     "float32": np.float32,
+    "arcsin": np.arcsin,
+    "arctan2": np.arctan2,
+    "zeros_like": np.zeros_like,
+    "zeros": np.zeros,
+    "ones": np.ones,
+    "sqrt": np.sqrt,
+    "isfinite": np.isfinite,
 }
 
 _BIN = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
         ast.FloorDiv: operator.floordiv, ast.Pow: operator.pow}
 _CMP = {ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Lt: operator.lt, ast.LtE: operator.le,
-        ast.Eq: operator.eq, ast.NotEq: operator.ne}
+        ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
 
 
 class _Return(Exception):
@@ -112,18 +119,16 @@ class Replayer:
         return None
 
     # ---- statements
-    def call_function(self, name: str, args: list, kwargs: dict | None = None):
-        if name in self.natives:
-            return self.natives[name](*args, **(kwargs or {}))
-        hit = self.find(name)
-        if hit is None:
-            raise KeyError(name)
-        m, fn = hit
-        env: dict[str, Any] = {}
+    def _run_func(self, m: Module, fn: ast.FunctionDef, args: list, kwargs: dict | None = None,
+                  extra_env: dict[str, Any] | None = None):
+        env: dict[str, Any] = dict(extra_env or {})
         params = [a.arg for a in fn.args.args]
         defaults = fn.args.defaults
         for p, d in zip(params[len(params) - len(defaults):], defaults):
             env[p] = self.expr(m, d, env)
+        for p, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+            if d is not None:
+                env[p.arg] = self.expr(m, d, env)
         for p, v in zip(params, args):
             env[p] = v
         env.update(kwargs or {})
@@ -132,6 +137,15 @@ class Replayer:
         except _Return as r:
             return r.value
         return None
+
+    def call_function(self, name: str, args: list, kwargs: dict | None = None):
+        if name in self.natives:
+            return self.natives[name](*args, **(kwargs or {}))
+        hit = self.find(name)
+        if hit is None:
+            raise KeyError(name)
+        m, fn = hit
+        return self._run_func(m, fn, args, kwargs)
 
     def block(self, m: Module, body: list[ast.stmt], env: dict):
         for st in body:
@@ -145,11 +159,15 @@ class Replayer:
             for t in st.targets:
                 self.assign(m, t, v, env)
             return
+        if isinstance(st, ast.FunctionDef):
+            env[st.name] = (m, st)
+            return
         if isinstance(st, ast.AugAssign):
             cur = self.expr(m, st.target, env)
             op = _BIN.get(type(st.op))
             if op is None:
                 raise Unsupported(type(st.op).__name__, m.path, st.lineno)
+            self.steps.append(Step(m.path, st.lineno, m.src(st)))
             self.assign(m, st.target, op(cur, self.expr(m, st.value, env)), env)
             return
         if isinstance(st, ast.Return):
@@ -176,6 +194,7 @@ class Replayer:
             obj = self.expr(m, target.value, env)
             key = self.index(m, target.slice, env)
             if isinstance(obj, np.ndarray):
+                self.steps.append(Step(m.path, target.lineno, m.src(target)))
                 obj[key] = value
             else:
                 obj[key] = value
@@ -204,8 +223,12 @@ class Replayer:
             base = self.expr(m, node.value, env) if not (isinstance(node.value, ast.Name) and node.value.id not in env) else None
             if base is not None and hasattr(base, node.attr):
                 return getattr(base, node.attr)
-            if node.attr in ("float32", "float64", "int32", "int64", "bool"):
+            if node.attr in ("float32", "float64", "int32", "int64", "bool", "uint8"):
                 return node.attr
+            if node.attr == "True_":
+                return True
+            if node.attr == "False_":
+                return False
             raise Unsupported(f"attribute {ast.unparse(node)}", m.path, node.lineno)
         if isinstance(node, ast.Subscript):
             obj = self.expr(m, node.value, env)
@@ -231,10 +254,19 @@ class Replayer:
             return op(self.expr(m, node.left, env), self.expr(m, node.comparators[0], env))
         if isinstance(node, (ast.List, ast.Tuple)):
             return [self.expr(m, e, env) for e in node.elts]
+        if isinstance(node, ast.Dict):
+            return {self.expr(m, k, env): self.expr(m, v, env) for k, v in zip(node.keys, node.values) if k is not None}
+        if isinstance(node, ast.IfExp):
+            return self.expr(m, node.body, env) if self.expr(m, node.test, env) else self.expr(m, node.orelse, env)
         if isinstance(node, ast.Call):
             name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
             args = [self.expr(m, a, env) for a in node.args]
             kwargs = {k.arg: self.expr(m, k.value, env) for k in node.keywords if k.arg}
+            if isinstance(node.func, ast.Name) and node.func.id in env and isinstance(env[node.func.id], tuple):
+                nm, nfn = env[node.func.id]
+                if isinstance(nfn, ast.FunctionDef):
+                    self.steps.append(Step(m.path, node.lineno, m.src(node)))
+                    return self._run_func(nm, nfn, args, kwargs)
             if name in self.natives or (name and self.find(name)):
                 self.steps.append(Step(m.path, node.lineno, m.src(node)))
                 return self.call_function(name, args, kwargs)

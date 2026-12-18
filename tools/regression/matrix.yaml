@@ -646,3 +646,73 @@ rows:
     expected_contains: ["REPORT  2 datasets:"]
     expected_report_contains: ["Batch acceptance report", "2 datasets", "Cost estimate not computed", "lerobot/svla_so101_pickplace", "lerobot/svla_so100_stacking"]
     expected_report_not_contains: ["$"]
+
+  # WP2: OpenPI and GR00T setup-check adapters
+  - id: wp2-openpi-libero-ok
+    group: wp2
+    cwd: openpi
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--config", "pi0_libero"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+    expected_contains: ["src/openpi/training/config.py", "DeltaActions"]
+
+  - id: wp2-openpi-cosmos3-flip
+    group: wp2
+    cwd: openpi
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3", "--config", "pi0_libero"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+
+  - id: wp2-openpi-ipec-flip
+    group: wp2
+    cwd: openpi
+    stdin: none
+    command: ["setup-check", "IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot", "--config", "pi0_libero"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+
+  - id: wp2-openpi-aloha-sim
+    group: wp2
+    cwd: openpi
+    stdin: none
+    command: ["setup-check", "lerobot/aloha_sim_transfer_cube_human", "--config", "pi0_aloha_sim"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+    expected_contains: ["aloha_policy.AlohaInputs"]
+
+  - id: wp2-openpi-brk-flip
+    group: wp2
+    cwd: brk/openpi-flip
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--config", "pi0_libero"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_contains: ["src/openpi/policies/libero_policy.py:"]
+
+  - id: wp2-openpi-unreplayable
+    group: wp2
+    cwd: openpi
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--config", "debug"]
+    expected_exit: 2
+    expected_contains: ["src/openpi/training/config.py:"]
+
+  - id: wp2-groot-libero-ok
+    group: wp2
+    cwd: isaac-groot
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+    expected_contains: ["train side not checked", "libero_env.py"]
+
+  - id: wp2-groot-brk-flip
+    group: wp2
+    cwd: brk/groot-flip
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED at deploy"
+    expected_contains: ["gr00t/eval/sim/LIBERO/libero_env.py:185", "train side not checked"]

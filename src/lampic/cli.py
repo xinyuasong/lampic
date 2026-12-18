@@ -288,6 +288,110 @@ def _run_setup_check_cmd(args, log) -> int:
     except Exception:
         pass
 
+    if args.stack is None:
+        if getattr(args, "policy", None):
+            args.stack = "lerobot"
+        else:
+            from .setupcheck.detect import find_repo
+            from .setupcheck.groot import find_groot_repo
+            from .setupcheck.openpi import find_openpi_repo
+
+            probe = args.repo or os.getcwd()
+            if find_repo(probe):
+                args.stack = "openvla"
+            elif find_openpi_repo(probe):
+                args.stack = "openpi"
+            elif find_groot_repo(probe):
+                args.stack = "groot"
+            else:
+                args.stack = "openvla"
+
+    if args.stack == "openpi":
+        from .setupcheck.openpi import OpenPI, check_openpi, find_openpi_repo
+
+        args.no_video = True
+        args.full_video = False
+        if args.max_episodes is None and not args.episodes:
+            args.max_episodes = 20
+        detected: list[str] = []
+        try:
+            repo = args.repo or find_openpi_repo(os.getcwd())
+            if repo is None:
+                raise FileNotFoundError(
+                    "run this inside your OpenPI checkout (the folder with src/openpi/training/config.py), "
+                    "or pass --repo PATH"
+                )
+            if args.repo is None:
+                detected.append(f"detected   training code: {repo} (OpenPI)")
+            opi = OpenPI(repo)
+            cfg_name = args.config
+            if not cfg_name:
+                cfg_name, choices = opi.match_config(args.source)
+                if cfg_name is None:
+                    hint = f": one of {', '.join(choices[:8])}" if choices else ""
+                    raise ValueError(f"can't tell which OpenPI config {args.source} uses; pass --config{hint}")
+                detected.append(f"detected   OpenPI config: {cfg_name}")
+            opi.resolve_pipeline(cfg_name)
+            _check_hf_exists(args.source, args.revision)
+        except Exception as ex:
+            msg = ex.args[0] if isinstance(ex, KeyError) and ex.args else str(ex)
+            _err(f"lampic setup-check: {msg}")
+            return 2
+        if detected and not args.json:
+            print("\n".join(detected), flush=True)
+        try:
+            ds, _ = _load_source(args, log)
+            r = check_openpi(
+                ds,
+                repo,
+                cfg_name,
+                explicit_gripper=args.gripper,
+                closes_at=args.closes_at,
+                norm_stats_path=getattr(args, "norm_stats", None),
+                ask=_ask_closes if _interactive(args) else None,
+            )
+        except (FileNotFoundError, OSError, ValueError) as ex:
+            _err(f"lampic setup-check: {ex}")
+            return 2
+        return _emit_setup_result(r, args, detected)
+
+    if args.stack == "groot":
+        from .setupcheck.groot import GR00T, check_groot, find_groot_repo
+
+        args.no_video = True
+        args.full_video = False
+        if args.max_episodes is None and not args.episodes:
+            args.max_episodes = 20
+        detected = []
+        try:
+            repo = args.repo or find_groot_repo(os.getcwd())
+            if repo is None:
+                raise FileNotFoundError(
+                    "run this inside your Isaac-GR00T checkout (the folder with gr00t/), or pass --repo PATH"
+                )
+            if args.repo is None:
+                detected.append(f"detected   training code: {repo} (GR00T)")
+            GR00T(repo)
+            _check_hf_exists(args.source, args.revision)
+        except (FileNotFoundError, OSError, ValueError) as ex:
+            _err(f"lampic setup-check: {ex}")
+            return 2
+        if detected and not args.json:
+            print("\n".join(detected), flush=True)
+        try:
+            ds, _ = _load_source(args, log)
+            r = check_groot(
+                ds,
+                repo,
+                explicit_gripper=args.gripper,
+                closes_at=args.closes_at,
+                ask=_ask_closes if _interactive(args) else None,
+            )
+        except (FileNotFoundError, OSError, ValueError) as ex:
+            _err(f"lampic setup-check: {ex}")
+            return 2
+        return _emit_setup_result(r, args, detected)
+
     if args.stack == "lerobot":
         from .setupcheck.lerobot import check_lerobot, parse_rename_map
 
@@ -916,8 +1020,12 @@ def _main(argv: list[str] | None = None) -> int:
     sc = sub.add_parser("setup-check", help="will this recording train correctly with this exact training setup? "
                                             "Replays your training and eval code's gripper handling on the recording")
     sc.add_argument("source")
-    sc.add_argument("--stack", choices=["openvla", "lerobot"], default="openvla",
-                    help="training stack (openvla or lerobot)")
+    sc.add_argument("--stack", choices=["openvla", "openpi", "lerobot", "groot"], default=None,
+                    help="training stack (auto-detected from checkout if omitted)")
+    sc.add_argument("--config", metavar="NAME",
+                    help="OpenPI TrainConfig name (e.g. pi0_libero, pi0_aloha_sim)")
+    sc.add_argument("--norm-stats", metavar="FILE",
+                    help="OpenPI norm_stats.json to compare after replaying input transforms")
     sc.add_argument("--policy", help="LeRobot policy checkpoint (Hugging Face model id or local folder)")
     sc.add_argument("--rename-map", "--rename_map", dest="rename_map", metavar="JSON",
                     help="LeRobot observation rename map as JSON string or path to JSON file")

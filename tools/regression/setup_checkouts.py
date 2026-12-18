@@ -17,6 +17,8 @@ REPOS: dict[str, tuple[str, str]] = {
     "openvla": ("https://github.com/openvla/openvla.git", "c8f03f48af692657d3060c19588038c7220e9af9"),
     "openvla-oft": ("https://github.com/moojink/openvla-oft.git", "e4287e94541f459edc4feabc4e181f537cd569a8"),
     "openvla-mini": ("https://github.com/Stanford-ILIAD/openvla-mini.git", "0822b36227b5a771be4eb2680e34c559734c8fdc"),
+    "openpi": ("https://github.com/Physical-Intelligence/openpi.git", "215abfb217dbac7d5f1273282331b9b1866c0479"),
+    "isaac-groot": ("https://github.com/NVIDIA/Isaac-GR00T.git", "83485ee431d67abd90f3d7032e917df368bef05f"),
 }
 
 
@@ -173,6 +175,35 @@ def _build_variants(cache_dir: Path, rebuild: bool) -> None:
             raise RuntimeError(f"Expected registry tail not found in {tf_path}")
         text = text.replace(reg_entry, new_entry, 1)
         tf_path.write_text(text, encoding="utf-8")
+
+    # brk/openpi-flip: libero_policy.py flips gripper action column 6
+    openpi = cache_dir / "openpi"
+    brk_openpi_flip = brk_root / "openpi-flip"
+    if openpi.exists() and (rebuild or not brk_openpi_flip.exists()):
+        _copy_fresh(openpi, brk_openpi_flip)
+        _replace_once(
+            brk_openpi_flip / "src/openpi/policies/libero_policy.py",
+            '        if "actions" in data:\n'
+            '            inputs["actions"] = data["actions"]\n',
+            '        if "actions" in data:\n'
+            '            actions = np.asarray(data["actions"]).copy()\n'
+            '            actions[..., 6] *= -1\n'
+            '            inputs["actions"] = actions\n',
+        )
+
+    # brk/groot-flip: extra invert_gripper_action in gr00t/eval/sim/LIBERO/libero_env.py
+    groot = cache_dir / "isaac-groot"
+    brk_groot_flip = brk_root / "groot-flip"
+    if groot.exists() and (rebuild or not brk_groot_flip.exists()):
+        _copy_fresh(groot, brk_groot_flip)
+        _replace_once(
+            brk_groot_flip / "gr00t/eval/sim/LIBERO/libero_env.py",
+            "        action_vector = normalize_gripper_action(action_vector)\n"
+            "        action_vector = invert_gripper_action(action_vector)\n",
+            "        action_vector = normalize_gripper_action(action_vector)\n"
+            "        action_vector = invert_gripper_action(action_vector)\n"
+            "        action_vector = invert_gripper_action(action_vector)  # extra flip\n",
+        )
 
     # empty folder for "not inside a training repo" tests
     empty = cache_dir / "empty"
