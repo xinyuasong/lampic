@@ -204,7 +204,7 @@ def test_wpA5_single_report_layout_frames_and_cost_flags(tmp_path) -> None:
             frames=(10, 40),
             thumbs=[(15, b"fakejpegbytes")],
         ),
-        Finding("idle", "idle.still_start", WARN, "robot is still for the first 3.5 s", episode=4),
+        Finding("idle", "idle.leading", WARN, "robot and command still for the first 3.5 s (12% of the episode): trim it, or the policy learns to wait", episode=4, value=3.5),
         Finding("gripper", "gripper.range", WARN, "gripper spans 0..100", episode=None),
     ]
     res = AuditResult(dataset=ds, thresholds=Thresholds(), ctx=ctx, findings=findings, lag=[], videos={}, seconds=0.2)
@@ -221,7 +221,7 @@ def test_wpA5_single_report_layout_frames_and_cost_flags(tmp_path) -> None:
     txt = out_no_cost.read_text(encoding="utf-8")
     assert "Accept 5 of 6 episodes. Hold back 1." in txt
     assert "data:image/jpeg;base64," in txt
-    assert "Trim idle ends" in txt
+    assert "Trim idle ends (1)" in txt
     assert "3.5 s" in txt
     assert "Fix before training" in txt
     assert "Not checked" in txt
@@ -238,7 +238,28 @@ def test_wpA5_single_report_layout_frames_and_cost_flags(tmp_path) -> None:
     assert "$35.00" in txt2
     assert "--gpu-cost-per-hour=3.5" in txt2
     assert "--run-hours=10" in txt2
-    assert "estimates calculated directly from" in txt2
+    assert "estimates calculated only from" in txt2
+    assert "$35.00 a rerun" in txt2
+    assert "Proportional" not in txt2 and "Full rerun cost" not in txt2
+    # the verdict lead never opens with what was not checked
+    lead = re.search(r'<p class="lead">(.*?)</p>', txt2, re.DOTALL).group(1)
+    assert "Not checked" not in lead
+    # printing keeps the paper colour (no white page edges)
+    assert "background:#fff" not in txt2
+    assert "@page{size:A4;margin:0}" in txt2
+    # no --target: says so, and lists the gripper convention as not checked
+    assert "no model named (audit run without --target)" in txt2
+    assert "Gripper convention against your model" in txt2
+
+    # 3. --target recorded by the audit shows as "Checked against"
+    doc_t = quarantine.build(res, "demo/so100_stacking", "error", "openvla")
+    assert doc_t["target"]["key"] == "openvla"
+    (audit_dir / "quarantine.json").write_text(json.dumps(doc_t), encoding="utf-8")
+    out_t = tmp_path / "report_target.html"
+    assert cli_main(["report", str(audit_dir), "--out", str(out_t)]) == 0
+    txt3 = out_t.read_text(encoding="utf-8")
+    assert "OpenVLA / Open X-Embodiment RLDS conventions (gripper 0 to 1, bigger = open)" in txt3
+    assert "Gripper convention against your model" not in txt3
 
 
 def test_wpA5_batch_report_and_missing_dir_error(tmp_path) -> None:

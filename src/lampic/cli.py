@@ -422,7 +422,7 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
                 print(f"lampic: --detect failed: {type(e).__name__}: {e}", file=sys.stderr)
     qpath = os.path.join(args.out, "quarantine.json")
     hpath = os.path.join(args.out, "autopsy.html")
-    doc = quarantine.write(res, qpath, args.source, args.fail_on)
+    doc = quarantine.write(res, qpath, args.source, args.fail_on, getattr(args, "target", None))
     html_report.write(res, doc, hpath, detections=det_doc)
 
     s = doc["summary"]

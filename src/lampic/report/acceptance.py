@@ -169,16 +169,17 @@ footer{margin-top:40px;padding-top:14px;border-top:1px solid var(--line);font-si
 @media (max-width:520px){
   .figs,.two,.cost,.strip{grid-template-columns:1fr}
 }
+@page{size:A4;margin:0}
 @media print{
-  @page{size:A4;margin:12mm}
-  body{background:#fff;color:#141413}
+  html,body{background:#faf9f5!important;color:#141413;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  body{padding:12mm;-webkit-box-decoration-break:clone;box-decoration-break:clone}
   main{max-width:none;padding:0}
   section.verdict{-webkit-print-color-adjust:exact;print-color-adjust:exact}
   .held,.panel,.cost-card{break-inside:avoid}
 }
 """
 
-_TRIM_CODES = {"idle.still_start", "idle.still_tail", "idle.idle_stretch"}
+_TRIM_CODES = {"idle.leading", "idle.trailing"}  # the codes checks/stats.py writes
 _SCOPE_LIMITS = [
     "Task success quality (whether the robot actually finished the task)",
     "Operator yield or per-collector error rates",
@@ -307,16 +308,12 @@ def _render_cost_section(
         )
     run_cost = gpu_cost_per_hour * run_hours
     held_share_cost = run_cost * (held_eps / total_eps) if total_eps > 0 else 0.0
-    rerun_note = (
-        "Full rerun cost if dataset-level fixes or bad episodes force a retrain."
-        if (held_eps > 0 or fix_count > 0)
-        else "No episodes held back and no dataset-level errors; no rerun expected from data issues."
-    )
     return (
         "<h2>Training cost impact</h2>"
-        '<p class="sec-note">Cost figures below are estimates calculated directly from '
+        '<p class="sec-note">The dollar figures are estimates calculated only from '
         f"<code>--gpu-cost-per-hour={gpu_cost_per_hour:g}</code> and "
-        f"<code>--run-hours={run_hours:g}</code>.</p>"
+        f"<code>--run-hours={run_hours:g}</code>. No model was trained on this data, so this report "
+        "cannot say how much the held-back episodes would have hurt one.</p>"
         '<div class="cost">'
         '<div class="cost-card">'
         '<span class="tag">measured from audit</span>'
@@ -325,16 +322,27 @@ def _render_cost_section(
         "</div>"
         '<div class="cost-card">'
         '<span class="tag">estimate from flags</span>'
-        f"<b>{_e(_fmt_money(run_cost))}</b>"
-        f"<p>Estimated single training run ({_e(_fmt_money(gpu_cost_per_hour))}/hr × {run_hours:g} hr).</p>"
+        f"<b>{_e(_fmt_money(run_cost))} a rerun</b>"
+        f"<p>One training run ({_e(_fmt_money(gpu_cost_per_hour))}/hr × {run_hours:g} hr): what it costs "
+        "to train again if a data problem is found after training.</p>"
         "</div>"
         '<div class="cost-card">'
         '<span class="tag">estimate from flags</span>'
         f"<b>{_e(_fmt_money(held_share_cost))}</b>"
-        f"<p>Proportional compute spent on held-back episodes. {_e(rerun_note)}</p>"
+        f"<p>The share of one run spent on the held-back episodes ({held_pct} of the episodes × the run cost).</p>"
         "</div>"
         "</div>"
     )
+
+
+def _target_text(doc: dict[str, Any]) -> str:
+    t = doc.get("target")
+    if not t:
+        return "no model named (audit run without --target)"
+    if not t.get("label"):
+        return str(t.get("key"))
+    way = "bigger = open" if t.get("higher_is_open") else "bigger = closed"
+    return f"{t['label']} conventions (gripper {t['lo']:g} to {t['hi']:g}, {way})"
 
 
 def _render_dataset_sections(
@@ -386,7 +394,7 @@ def _render_dataset_sections(
         strip_html = (
             f'<div class="strip">{"".join(group_figs)}</div>'
             if group_figs
-            else '<p class="muted" style="margin:6px 0 0;font-size:13px">No camera frames recorded in autopsy.html.</p>'
+            else '<p class="muted" style="margin:6px 0 0;font-size:13px">No camera frames for these episodes in this audit (run the audit with --full-video to include every episode).</p>'
         )
         held_cards.append(
             '<div class="held">'
@@ -410,7 +418,8 @@ def _render_dataset_sections(
             code = str(f.get("code") or "")
             msg = str(f.get("message") or code)
             if code in _TRIM_CODES:
-                secs = _parse_seconds(msg) or 1.0
+                v = f.get("value")
+                secs = float(v) if isinstance(v, (int, float)) else (_parse_seconds(msg) or 1.0)
                 trim_items.append((ei, secs, msg))
             else:
                 other_warns.append(f"<li><strong>Ep {ei}:</strong> {_e(msg)}</li>")
@@ -465,6 +474,9 @@ def _render_dataset_sections(
             ran_items.append(f"<li><strong>{_e(lbl)}</strong> — {ce} held, {cw} warned, {df} dataset-level</li>")
 
     not_checked_lis = [f"<li><strong>{_e(lbl)}</strong> — not checked in this run</li>" for lbl in not_run]
+    if not doc.get("target"):
+        not_checked_lis.append("<li><strong>Gripper convention against your model</strong> — "
+                               "the audit was run without <code>--target</code></li>")
     not_checked_lis.extend(f"<li>{_e(item)}</li>" for item in _SCOPE_LIMITS)
 
     h = heading_level
@@ -531,8 +543,6 @@ def render_single(
         lead_parts.append("No episode-level errors found in the checks that ran.")
     if sec["fixes"]:
         lead_parts.append(f"{sec['fixes']} dataset-level {'item' if sec['fixes'] == 1 else 'items'} to fix before training.")
-    if sec["not_run"]:
-        lead_parts.append(f"Not checked: {', '.join(sec['not_run'])}.")
 
     cost_html = _render_cost_section(total, held, sec["trim_eps"], sec["fixes"], gpu_cost_per_hour, run_hours)
 
@@ -549,6 +559,7 @@ def render_single(
   <div><dt>Format &amp; rate</dt><dd>{_e(fmt)} · {_e(fps_str)}</dd></div>
   <div><dt>Robot</dt><dd>{_e(robot)}</dd></div>
   <div><dt>Episodes checked</dt><dd>{total}</dd></div>
+  <div><dt>Checked against</dt><dd>{_e(_target_text(doc))}</dd></div>
 </dl>
 <section class="verdict">
   <div class="kicker">Verdict</div>
@@ -627,6 +638,7 @@ def render_batch(
                 f'<h2 style="margin:0;border:0;padding:0">{_e(src)}</h2>'
                 f'<span class="badge {cls}">{sec["kept"]} accept · {sec["held"]} hold back</span>'
                 "</div>"
+                f'<p class="muted" style="margin:6px 0 0;font-size:13px">Checked against: {_e(_target_text(doc))}</p>'
                 f"{_render_batch_bar(doc)}"
                 f"{sec['body_html']}"
                 f"{sec['limits_html']}"
@@ -650,8 +662,6 @@ def render_batch(
     errs_n = int((summary.get("totals") or {}).get("errors") or 0)
     if errs_n:
         lead_parts.append(f"{errs_n} dataset(s) could not be read.")
-    if all_not_run:
-        lead_parts.append(f"Not checked: {', '.join(all_not_run)}.")
 
     cost_html = _render_cost_section(total_eps, total_held, total_trim, total_fixes, gpu_cost_per_hour, run_hours)
 

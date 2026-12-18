@@ -12,7 +12,7 @@ from ..engine import CHECKS, AuditResult
 from ..schema import ERROR, WARN
 
 
-def build(result: AuditResult, source: str, fail_on: str = ERROR) -> dict:
+def build(result: AuditResult, source: str, fail_on: str = ERROR, target: str | None = None) -> dict:
     ds = result.dataset
     q = set(result.quarantined)
     w = set(result.warned)
@@ -71,11 +71,23 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR) -> dict:
         "dataset_findings": [f.to_json() for f in result.findings if f.episode is None],
         "camera_lag": lag,
         "thresholds": asdict(result.thresholds),
+        "target": _target_doc(target),
     }
 
 
-def write(result: AuditResult, path: str, source: str, fail_on: str = ERROR) -> dict:
-    doc = build(result, source, fail_on)
+def _target_doc(target: str | None) -> dict | None:
+    """The model convention the gripper was checked against (--target), or None when none was named."""
+    if not target:
+        return None
+    from ..checks.gripper import CONVENTIONS
+    c = CONVENTIONS.get(target)
+    if c is None:
+        return {"key": target}
+    return {"key": target, "label": c.label, "lo": c.lo, "hi": c.hi, "higher_is_open": c.higher_is_open}
+
+
+def write(result: AuditResult, path: str, source: str, fail_on: str = ERROR, target: str | None = None) -> dict:
+    doc = build(result, source, fail_on, target)
     with open(path, "w") as f:
         json.dump(doc, f, indent=2)
     return doc
