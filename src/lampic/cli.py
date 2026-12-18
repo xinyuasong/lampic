@@ -259,6 +259,32 @@ def _emit_setup_result(r, args, detected: list[str]) -> int:
         verdict = next((ln for ln in reversed(r.lines) if ln.startswith("verdict")), None)
         if verdict:
             print("\n" + verdict[len("verdict"):].strip())
+        if r.status == "ok":
+            d = r.data or {}
+            if "taught_close" in d and "taught_open" in d:
+                from .setupcheck.check import _fmt
+
+                print(f"  taught     close={_fmt(d['taught_close'])}, open={_fmt(d['taught_open'])}")
+            if isinstance(d.get("frame_agreement"), dict) and d["frame_agreement"] and "robot_close" in d and "robot_open" in d:
+                from .setupcheck.check import _fmt
+
+                pcts = ", ".join(
+                    f"{100 * a:.0f}%" + (f" ({n})" if n != "model" else "")
+                    for n, a in d["frame_agreement"].items()
+                )
+                print(
+                    f"  robot      gets demonstrator's open/close on {pcts} of frames "
+                    f"(close={_fmt(d['robot_close'])}, open={_fmt(d['robot_open'])})"
+                )
+            elif "deploy_close" in d and "deploy_open" in d:
+                from .setupcheck.check import _fmt
+
+                print(f"  robot      close={_fmt(d['deploy_close'])}, open={_fmt(d['deploy_open'])}")
+            if "taught_close" in d and "taught_open" in d:
+                from .setupcheck.check import _fmt
+
+                lo_t, hi_t = sorted([float(d["taught_close"]), float(d["taught_open"])])
+                print(f"  range      {_fmt(lo_t)}..{_fmt(hi_t)}")
         if r.warnings:
             for w in r.warnings:
                 print(f"  {w}")
@@ -287,6 +313,22 @@ def _run_setup_check_cmd(args, log) -> int:
         hf_logging.set_verbosity_error()
     except Exception:
         pass
+
+    if getattr(args, "stock", None):
+        from .setupcheck.stock import ensure_stock_repo
+
+        try:
+            stock_path, stock_slug, stock_short, stock_stack = ensure_stock_repo(
+                args.stock, cache_dir=args.cache_dir
+            )
+        except (ValueError, RuntimeError, OSError) as ex:
+            _err(f"lampic setup-check: {ex}")
+            return 2
+        if not args.json:
+            print(f"using stock {stock_slug}@{stock_short} (unmodified)", flush=True)
+        args.repo = stock_path
+        if args.stack is None:
+            args.stack = stock_stack
 
     if args.stack is None:
         if getattr(args, "policy", None):
@@ -504,9 +546,22 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
         if not args.quiet and (done == total or done % 20 == 0):
             print(f"\r  video {done}/{total}", end="" if done < total else "\n", file=sys.stderr, flush=True)
 
+    def on_joints_done(partial_findings):
+        if args.quiet or args.json:
+            return
+        q_eps = sorted({f.episode for f in partial_findings if f.episode is not None and f.severity == "error"})
+        if q_eps:
+            head = ", ".join(str(i) for i in q_eps[:20])
+            more = f" (+{len(q_eps) - 20} more)" if len(q_eps) > 20 else ""
+            print(f"joints     {len(q_eps)} to keep out so far: {head}{more}", file=sys.stderr, flush=True)
+        else:
+            print("joints     0 to keep out so far", file=sys.stderr, flush=True)
+        print("checking cameras...", file=sys.stderr, flush=True)
+
     res = run_audit(ds, th, workers=args.workers, video=not args.no_video,
                     all_loaded=(eps is None and args.max_episodes is None), progress=progress,
                     video_episodes=None if args.full_video else args.video_episodes,
+                    on_joints_done=on_joints_done,
                     **_check_args(args))
     os.makedirs(args.out, exist_ok=True)
     dpath = None
@@ -1034,6 +1089,8 @@ def _main(argv: list[str] | None = None) -> int:
     sc.add_argument("--eval-dataset", metavar="ID",
                     help="LeRobot eval dataset (HF id or local folder) whose tasks to check against training tasks")
     sc.add_argument("--repo", help="your checkout of the training code (default: the one you are in)")
+    sc.add_argument("--stock", choices=["openvla", "openvla-oft", "openvla-mini", "openpi", "isaac-groot"],
+                    help="shallow-clone the pinned upstream commit into the cache and check against it (unmodified)")
     sc.add_argument("--key", help="the dataset key your training config uses, e.g. libero_10_no_noops "
                                   "(default: read from the dataset name)")
     sc.add_argument("--env", choices=["libero"], help="also check the eval script for this env (what the robot gets)")

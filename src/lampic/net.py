@@ -14,6 +14,7 @@ import http.client
 import io
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -71,7 +72,7 @@ def download(url: str, dst: str | None = None, expect_size: int | None = None, m
             saved_meta = json.loads(open(meta_path, encoding="utf-8").read())
         except Exception:
             saved_meta = {}
-    stalls, last_err = 0, None
+    stalls, last_err, warned_429 = 0, None, False
     while stalls < max_stalls:
         have = (os.path.getsize(part) if os.path.isfile(part) else 0) if part else buf.tell()
         hdr: dict[str, str] = {}
@@ -85,7 +86,16 @@ def download(url: str, dst: str | None = None, expect_size: int | None = None, m
             with _open(url, hdr) as (code, h, chunks):
                 if code == 416 and have:  # nothing left to send: complete
                     break
-                if code == 429 or code >= 500:
+                if code == 429:
+                    if not warned_429:
+                        print(
+                            "Hugging Face is rate-limiting this machine: run `hf auth login` for faster downloads",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        warned_429 = True
+                    raise ConnectionError("HTTP 429")
+                if code >= 500:
                     raise ConnectionError(f"HTTP {code}")
                 if code >= 400:
                     raise HTTPStatusError(url, code)

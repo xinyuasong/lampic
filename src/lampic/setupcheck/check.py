@@ -8,6 +8,7 @@ Two questions are answered separately:
   2. Does a demonstrator's "close" come back out as the robot's "close"? (matters always)"""
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass, field
 
@@ -45,9 +46,12 @@ def open_openvla(repo: str, key: str, env: str | None = None) -> OpenVLA:
         raise NotADirectoryError(f"--repo is not a folder: {repo}")
     ov = OpenVLA(repo, env)
     if key not in ov.registry():
-        near = sorted(k for k in ov.registry() if key.split("_")[0] in k)[:6]
+        all_keys = sorted(ov.registry())
+        close = difflib.get_close_matches(key, all_keys, n=5, cutoff=0.4)
+        prefix = [k for k in all_keys if key.split("_")[0] in k and k not in close]
+        near = (close + prefix)[:6]
         raise KeyError(f"dataset key {key!r} is not in OXE_STANDARDIZATION_TRANSFORMS "
-                       f"({ov.rel(ov.transforms.path)})" + (f"; similar keys: {', '.join(near)}" if near else ""))
+                       f"({ov.rel(ov.transforms.path)})" + (f"; did you mean: {', '.join(near)}?" if near else ""))
     return ov
 
 

@@ -342,6 +342,7 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
             shown += 1
     more = len(q) + len(w) - shown
     toc = " ".join(f'<a class="mono" href="#ep{i}">{i}</a>' for i in q[:400])
+    checks_plain_footer = ", ".join(_e(label) for _, label in CHECKS)
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Episode Autopsy · {_e(doc['source'])}</title>
 <style>{CSS}</style></head><body><main>
@@ -360,8 +361,11 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
 {'<p class="toc">Quarantined: ' + toc + '</p>' if toc else '<p class=muted>No quarantined episodes.</p>'}
 {''.join(cards)}
 {f'<p class=muted>{more} more flagged episodes are listed in quarantine.json.</p>' if more > 0 else ''}
-<p class="muted" style="margin-top:30px">Quarantine = at least one error-level finding. Lag is estimated by cross-correlating
+<div class="muted" style="margin-top:30px">
+<p>Quarantine = at least one error-level finding. Lag is estimated by cross-correlating
 optical-flow magnitude with joint speed; treat values with low match r as rough. Thresholds are in quarantine.json.</p>
+<p>Checks in lampic: {checks_plain_footer}.</p>
+</div>
 </main></body></html>"""
 
 

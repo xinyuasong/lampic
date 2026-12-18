@@ -716,3 +716,30 @@ rows:
     expected_exit: 1
     expected_verdict_prefix: "GRIPPER FLIPPED at deploy"
     expected_contains: ["gr00t/eval/sim/LIBERO/libero_env.py:185", "train side not checked"]
+
+  # WP3: first-run UX
+  - id: wp3-key-did-you-mean
+    group: wp3
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero10"]
+    expected_exit: 2
+    expected_contains: ["did you mean:", "libero_10_no_noops"]
+
+  - id: wp3-stock-openvla-cosmos3
+    group: wp3
+    cwd: empty
+    stdin: none
+    command: ["setup-check", "lerobot/LIBERO_10-Cosmos3", "--stock", "openvla"]
+    expected_exit: 1
+    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_contains: ["using stock openvla/openvla@c8f03f4 (unmodified)"]
+
+  - id: wp3-ok-checked-numbers
+    group: wp3
+    cwd: openvla
+    stdin: none
+    command: ["setup-check", "physical-intelligence/libero", "--key", "libero_10_no_noops"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+    expected_contains: ["taught     close=", "robot      gets demonstrator's open/close on", "range      "]

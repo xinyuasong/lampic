@@ -43,6 +43,16 @@ CHECKS = [
     ("split", "Train/validation split risks"),
 ]
 
+CHECK_LABELS: dict[str, str] = dict(CHECKS)
+
+
+def check_plain_name(code_or_check: str) -> str:
+    """Map a check key or finding code (e.g. 'idle.leading') to its plain-English check name."""
+    key = code_or_check.split(".", 1)[0]
+    if key in CHECK_LABELS:
+        return CHECK_LABELS[key]
+    raise KeyError(f"unknown check family {key!r} (from {code_or_check!r})")
+
 
 @dataclass
 class AuditResult:
@@ -171,7 +181,8 @@ def _drop_misshapen(ds: Dataset) -> tuple[Dataset, list[Finding]]:
 def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = None,
               video: bool = True, all_loaded: bool = True, progress=None,
               target: str | None = None, grippers: list[str] | None = None,
-              norm_stats: dict | None = None, video_episodes: int | None = None) -> AuditResult:
+              norm_stats: dict | None = None, video_episodes: int | None = None,
+              on_joints_done=None) -> AuditResult:
     th = th or Thresholds()
     t0 = time.time()
     full = ds
@@ -240,6 +251,8 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                 exp = ep.length if ds.fmt in ("lerobot", "hdf5") else None
                 jobs.append((ep.index, ref, ep.fps, exp, th))
     if jobs:
+        if on_joints_done is not None:
+            on_joints_done(list(findings))
         workers = workers or max(1, min(os.cpu_count() or 1, 8))
         done = 0
         def _run_serial():
