@@ -11,6 +11,7 @@ import html as html_lib
 import json
 import os
 import struct
+import time
 from pathlib import Path
 from typing import Any
 
@@ -282,15 +283,19 @@ def _resolve_lerobot_run(run: dict[str, Any], base_dir: Path) -> dict[str, Any]:
         sha = "local"
         ckpt_src = f"{policy_id}/config.json"
     else:
-        try:
-            from huggingface_hub import HfApi
+        sha, ckpt_src = "not available (not tried)", f"{policy_id}/config.json"
+        for attempt in range(3):  # model_info can fail on a busy or rate-limited Hub: retry before giving up
+            try:
+                from huggingface_hub import HfApi
 
-            info = HfApi().model_info(policy_id, revision=pol_rev)
-            sha = str(info.sha or "unknown")
-            ckpt_src = f"HF model_info + {policy_id}/config.json"
-        except Exception as ex:
-            sha = f"not available ({type(ex).__name__})"
-            ckpt_src = f"{policy_id}/config.json"
+                info = HfApi().model_info(policy_id, revision=pol_rev)
+                sha = str(info.sha or "unknown")
+                ckpt_src = f"HF model_info + {policy_id}/config.json"
+                break
+            except Exception as ex:
+                sha = f"not available ({type(ex).__name__})"
+                if attempt < 2:
+                    time.sleep(1.0 + attempt)
 
     dataset_id = run.get("dataset") or policy.train_dataset_id
     if dataset_id:
@@ -510,16 +515,27 @@ def _compare_lerobot(good: dict[str, Any], bad: dict[str, Any]) -> list[dict[str
 
     # 1. Checkpoint
     g_ck, b_ck = good["checkpoint"], bad["checkpoint"]
-    g_ck_txt = f"{g_ck['policy']} @ {g_ck['sha'][:10]} ({g_ck['policy_type']})"
-    b_ck_txt = f"{b_ck['policy']} @ {b_ck['sha'][:10]} ({b_ck['policy_type']})"
-    ck_same = (g_ck["policy"], g_ck["sha"], g_ck["policy_type"]) == (b_ck["policy"], b_ck["sha"], b_ck["policy_type"])
+    def _ck_txt(ck: dict[str, Any]) -> str:
+        sha = ck["sha"] if str(ck["sha"]).startswith("not available") else ck["sha"][:10]
+        return f"{ck['policy']} @ {sha} ({ck['policy_type']})"
+
+    g_ck_txt, b_ck_txt = _ck_txt(g_ck), _ck_txt(b_ck)
+    same_id = (g_ck["policy"], g_ck["policy_type"]) == (b_ck["policy"], b_ck["policy_type"])
+    sha_unread = any(str(ck["sha"]).startswith("not available") for ck in (g_ck, b_ck))
+    if not same_id:
+        ck_status = "differs"
+    elif sha_unread:  # same checkpoint id, but its revision could not be read on one side: never guess
+        ck_status = "not available"
+    else:
+        ck_status = "same" if g_ck["sha"] == b_ck["sha"] else "differs"
     rows.append({
         "setting": "Checkpoint",
         "good": g_ck_txt,
         "bad": b_ck_txt,
-        "status": "same" if ck_same else "differs",
+        "status": ck_status,
         "source": g_ck["source"] if g_ck["source"] == b_ck["source"] else f"Good: {g_ck['source']}; Bad: {b_ck['source']}",
-        "to_test": None if ck_same else f"Point the bad run at {g_ck['policy']} (revision {g_ck['sha'][:10]}).",
+        "to_test": (f"Point the bad run at {g_ck['policy']} (revision {g_ck['sha'][:10]})."
+                    if ck_status == "differs" else None),
     })
 
     # 2. Camera mapping

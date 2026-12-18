@@ -162,6 +162,32 @@ lampic setup-check lerobot/robocasa_target_human_unified --stack lerobot \
 
 The verdict names only what it checked: without a prompt it says the task text was not checked.
 
+## What changed between a good run and a bad one (`lampic diff-runs`)
+
+When a policy that worked suddenly does worse, put the two setups side by side. Each run is a small
+JSON file saying what that run used:
+
+```json
+{"name": "docs config", "stack": "lerobot", "policy": "lerobot/smolvla_robocasa",
+ "dataset": "lerobot/robocasa_target_human_unified",
+ "rename_map": {"observation.images.robot0_agentview_left": "observation.images.camera1",
+                "observation.images.robot0_eye_in_hand": "observation.images.camera2",
+                "observation.images.robot0_agentview_right": "observation.images.camera3"},
+ "eval_prompt": "open the right drawer"}
+```
+
+```bash
+lampic diff-runs good.json bad.json --out diff-report/
+```
+
+It reads both setups (checkpoint and its revision, which camera feeds which input, the task text,
+the pre/post-processing steps, normalization stats, the training dataset; for `"stack": "openvla"`,
+`repo`/`key`/`env` and the replayed transform) and writes `diff-report/report.html`: one file with
+no outside links, so you can send it to someone. Every setting that differs comes first, with
+the camera frames of both runs side by side and a one-change rerun to try. Settings it could not
+read are listed as not compared. It never calls a difference the cause: rerun with that one
+setting changed back to confirm. Exit codes: `0` nothing differs, `1` something differs, `2` could not compare.
+
 ## Every check, in plain words
 
 **Against your training code** (`lampic setup-check`: OpenVLA, OpenVLA-OFT, openvla-mini)

@@ -261,3 +261,20 @@ def test_wpD_cli_missing_policy_exit_2(tmp_path: Path, capsys: pytest.CaptureFix
     err = capsys.readouterr().err
     assert "lampic diff-runs:" in err
     assert "no_such_policy" in err
+
+
+def test_wpD_unreadable_revision_is_not_a_difference(tmp_path: Path) -> None:
+    """A checkpoint revision that could not be read on one side must say 'not available', never 'differs'."""
+    from lampic.diff_runs import _compare_lerobot, _resolve_lerobot_run
+
+    pol = _make_lerobot_policy(tmp_path / "pol")
+    ds = _make_lerobot_dataset(tmp_path / "ds")
+    run = {"name": "r", "stack": "lerobot", "policy": str(pol), "dataset": str(ds), "eval_prompt": "OpenDrawer"}
+    good = _resolve_lerobot_run(dict(run), tmp_path)
+    bad = _resolve_lerobot_run(dict(run), tmp_path)
+    good["checkpoint"]["sha"] = "not available (HfHubHTTPError)"
+    bad["checkpoint"]["sha"] = "f7af588d11aaaaaaaaaa"
+    rows = {r["setting"]: r for r in _compare_lerobot(good, bad)}
+    assert rows["Checkpoint"]["status"] == "not available"
+    assert rows["Checkpoint"]["to_test"] is None
+    assert "not available (HfHubHTTPError)" in rows["Checkpoint"]["good"]
