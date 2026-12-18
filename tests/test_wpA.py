@@ -66,6 +66,7 @@ def test_wpA1_real_arm_joint_still_flags_spikes_step() -> None:
 def test_wpA2_detector_boxes_only_on_flagged_tracks() -> None:
     """HTML report draws --detect boxes only for tracks with flagged=True."""
     import re
+
     from lampic.config import Thresholds
     from lampic.engine import AuditResult
     from lampic.report import html_report, quarantine
@@ -147,6 +148,7 @@ def test_wpA3_grouped_holds_in_terminal_and_html() -> None:
 def test_wpA4_batch_audit_reports_and_worst_exit(tmp_path) -> None:
     """lampic audit A B --out batch/ writes per-dataset reports + summary.html/json and returns worst exit code."""
     import json
+
     from lampic.cli import main as cli_main
     from tests import synth
 
@@ -175,3 +177,91 @@ def test_wpA4_batch_audit_reports_and_worst_exit(tmp_path) -> None:
     s2 = json.loads((out2 / "summary.json").read_text(encoding="utf-8"))
     assert s2["exit_code"] == 2
     assert s2["totals"]["errors"] == 1
+
+
+def test_wpA5_single_report_layout_frames_and_cost_flags(tmp_path) -> None:
+    """lampic report writes buyer-facing HTML with verdict, hold cards+frames, trim, not-checked, and flag-only cost."""
+    import json
+    import re
+
+    from lampic.cli import main as cli_main
+    from lampic.config import Thresholds
+    from lampic.engine import AuditResult
+    from lampic.report import html_report, quarantine
+    from lampic.schema import ERROR, WARN, Finding
+
+    eps = [_make_ep(i, np.zeros((60, 2)), np.zeros((60, 2))) for i in range(6)]
+    ds = Dataset(root="mem", fmt="lerobot", version="3.0", fps=30.0, robot_type="so100", episodes=eps)
+    ctx = build_context(ds)
+    findings = [
+        Finding(
+            "video",
+            "video.scene_change",
+            ERROR,
+            "something moved in the camera while the robot was still",
+            episode=2,
+            camera="observation.images.top",
+            frames=(10, 40),
+            thumbs=[(15, b"fakejpegbytes")],
+        ),
+        Finding("idle", "idle.still_start", WARN, "robot is still for the first 3.5 s", episode=4),
+        Finding("gripper", "gripper.range", WARN, "gripper spans 0..100", episode=None),
+    ]
+    res = AuditResult(dataset=ds, thresholds=Thresholds(), ctx=ctx, findings=findings, lag=[], videos={}, seconds=0.2)
+    doc = quarantine.build(res, "demo/so100_stacking", "error")
+    audit_dir = tmp_path / "audit_out"
+    audit_dir.mkdir()
+    (audit_dir / "quarantine.json").write_text(json.dumps(doc), encoding="utf-8")
+    html_report.write(res, doc, str(audit_dir / "autopsy.html"))
+
+    # 1. Without cost flags: no hand-written dollar estimates
+    out_no_cost = tmp_path / "report_no_cost.html"
+    rc = cli_main(["report", str(audit_dir), "--out", str(out_no_cost)])
+    assert rc == 0
+    txt = out_no_cost.read_text(encoding="utf-8")
+    assert "Accept 5 of 6 episodes. Hold back 1." in txt
+    assert "data:image/jpeg;base64," in txt
+    assert "Trim idle ends" in txt
+    assert "3.5 s" in txt
+    assert "Fix before training" in txt
+    assert "Not checked" in txt
+    assert "Cost estimate not computed" in txt
+    assert "$" not in txt
+    for attr in re.findall(r'(?:src|href)\s*=\s*["\']([^"\']*)["\']', txt, re.IGNORECASE):
+        assert "http" not in attr.lower()
+
+    # 2. With --gpu-cost-per-hour and --run-hours: computed from flags & labelled as estimate
+    out_cost = tmp_path / "report_cost.html"
+    rc2 = cli_main(["report", str(audit_dir), "--out", str(out_cost), "--gpu-cost-per-hour", "3.5", "--run-hours", "10"])
+    assert rc2 == 0
+    txt2 = out_cost.read_text(encoding="utf-8")
+    assert "$35.00" in txt2
+    assert "--gpu-cost-per-hour=3.5" in txt2
+    assert "--run-hours=10" in txt2
+    assert "estimates calculated directly from" in txt2
+
+
+def test_wpA5_batch_report_and_missing_dir_error(tmp_path) -> None:
+    """lampic report on a batch folder (with summary.json) writes one combined report covering every dataset."""
+    from lampic.cli import main as cli_main
+    from tests import synth
+
+    ds_a = synth.write_v21(str(tmp_path / "ds_a"), n_episodes=3, seed=11, n_frames=120)
+    ds_b = synth.write_v21(str(tmp_path / "ds_b"), n_episodes=4, seed=12, n_frames=120)
+    batch_dir = tmp_path / "batch_out"
+    cli_main(["audit", ds_a, ds_b, "--no-video", "--out", str(batch_dir)])
+
+    out_html = tmp_path / "batch_report.html"
+    rc = cli_main(["report", str(batch_dir), "--out", str(out_html), "--gpu-cost-per-hour", "4", "--run-hours", "5"])
+    assert rc == 0
+    txt = out_html.read_text(encoding="utf-8")
+    assert "Batch acceptance report" in txt
+    assert "2 datasets" in txt
+    assert "ds_a" in txt and "ds_b" in txt
+    assert "$20.00" in txt
+
+    # Missing or empty folder returns exit 2
+    empty = tmp_path / "empty_dir"
+    empty.mkdir()
+    assert cli_main(["report", str(empty), "--out", str(tmp_path / "x.html")]) == 2
+    assert cli_main(["report", str(tmp_path / "nonexistent"), "--out", str(tmp_path / "y.html")]) == 2

@@ -13,6 +13,8 @@
 
     lampic diff-runs GOOD.json BAD.json [--out diff-report/]
 
+    lampic report AUDIT_OUT_DIR --out report.html [--gpu-cost-per-hour RATE] [--run-hours HOURS]
+
 Exit codes: 0 = gate passed / export succeeded, 1 = gate failed (quarantined episodes or
 dataset errors), 2 = could not read or write the input.
 """
@@ -801,6 +803,30 @@ def _run_diff_runs_cmd(args, log) -> int:
     return rc
 
 
+def _run_report_cmd(args, log) -> int:
+    from .report.acceptance import generate_report
+
+    try:
+        meta = generate_report(
+            args.audit_out_dir,
+            args.out,
+            gpu_cost_per_hour=args.gpu_cost_per_hour,
+            run_hours=args.run_hours,
+        )
+    except Exception as e:
+        if os.environ.get("LAMPIC_DEBUG"):
+            traceback.print_exc()
+        _err(f"lampic report: {e}")
+        return 2
+    if not args.quiet:
+        if meta["mode"] == "batch":
+            print(f"REPORT  {meta['datasets']} datasets: {meta['kept']} accept, {meta['held']} hold back")
+        else:
+            print(f"REPORT  {meta['source']}: {meta['kept']} accept, {meta['held']} hold back")
+        print(f"  wrote {os.path.normpath(args.out)}")
+    return 0
+
+
 EXTRA_FOR = {"cv2": "video", "av": "video", "h5py": "hdf5", "mcap": "mcap", "mcap_ros2": "mcap",
              "rich": "live", "numcodecs": "zarr"}
 
@@ -925,6 +951,15 @@ def _main(argv: list[str] | None = None) -> int:
     dr.add_argument("--json", action="store_true", help="print diff.json to stdout instead of the summary")
     dr.add_argument("--quiet", action="store_true")
 
+    rp = sub.add_parser("report", help="write a buyer-facing acceptance report HTML from an audit output folder")
+    rp.add_argument("audit_out_dir", help="folder produced by `lampic audit` (single dataset or batch)")
+    rp.add_argument("--out", default="report.html", help="output HTML file path (default: report.html)")
+    rp.add_argument("--gpu-cost-per-hour", type=float, default=None, metavar="USD",
+                    help="GPU cost per hour (used with --run-hours to estimate rerun cost)")
+    rp.add_argument("--run-hours", type=float, default=None, metavar="HOURS",
+                    help="training run duration in hours (used with --gpu-cost-per-hour to estimate rerun cost)")
+    rp.add_argument("--quiet", action="store_true")
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if not raw_argv:
         print(START_HERE)
@@ -946,6 +981,8 @@ def _main(argv: list[str] | None = None) -> int:
         return _run_batch_audit_cmd(args, log)
     if args.cmd == "diff-runs":
         return _run_diff_runs_cmd(args, log)
+    if args.cmd == "report":
+        return _run_report_cmd(args, log)
     if args.cmd == "setup-check":
         for k in ("state_topic", "action_topic", "fps"):
             setattr(args, k, None)

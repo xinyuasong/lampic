@@ -173,18 +173,40 @@ def _eval_row(
         return "FAIL", -1, f"missing checkout dir: {cwd}", 0.0, [f"missing cwd {cwd}"]
 
     runs_dir = str(MATRIX_PATH.parent / "runs")
-    expanded = [str(arg).replace("{runs}", runs_dir) for arg in row["command"]]
-    cmd = [sys.executable, "-m", "lampic", *expanded]
-    is_audit = bool(expanded and expanded[0] == "audit")
-    is_diff = bool(expanded and expanded[0] == "diff-runs")
+    is_report = bool(row["command"] and str(row["command"][0]) == "report")
+    is_audit = bool(row["command"] and str(row["command"][0]) == "audit")
+    is_diff = bool(row["command"] and str(row["command"][0]) == "diff-runs")
     env = os.environ.copy()
     if offline:
         env["HF_HUB_OFFLINE"] = "1"
 
-    tmp_ctx = tempfile.TemporaryDirectory(prefix="lampic-reg-") if (is_audit or is_diff) else None
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="lampic-reg-") if (is_audit or is_diff or is_report) else None
     out_dir = Path(tmp_ctx.name) if tmp_ctx else None
+    audit_dir = (out_dir / "audit_in") if (is_report and out_dir is not None) else None
+    report_out = (out_dir / "report.html") if (is_report and out_dir is not None) else None
+
+    if is_report and row.get("pre_command") and audit_dir is not None:
+        pre_exp = [
+            str(arg).replace("{runs}", runs_dir).replace("{audit_out}", str(audit_dir))
+            for arg in row["pre_command"]
+        ]
+        pre_cmd = [sys.executable, "-m", "lampic", *pre_exp]
+        if "--out" not in pre_cmd:
+            pre_cmd.extend(["--out", str(audit_dir)])
+        _run_plain(pre_cmd, cwd, env, timeout)
+
+    expanded = [
+        str(arg)
+        .replace("{runs}", runs_dir)
+        .replace("{audit_out}", str(audit_dir or ""))
+        .replace("{out}", str(report_out or out_dir or ""))
+        for arg in row["command"]
+    ]
+    cmd = [sys.executable, "-m", "lampic", *expanded]
     if (is_audit or is_diff) and out_dir is not None and "--out" not in cmd:
         cmd.extend(["--out", str(out_dir)])
+    if is_report and report_out is not None and "--out" not in cmd:
+        cmd.extend(["--out", str(report_out)])
 
     try:
         stdin_spec = str(row.get("stdin", "none"))
@@ -258,6 +280,21 @@ def _eval_row(
                 for attr in re.findall(r'(?:src|href)\s*=\s*["\']([^"\']*)["\']', html_txt, re.IGNORECASE):
                     if "http" in attr.lower():
                         reasons.append(f"network URL in HTML src/href: {attr}")
+
+        if is_report and report_out is not None and rc == 0:
+            if not report_out.is_file():
+                reasons.append("report did not write report.html")
+            else:
+                html_txt = report_out.read_text(encoding="utf-8")
+                for needle in row.get("expected_report_contains", []) or []:
+                    if needle not in html_txt:
+                        reasons.append(f"missing report HTML substring {needle!r}")
+                for needle in row.get("expected_report_not_contains", []) or []:
+                    if needle in html_txt:
+                        reasons.append(f"unexpected report HTML substring {needle!r}")
+                for attr in re.findall(r'(?:src|href)\s*=\s*["\']([^"\']*)["\']', html_txt, re.IGNORECASE):
+                    if "http" in attr.lower():
+                        reasons.append(f"network URL in report HTML src/href: {attr}")
 
         if reasons:
             if row.get("known_unreproduced"):
