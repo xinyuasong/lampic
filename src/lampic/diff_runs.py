@@ -888,6 +888,8 @@ def _compare_training_eval(
             return f"{int(bs)} (effective batch: {int(bs)}x{int(gpus)} = {eff})"
         return str(bs)
 
+    g_bs_txt = _fmt_bs(g_bs, g_gpu, isinstance(g_tc, dict))
+    b_bs_txt = _fmt_bs(b_bs, b_gpu, isinstance(b_tc, dict))
     if not both_tc:
         bs_status = "not compared"
         bs_test = None
@@ -895,14 +897,22 @@ def _compare_training_eval(
         g_eff = int(g_bs) * int(g_gpu) if isinstance(g_bs, (int, float)) and isinstance(g_gpu, (int, float)) else None
         b_eff = int(b_bs) * int(b_gpu) if isinstance(b_bs, (int, float)) and isinstance(b_gpu, (int, float)) else None
         eff_diff = g_eff is not None and b_eff is not None and g_eff != b_eff
+        same_eff = g_eff is not None and b_eff is not None and g_eff == b_eff and g_bs != b_bs
         bs_same = (g_bs == b_bs) and not eff_diff
         bs_status = "same" if bs_same else "differs"
-        bs_test = None if bs_same else f"rerun the bad setup with batch_size {g_bs}"
+        if same_eff:
+            b_bs_txt = f"{b_bs_txt} — same effective batch ({g_eff})"
+            bs_test = (
+                f"rerun the bad setup with batch_size {g_bs} "
+                f"(same effective batch ({g_eff}): {int(g_bs)}x{int(g_gpu)} vs {int(b_bs)}x{int(b_gpu)})"
+            )
+        else:
+            bs_test = None if bs_same else f"rerun the bad setup with batch_size {g_bs}"
     bs_src = "train_config.json: batch_size" + ("; stated in run file (gpus)" if (g_gpu is not None or b_gpu is not None) else "")
     rows.append({
         "setting": "Batch size",
-        "good": _fmt_bs(g_bs, g_gpu, isinstance(g_tc, dict)),
-        "bad": _fmt_bs(b_bs, b_gpu, isinstance(b_tc, dict)),
+        "good": g_bs_txt,
+        "bad": b_bs_txt,
         "status": bs_status,
         "source": bs_src,
         "to_test": bs_test,

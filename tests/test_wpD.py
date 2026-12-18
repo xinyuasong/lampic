@@ -345,7 +345,9 @@ def test_wpD2_training_eval_settings_and_bookkeeping(tmp_path: Path) -> None:
     by_name = {r["setting"]: r for r in doc["rows"]}
     assert "32x2 = 64" in by_name["Batch size"]["good"]
     assert "64x1 = 64" in by_name["Batch size"]["bad"]
+    assert "same effective batch (64)" in by_name["Batch size"]["bad"]
     assert "batch_size 32" in (by_name["Batch size"]["to_test"] or "")
+    assert "same effective batch (64)" in (by_name["Batch size"]["to_test"] or "")
     bk_keys = {b["setting"] for b in doc["bookkeeping_differences"]}
     assert {"output_dir", "dataset.root", "wandb.project"} <= bk_keys
     html, _ = _assert_clean_report(out)

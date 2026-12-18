@@ -582,7 +582,7 @@ rows:
     stdin: none
     command: ["diff-runs", "{runs}/wpD2_case2_good.json", "{runs}/wpD2_case2_bad.json"]
     expected_exit: 1
-    expected_contains: ["4 settings differ", "Image size", "Batch size", "GPU count", "Training steps", "batch_size 32"]
+    expected_contains: ["4 settings differ", "Image size", "Batch size", "GPU count", "Training steps", "batch_size 32", "same effective batch (64)"]
 
   - id: wpD2-eval-harness-one-side
     group: wpD2
