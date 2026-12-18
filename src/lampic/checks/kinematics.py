@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..context import Context, is_gripper
+from ..context import RATE_LIKE, Context, is_gripper
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
 from ._util import (
     DELTA_NAME,
@@ -38,6 +38,29 @@ def _zero_action_convention(ds: Dataset) -> tuple[bool, int, float]:
     return (n_eps >= 3 and n_hit >= 0.5 * n_eps and share >= 0.01), n_hit, share
 
 
+def _moving_step_p99(ds: Dataset, ctx: Context, moving: float = 0.3, min_frames: int = 200) -> dict[str, np.ndarray]:
+    """Per feature and joint: the 99th percentile of |frame-to-frame change| over the frames where the
+    robot moves. Only when there are enough moving frames, and only matters when the robot is still
+    for much of the time (else it is about the same as the all-frames p99)."""
+    out: dict[str, np.ndarray] = {}
+    for feat in ("observation.state", "action"):
+        parts = []
+        for ep in ds.episodes:
+            X = ep.signals.get(feat)
+            m = ctx.motion.get(ep.index)
+            if X is None or m is None or len(X) < 4 or len(m) != len(X):
+                continue
+            mv = (m[1:] > moving) | (m[:-1] > moving)
+            if mv.any():
+                parts.append(np.abs(np.diff(X, axis=0))[mv])
+        if parts:
+            D = np.concatenate(parts)
+            if len(D) >= min_frames:
+                with np.errstate(all="ignore"):
+                    out[feat] = np.nan_to_num(np.nanpercentile(D, 99, axis=0))
+    return out
+
+
 def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
     noop, n_noop, noop_share = _zero_action_convention(ds)
@@ -47,6 +70,7 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                            f"command, not dropped messages. Some recipes drop these frames before training "
                            f"(OpenVLA's no_noops) so the policy doesn't learn to stand still", value=noop_share))
     inferred_grip = {f: gripper_like_channels(ds, f) for f in ("observation.state", "action")}
+    moving_p99 = _moving_step_p99(ds, ctx)
     for ep in ds.episodes:
         for feat in ("observation.state", "action"):
             X = ep.signals.get(feat)
@@ -71,11 +95,16 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                                        f"{feat}: every joint reads exactly 0.0 for {b - a + 1} frame(s) between normal readings (dropped message)",
                                        episode=ep.index, frames=(a, b)))
             orient = orientation_channels(X, nm)
+            mp99 = moving_p99.get(feat)
             for j in range(min(X.shape[1], len(sc))):
                 x = X[:, j]
                 s = sc[j]
                 if s.range <= 1e-9 or j in orient or discrete_channel(x):
                     continue
+                # a normal step is judged while the robot moves: a robot that waits between moves
+                # (a policy thinking, an operator pausing) would otherwise make every move look like a spike
+                p99 = max(s.dabs_p99, float(mp99[j])) if mp99 is not None and j < len(mp99) else s.dabs_p99
+                rate_like = bool(RATE_LIKE.search(str(nm[j]))) if j < len(nm) else False
                 d = np.diff(x)
                 # one or two encoder ticks on a joint that is otherwise still is sensor noise,
                 # not a glitch: never call a jump smaller than a few quantisation steps a spike
@@ -83,12 +112,12 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 tick = float(nz.min()) if len(nz) else 0.0
                 grip = is_gripper(nm[j]) or (j in inferred_grip.get(feat, ()))
                 # grippers snap open/shut in a frame or two by design (often binary commands)
-                thr = max(6.0 * s.dabs_p99, (0.25 if grip else 0.08) * s.range, 3.0 * tick)
+                thr = max(6.0 * p99, (0.25 if grip else 0.08) * s.range, 3.0 * tick)
                 big = np.nonzero(np.abs(d) > thr)[0]
                 reported = set()
                 # short runs of exactly 0.0 between readings that are clearly away from zero
                 # (and on the same side of it): a dropped encoder read written as 0.0
-                away = max(3.0 * s.dabs_p99, 0.05 * s.range)
+                away = max(3.0 * p99, 0.05 * s.range)
                 for a, b in _runs(x == 0.0):
                     if b - a + 1 > 3 or a == 0 or b == len(x) - 1:
                         continue
@@ -107,15 +136,15 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                             break
                         if np.abs(d[i + k]) > thr and np.sign(d[i + k]) != np.sign(d[i]):
                             before, after = x[i], x[i + k + 1]
-                            if abs(after - before) < 0.25 * min(abs(d[i]), abs(d[i + k])) + (k + 1) * s.dabs_p99:
+                            if abs(after - before) < 0.25 * min(abs(d[i]), abs(d[i + k])) + (k + 1) * p99:
                                 peak = x[i + 1: i + k + 1]
                                 zero = bool(np.all(peak == 0.0))
                                 code = "spikes.zero_dropout" if zero else "spikes.glitch"
                                 what = "drops to exactly 0.0" if zero else f"jumps by {d[i]:+.3g}"
                                 out.append(Finding("spikes", code, ERROR,
                                                    f"{feat} '{nm[j]}' {what} for {k} frame(s) and returns "
-                                                   + (f"({abs(d[i]) / s.dabs_p99:.0f}x its normal p99 step)"
-                                                      if s.dabs_p99 > 0.01 * s.range else
+                                                   + (f"({abs(d[i]) / p99:.0f}x its normal p99 step while moving)"
+                                                      if p99 > 0.01 * s.range else
                                                       f"({abs(d[i]) / s.range * 100:.0f}% of its range; it is usually still)"),
                                                    episode=ep.index, frames=(int(i + 1), int(i + k)), joint=nm[j],
                                                    value=float(d[i])))
@@ -124,7 +153,9 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                     else:
                         pass
                 # sustained step discontinuities (no return): teleports or wrap-arounds
-                steps = [] if grip else [i for i in big if i not in reported and abs(d[i]) > max(10 * s.dabs_p99, 0.3 * s.range)]
+                # torque, velocity and current jump when a move starts or something is touched: that is
+                # physics, not a teleport
+                steps = [] if (grip or rate_like) else [i for i in big if i not in reported and abs(d[i]) > max(10 * p99, 0.3 * s.range)]
                 if steps:
                     i = steps[0]
                     wrap = abs(abs(d[i]) - 2 * np.pi) < 0.3 or abs(abs(d[i]) - 360) < 15

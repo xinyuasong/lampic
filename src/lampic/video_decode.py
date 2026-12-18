@@ -244,6 +244,40 @@ def frame_signals(dec: Decoded):
     return luma, lstd, diff, flow, cells, coh
 
 
+def frame_extras(dec: Decoded, px_level: int = 12, jump: float = 15.0, max_run: int = 5,
+                 ratio: float = 0.3):
+    """Per frame: share of pixels whose gray level changed by more than px_level since the previous
+    frame (a cleaner 'did something move' signal than the mean difference: lighting noise stays under
+    the level). Also the torn-frame bursts: 1 to max_run frames where the whole picture jumps away
+    (mean difference over `jump`) and then comes straight back to the frame before the jump. Motion
+    does not snap back; a torn, shifted or corrupted frame (repeated by the recorder) does.
+    Returns (px, [(first_frame, n_frames), ...])."""
+    n = len(dec.gray)
+    px = np.zeros(n, dtype=np.float32)
+    diff = np.zeros(n, dtype=np.float32)
+    for i in range(1, n):
+        d = cv2.absdiff(dec.gray[i], dec.gray[i - 1])
+        px[i] = float((d > px_level).mean())
+        diff[i] = float(d.mean())
+    # judge jumps on brightness-normalised pictures, so flicker and exposure steps are not "torn"
+    norm = [_norm_light(g) for g in dec.gray]
+    ndiff = np.zeros(n, dtype=np.float32)
+    for i in range(1, n):
+        ndiff[i] = float(cv2.absdiff(norm[i], norm[i - 1]).mean())
+    torn: list[tuple[int, int]] = []
+    k = 1
+    while k < n:
+        if diff[k] > jump and ndiff[k] > jump:
+            back = next((j for j in range(k + 1, min(k + max_run + 1, n))
+                         if cv2.absdiff(norm[j], norm[k - 1]).mean() < ratio * ndiff[k]), None)
+            if back is not None:
+                torn.append((k, back - k))
+                k = back + 1
+                continue
+        k += 1
+    return px, torn
+
+
 def jpeg(rgb: np.ndarray, quality: int = 80) -> bytes:
     ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, quality])
     return buf.tobytes() if ok else b""

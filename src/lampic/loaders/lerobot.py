@@ -584,11 +584,18 @@ def _check_video_segments(eps: list[Episode], fps: float, ds_findings: list[Find
                 continue
             span = v.to_ts - v.from_ts
             if v.from_ts < -tol or abs(span - n / fps) > tol:
+                short = n / fps - span
+                if v.from_ts >= -tol and short > 0:
+                    # the segment is as long as the frames that were written: the recorder lost frames
+                    # (the metadata is right, the video is short), so later frames play early
+                    why = (f"about {short * fps:.0f} frames were lost while recording, so the picture runs ahead "
+                           f"of the joints by up to {short:.1f} s (decode the video to see where)")
+                else:
+                    why = f"the metadata points at the wrong part of {os.path.basename(v.path)}"
                 ds_findings.append(Finding(
                     "schema", "schema.video_span", ERROR,
                     f"camera {v.key}: episode {ep.index} has {n} rows ({n / fps:.2f} s) but its video segment is "
-                    f"{v.from_ts:.3f}..{v.to_ts:.3f} s ({span:.2f} s): the metadata points at the wrong part of "
-                    f"{os.path.basename(v.path)}", episode=ep.index, camera=v.key))
+                    f"{v.from_ts:.3f}..{v.to_ts:.3f} s ({span:.2f} s): {why}", episode=ep.index, camera=v.key))
             by_file.setdefault((v.key, v.path), []).append((v.from_ts, v.to_ts, ep.index))
     for (key, path), segs in by_file.items():
         segs.sort()

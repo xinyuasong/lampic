@@ -12,7 +12,7 @@ import re
 import numpy as np
 
 from ..config import Thresholds
-from ..context import Context
+from ..context import Context, position_columns
 from ..schema import ERROR, WARN, Dataset, Finding, VideoFeatures
 from ._util import _runs
 
@@ -48,6 +48,69 @@ def _robot_frame(ep_t: np.ndarray, vt: np.ndarray) -> np.ndarray:
     return np.where(use_prev, prev, idx)
 
 
+def _clock(sec: float) -> str:
+    sec = max(0.0, sec)
+    return f"{int(sec // 60)}:{int(sec % 60):02d}"
+
+
+def movement_starts(ep, ctx: Context, pause_s: float = 1.0, level: float = 0.5) -> list[int]:
+    """Rows where the arm starts moving after at least pause_s of standing still: any position joint
+    steps by more than `level` times its usual moving step. Velocity/torque columns are left out."""
+    if ep.state is None or "observation.state" not in ctx.scales or len(ep.state) < 3:
+        return []
+    sc = ctx.scales["observation.state"]
+    w = min(ep.state.shape[1], len(sc))
+    pm = position_columns(ep.names.get("observation.state"), w)
+    step = np.array([max(sc[j].step, 1e-9) for j in range(w)])
+    dd = np.abs(np.diff(ep.state[:, :w], axis=0)) / step
+    mv = np.r_[False, np.nan_to_num(dd[:, pm], nan=0.0).max(axis=1) > level] if pm.any() else np.zeros(len(ep.state), bool)
+    gap = max(1, int(round(pause_s * ep.fps)))
+    return [i for i in range(gap, len(mv)) if mv[i] and not mv[i - gap:i].any()]
+
+
+def locate_slip(starts: list[int], px: np.ndarray, miss: int, fps: float) -> dict | None:
+    """Where did a camera lose its frames? At each movement start, find when the picture starts
+    changing; the offset (video frame - data row) is steady latency before the loss and drops by
+    `miss` after it. Returns the rows between which it drops, or None when the movement starts do not
+    show one clear step of that size (too few starts, too noisy, or the loss is spread out)."""
+    if miss < 8 or len(starts) < 6:
+        return None  # a step of a few frames is inside the onset jitter: can't be told from latency
+    w = max(int(2.5 * fps), miss + int(fps))
+    pts: list[tuple[int, int]] = []
+    for j0 in starts:
+        a, b = j0 - w, j0 + w
+        if a < 0 or b > len(px):
+            continue
+        pre = px[max(0, a - int(3 * fps)): a]
+        if len(pre) < fps:
+            continue
+        thr = max(3 * float(np.percentile(pre, 99)), 0.004)
+        seg = px[a:b]
+        hit = [h for h in np.nonzero(seg > thr)[0] if (seg[h:h + 6] > thr).sum() >= 3]
+        if hit:
+            pts.append((j0, a + int(hit[0]) - j0))
+    if len(pts) < 6:
+        return None
+    rows = np.array([p[0] for p in pts])
+    off = np.array([p[1] for p in pts], dtype=float)
+    tol = max(3.0, 0.2 * miss)
+    best = None
+    for k in range(3, len(pts) - 2):
+        B, A = off[:k], off[k:]
+        mb, ma = float(np.median(B)), float(np.median(A))
+        if abs((mb - ma) - miss) > max(tol, 0.25 * miss):
+            continue
+        ib, ia = np.abs(B - mb) <= tol, np.abs(A - ma) <= tol
+        if ib.sum() < 3 or ia.sum() < 3 or ib.mean() < 0.6 or ia.mean() < 0.6:
+            continue
+        score = int(ib.sum() + ia.sum())
+        if best is None or score > best[0]:
+            last_ok = int(rows[:k][ib][-1])
+            first_bad = int(rows[k:][ia][0])
+            best = (score, dict(last_ok=last_ok, first_bad=first_bad, before=mb, after=ma, starts=len(pts)))
+    return best[1] if best else None
+
+
 def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
                 th: Thresholds, sees_motion: dict[str, bool]) -> list[Finding]:
     out: list[Finding] = []
@@ -55,8 +118,21 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
     for ei, vfs in videos.items():
         ep = eps[ei]
         motion = ctx.motion.get(ei, np.zeros(ep.length))
+        starts = movement_starts(ep, ctx) if any(v.expected and v.expected > len(v.t) for v in vfs) else None
         for vf in vfs:
             cam = vf.camera
+            if vf.torn:
+                k = len(vf.torn)
+                k0, L0 = vf.torn[0]
+                nfr = sum(L for _, L in vf.torn)
+                out.append(Finding("video", "video.torn_frames", WARN,
+                                   f"{cam}: {k} time{'s' if k > 1 else ''} the whole picture jumps away for "
+                                   f"{'one frame' if max(L for _, L in vf.torn) == 1 else '1 to ' + str(max(L for _, L in vf.torn)) + ' frames'}"
+                                   f" and comes straight back ({nfr} frames in all: "
+                                   f"torn, shifted or corrupted), first at {_clock(vf.t[k0])} "
+                                   f"(frames {', '.join(str(a) for a, _ in vf.torn[:5])}{', ...' if k > 5 else ''})",
+                                   episode=ei, camera=cam, frames=(k0, k0 + L0 - 1), value=float(nfr),
+                                   thumbs=_thumbs(vf, [k0 - 1, k0, k0 + L0])))
             for err in vf.errors:
                 out.append(Finding("video", "video.decode_error", ERROR, f"{cam}: {err}", episode=ei, camera=cam))
             n = len(vf.t)
@@ -67,8 +143,37 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
             # frame count vs joint rows
             if vf.expected:
                 miss = vf.expected - n
-                if miss > 0:
-                    sev = ERROR if miss >= max(3, 0.02 * vf.expected) else WARN
+                gaps_in_t = n > 2 and bool(np.any(np.diff(vf.t) > th.video_gap_periods / max(ep.fps, 1e-9)))
+                if miss > 0 and not gaps_in_t:
+                    # frames are missing but the timestamps run on without a gap: the recorder dropped
+                    # them and kept counting, so every frame after the loss plays early
+                    lag_s = miss / ep.fps
+                    slip = None
+                    if vf.changed_px is not None and starts is not None:
+                        slip = locate_slip(starts, vf.changed_px, miss, ep.fps)
+                    head = (f"{cam}: {miss} frame{'s' if miss != 1 else ''} lost while recording ({n} video frames for "
+                            f"{vf.expected} data rows)")
+                    if miss < 3:
+                        msg = (f"{head}: under 0.1 s of drift, but the last {miss} row{'s have' if miss != 1 else ' has'} "
+                               f"no picture, and LeRobot's loader stops with FrameTimestampError if training samples "
+                               f"{'one of them' if miss != 1 else 'it'}. Cut the last {miss} row{'s' if miss != 1 else ''}")
+                        rng = None
+                    elif slip:
+                        a, b = ep.t[slip["last_ok"]] - ep.t[0], ep.t[slip["first_bad"]] - ep.t[0]
+                        msg = (f"{head}. Up to {_clock(a)} the picture matches the joints; by {_clock(b)} it runs "
+                               f"{lag_s:.1f} s ahead of them and stays ahead to the end (found from "
+                               f"{slip['starts']} movement starts). Keep only the part before {_clock(a)}, or drop "
+                               f"the episode")
+                        rng = (int(slip["last_ok"]), int(vf.expected - 1))
+                    else:
+                        msg = (f"{head}: after the loss the picture runs ahead of the joints, by {lag_s:.1f} s at "
+                               f"the end. Where the frames were lost can't be told from this episode (too few clear "
+                               f"movement starts)")
+                        rng = None
+                    out.append(Finding("video", "video.missing_frames", ERROR if miss >= 3 else WARN, msg,
+                                       episode=ei, camera=cam, frames=rng, value=float(miss)))
+                elif miss > 0:
+                    sev = ERROR if miss >= 3 else WARN
                     out.append(Finding("video", "video.missing_frames", sev,
                                        f"{cam}: {n} video frames for {vf.expected} data rows ({miss} missing): frames and joints misalign",
                                        episode=ei, camera=cam, value=float(miss)))
@@ -163,12 +268,24 @@ def local_flow(cells: np.ndarray) -> np.ndarray:
     return cells.max(axis=1) - np.median(cells, axis=1)
 
 
-def scene_change_segments(ep, motion: np.ndarray, vf: VideoFeatures, th: Thresholds, thr: float):
+def arm_still(motion: np.ndarray, peak: np.ndarray | None, th: Thresholds) -> np.ndarray:
+    """Per joint row: the arm as a whole is still AND no single joint is clearly moving."""
+    st = motion <= th.moving
+    if peak is not None and len(peak) == len(motion):
+        st &= peak <= 2 * th.moving
+    return st
+
+
+def scene_change_segments(ep, motion: np.ndarray, vf: VideoFeatures, th: Thresholds, thr: float,
+                          motion_peak: np.ndarray | None = None):
     """Runs of video frames where the arm is still (with half a second of margin) but part of the
-    picture moves: [(first_frame, last_frame, peak_flow)], plus the strict-still mask."""
+    picture moves: [(first_frame, last_frame, peak_flow)], plus the strict-still mask. Frames lost
+    while recording shift the picture against the joints by up to that many frames, so the margin
+    grows by that much."""
     cam_fps, _ = _cam_rate(vf, ep.fps)
     rf = _robot_frame(ep.t, vf.t)
-    still = _hold(motion[rf] <= th.moving, int(round(0.5 * cam_fps)))
+    lost = max(0, (vf.expected or 0) - len(vf.t))
+    still = _hold(arm_still(motion, motion_peak, th)[rf], int(round(0.5 * cam_fps)) + lost)
     still[0] = False
     peak = local_flow(vf.flow_cells)
     hit = still & (peak > thr)
@@ -200,11 +317,12 @@ def scene_thresholds(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeat
         if ep is None:
             continue
         m = ctx.motion.get(ei, np.zeros(ep.length))
+        pk = ctx.motion_peak.get(ei)
         for vf in vfs:
             if vf.flow_cells is None or len(vf.t) < 3 or _mounted(vf.camera, roles):
                 continue
             rf = _robot_frame(ep.t, vf.t)
-            st = _hold(m[rf] <= th.moving, int(round(0.5 * ep.fps)))
+            st = _hold(arm_still(m, pk, th)[rf], int(round(0.5 * ep.fps)))
             st[0] = False
             if st.sum() >= 10:
                 # the 75th percentile is robust to a hand passing through part of the episode
@@ -232,7 +350,7 @@ def check_scene_change(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFe
             if vf.camera not in thr or vf.flow_cells is None or len(vf.t) < 3:
                 continue
             cam_fps, _ = _cam_rate(vf, ep.fps)
-            segs, still = scene_change_segments(ep, m, vf, th, thr[vf.camera])
+            segs, still = scene_change_segments(ep, m, vf, th, thr[vf.camera], ctx.motion_peak.get(ei))
             total = sum(b - a + 1 for a, b, _ in segs) / cam_fps
             if total < th.scene_min_s:
                 continue

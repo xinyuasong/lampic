@@ -112,5 +112,7 @@ class VideoFeatures:
     mean_img: np.ndarray | None = None   # 12x16x3 average picture over the episode (camera fingerprint)
     flow_cells: np.ndarray | None = None  # (n, 16) flow magnitude per 4x4 grid cell
     flow_coh: np.ndarray | None = None    # (n,) |mean flow vector| / mean |flow|: ~1 = whole view slides
+    changed_px: np.ndarray | None = None  # (n,) share of pixels that changed since the previous frame
+    torn: list[tuple[int, int]] = field(default_factory=list)  # (first frame, length) of torn bursts, see video_decode
     changing: float | None = None         # share of pixels whose brightness changes over the episode
                                           # (fixed camera: the arm's region; camera on the arm: ~all)

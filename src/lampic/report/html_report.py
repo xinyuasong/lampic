@@ -185,8 +185,10 @@ def _lag_chart(result: AuditResult) -> str:
 _HOLD_HEADINGS = {
     "idle.never_moved": "Robot never moved",
     "idle.dead_episode": "Robot never moved",
-    "idle.mostly_still": "Robot never moved",
+    "idle.mostly_still": "Mostly waiting",
     "video.scene_change": "Something moved while robot was still",
+    "video.missing_frames": "Frames lost while recording",
+    "video.torn_frames": "Torn camera frames",
     "video.black": "Broken or frozen camera video",
     "video.frozen": "Broken or frozen camera video",
     "video.corrupt": "Broken or frozen camera video",
@@ -373,5 +375,3 @@ optical-flow magnitude with joint speed; treat values with low match r as rough.
 def write(result: AuditResult, doc: dict, path: str, detections: dict | None = None) -> None:
     with open(path, "w", encoding="utf-8") as f:
         f.write(render(result, doc, detections=detections))
-
-

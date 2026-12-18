@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..config import Thresholds
-from ..context import Context
+from ..context import Context, position_columns
 from ..schema import ERROR, INFO, WARN, Dataset, Finding, VideoFeatures
 
 
@@ -102,8 +102,9 @@ def _joint_speeds(ep, ctx: Context) -> np.ndarray | None:
     sc = ctx.scales.get(feat)
     if x is None or sc is None or len(x) < 3:
         return None
-    d = np.abs(np.diff(x, axis=0)) / np.array([max(s.dabs_p95, 1e-9) for s in sc])[: x.shape[1]]
+    d = np.abs(np.diff(x, axis=0)) / np.array([max(s.step, 1e-9) for s in sc])[: x.shape[1]]
     d = np.nan_to_num(np.minimum(d, 10.0))
+    d[:, ~position_columns(ep.names.get(feat), d.shape[1])] = 0.0
     return np.vstack([d[:1], d])
 
 
@@ -305,10 +306,14 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
                                f"over +/-{th.lag_window_s:g} s is too unreliable there, so they count toward the typical lag "
                                f"but are not judged on their own",
                                camera=cam, value=float(len(short))))
+        lost = {ei for ei, vfs in videos.items() for v in vfs
+                if v.camera == cam and v.expected and v.expected - len(v.t) >= 3}
         for e in good:
             if dur.get(e.episode, 0.0) < th.lag_min_episode_s or e.corr < th.lag_desync_min_corr:
                 continue  # weak motion match: counts toward the typical lag, too noisy to judge alone
             dev = e.lag_ms - med
+            if e.episode in lost and dev < 0:
+                continue  # frames lost while recording make the video run early: video.missing_frames says so
             if abs(dev) >= lim_w:
                 # an outlier needs a trustworthy "typical": with few episodes it is only a warning
                 sev = ERROR if (abs(dev) >= lim_e and e.corr >= th.lag_error_min_corr and len(good) >= 8) else WARN

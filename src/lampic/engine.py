@@ -35,7 +35,7 @@ CHECKS = [
     ("flat", "Normalisation stats that blow up"),
     ("idle", "Robot not moving"),
     ("spikes", "Glitches and spikes"),
-    ("video", "Bad video (black, frozen, dropped)"),
+    ("video", "Bad video (black, frozen, lost or torn frames)"),
     ("lag", "Camera late vs joints"),
     ("sign", "Command and reading disagree"),
     ("gripper", "Gripper direction"),
@@ -92,8 +92,17 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
     else:
         dec = vd.decode_frames(ref.frames or [])
     luma, lstd, diff, flow, cells, coh = vd.frame_signals(dec)
+    px, torn = vd.frame_extras(dec)
+    for k, L in torn:
+        # a torn burst is a jump away and back, not motion: keep it out of the flow-based checks
+        # (scene change, camera lag), which would read it as something moving in view
+        for i in range(k, k + L + 1):
+            if 0 < i < len(flow):
+                flow[i], cells[i], coh[i], px[i] = flow[k - 1], cells[k - 1], coh[k - 1], px[k - 1]
     n = len(dec.t)
     cand: set[int] = set()
+    for k, L in torn[:3]:
+        cand.update([k - 1, k, k + L])
     for a, b in _runs(lstd < th.uniform_std)[:5]:
         cand.update([a, b])
     still = diff <= max(th.frozen_diff, 0.05)
@@ -123,7 +132,7 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
             k += 1
         mean_img = (acc / k).astype(np.float32)
     vf = VideoFeatures(camera=ref.key, kind=ref.kind, t=dec.t, luma=luma, luma_std=lstd, diff=diff,
-                       flow=flow, flow_cells=cells, flow_coh=coh, changing=changing, expected=expected, errors=dec.errors, thumbs=thumbs, strip=strip,
+                       flow=flow, flow_cells=cells, flow_coh=coh, changed_px=px, torn=torn, changing=changing, expected=expected, errors=dec.errors, thumbs=thumbs, strip=strip,
                        mean_img=mean_img)
     return ei, vf
 
@@ -283,6 +292,10 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                     mean_imgs.setdefault(ei, {})[ref.key] = img
         sees = video_checks.camera_sees_motion(ctx, videos, ds, th)
         findings += safe("video", video_checks.check_video, ds, ctx, videos, th, sees)
+        # frames lost while recording show up twice: the metadata segment is short (schema) and the
+        # decoded video is short (video). The video finding names the cause and where; keep that one.
+        lost = {(f.episode, f.camera) for f in findings if f.code == "video.missing_frames"}
+        findings = [f for f in findings if not (f.code == "schema.video_span" and (f.episode, f.camera) in lost)]
         findings += safe("video", video_checks.check_camera_swap, videos)
         still = {ei for ei, m in ctx.motion.items() if len(m) and float(np.mean(m > th.idle_deadband)) < 0.1}
         roles, rf = video_checks.check_camera_roles(videos, still_episodes=still)

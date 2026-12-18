@@ -262,9 +262,12 @@ setting changed back to confirm. Exit codes: `0` nothing differs, `1` something 
    past, while the robot stands still. `--detect` names what moved (YOLOX-Tiny, COCO classes, 20 MB
    downloaded once) and writes its boxes to `detections.json`.
 7. **Bad video.** Black or frozen frames while the robot moves (or while another camera keeps
-   changing), timestamp gaps, and a frame count that doesn't match the data rows.
+   changing), timestamp gaps, and frames lost while recording: how far the picture runs ahead of the
+   joints by the end, and, when the robot pauses often enough to tell, up to when the two still
+   match. Also torn frames: the whole picture jumps away for one to a few frames and straight back.
 8. **Robot not moving.** Whole episodes where nothing was demonstrated, long still stretches at the
-   start or end, and a dataset that is mostly still.
+   start or end, and a dataset that is mostly still. A long episode that mostly waits between short
+   moves (a policy thinking, an operator pausing) is flagged for trimming, not thrown out.
 9. **Stuck sensor.** A joint reading that stays on one value for 1 s or more while its command moves.
 10. **Glitches.** One-to-three-frame spikes, exact-zero dropouts, all-zero frames, NaN or Inf values.
 11. **Command and reading disagree.** The command and the measured joint move in opposite directions.

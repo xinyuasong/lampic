@@ -57,6 +57,19 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
             continue  # done/success/reward flags are not model inputs; constant 0 is normal when unused
         for j, s in enumerate(scales):
             if s.hi - s.lo <= 1e-9 and feat in names0 and j < len(names0[feat]):
+                vals = [ep.signals[feat][:, j] for ep in ds.episodes
+                        if feat in ep.signals and ep.signals[feat].ndim == 2 and ep.signals[feat].shape[1] > j]
+                v = np.concatenate(vals) if vals else np.zeros(0)
+                v = v[np.isfinite(v)]
+                if len(v) and float(v.max() - v.min()) > 1e-9:
+                    # p1..p99 is flat but the column does move (a velocity or torque reading that is
+                    # constant while the robot waits): not dead, just rarely changing
+                    at = float(np.mean(np.abs(v - s.lo) <= 1e-9))
+                    out.append(Finding("flat", "flat.mostly_constant", INFO,
+                                       f"{feat} '{names0[feat][j]}' sits at {s.lo:g} in {100 * at:.0f}% of frames and "
+                                       f"changes only in the rest ({v.min():g}..{v.max():g})",
+                                       joint=names0[feat][j], value=s.lo))
+                    continue
                 sd = np.asarray(ds.stats.get(feat, {}).get("std", []), dtype=float).reshape(-1)
                 note = ""
                 if j < len(sd) and sd[j] <= 1e-9:
@@ -84,7 +97,7 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
         # also count commanded motion, so a robot waiting on a slow command is not "idle"
         if ep.action is not None and "action" in ctx.scales:
             d = np.abs(np.diff(ep.action, axis=0))
-            norm = np.array([max(s.dabs_p95, 1e-9) for s in ctx.scales["action"]])[: d.shape[1]]
+            norm = np.array([max(s.step, 1e-9) for s in ctx.scales["action"]])[: d.shape[1]]
             ma = np.concatenate([[0.0], np.nan_to_num(np.minimum(d / norm, 10.0), nan=0).mean(axis=1)])
             m = np.maximum(m, ma)
         # smooth over ~0.2 s so a single quiet frame mid-motion is not idle
@@ -95,9 +108,19 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
         frac_idle = float(idle.mean())
         n_idle += int(idle.sum())
         n_all += len(idle)
-        if frac_idle > 0.9:
+        moving_s = float((~idle).sum()) / ep.fps
+        if frac_idle > 0.9 and moving_s < 2.0:
             out.append(Finding("idle", "idle.dead_episode", ERROR,
                                f"robot is still for {100 * frac_idle:.0f}% of the episode: nothing was demonstrated",
+                               episode=ep.index, value=frac_idle))
+            continue
+        if frac_idle > 0.9:
+            # long episodes where the robot waits between short moves (a policy thinking, an operator
+            # pausing): there IS a demonstration, it is just mostly waiting. Say so; don't quarantine.
+            out.append(Finding("idle", "idle.mostly_still", WARN,
+                               f"robot moves for only {moving_s:.0f} s of this {n / ep.fps / 60:.1f}-minute episode "
+                               f"({100 * frac_idle:.0f}% waiting): trim the waits before training, or the policy "
+                               f"mostly learns to stand still",
                                episode=ep.index, value=frac_idle))
             continue
         lead = int(np.argmax(~idle)) if (~idle).any() else n

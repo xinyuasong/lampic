@@ -18,6 +18,7 @@ Checks:
   gripper.scale_mixed       error  an episode whose gripper span is >10x off the dataset's (0..1 vs 0..100)
   gripper.convention_mismatch  error  with --target: dataset closes the opposite way to the model
   gripper.range_mismatch    warn   with --target: values are outside the range the model expects
+  gripper.unused            info   an episode where the gripper command never moves (narrow span, not a scale mix-up)
   gripper.unknown           info   no command stream or no grasp seen, so the direction is not known
   gripper.overload          warn   dataset: episodes where the command keeps squeezing well past a gripper
                                    that has stopped on an object for seconds; a policy learns that
@@ -204,6 +205,7 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
                           and 0.33 < (us_hi - us_lo + 1e-12) / (xs_hi - xs_lo + 1e-12) < 3)
         votes: list[Vote] = []
         spans: dict[int, tuple[float, float]] = {}
+        cmd_spans: dict[int, tuple[float, float]] = {}
         sign = 1
         if ja is not None and not same_units:
             xs = np.concatenate([e.state[:, j] for e in eps if e.action is not None])
@@ -217,6 +219,11 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
                 continue
             spans[e.index] = (float(np.percentile(fx, 2)), float(np.percentile(fx, 98)))
             a = e.action
+            if a is not None and ja is not None and ja < a.shape[1]:
+                fu = a[:, ja][np.isfinite(a[:, ja])]
+                if len(fu):
+                    moved = float(np.mean(np.abs(np.diff(fu)) > 1e-9)) if len(fu) > 1 else 0.0
+                    cmd_spans[e.index] = (float(fu.min()), float(fu.max()), moved)
             if a is None or ja is None or ja >= a.shape[1]:
                 continue
             u = a[:, ja]
@@ -247,7 +254,7 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
             alo, ahi = sc[j].lo, sc[j].hi
         res[name] = {"joint": j, "action_joint": ja, "same_units": same_units, "votes": votes,
                      "closing": direction * sign, "state_closing": direction, "up": up, "down": down,
-                     "spans": spans, "lo": alo, "hi": ahi, "inferred": j in inferred_set,
+                     "spans": spans, "cmd_spans": cmd_spans, "lo": alo, "hi": ahi, "inferred": j in inferred_set,
                      "action_name": anames[ja] if ja is not None and ja < len(anames) else name}
     return res
 
@@ -258,12 +265,16 @@ def _overload(ds: Dataset, name: str, j: int, closing: int, spans: dict, gap_min
     in the closing direction, for at least min_s seconds in one stretch."""
     hits: list[tuple[int, float, float]] = []
     n = 0
+    widths = [h - l for l, h in spans.values() if h - l > 0]
+    typical = float(np.median(widths)) if widths else 0.0
     for e in ds.episodes:
         ja = j if ja is None else ja
         if e.state is None or e.action is None or ja >= e.action.shape[1] or e.index not in spans:
             continue
         lo, hi = spans[e.index]
         span = hi - lo
+        if typical > 0 and span < 0.1 * typical:
+            continue  # gripper barely used here: a tiny span would turn sensor jitter into "squeezing"
         x, u = e.state[:, j], e.action[:, ja]
         if span <= 0 or len(x) < 20:
             continue
@@ -299,6 +310,14 @@ def _overload(ds: Dataset, name: str, j: int, closing: int, spans: dict, gap_min
                     f"A policy copies that command and holds the servo at stall. Fix: clip the gripper action to the "
                     f"measured position plus a small margin while it is stalled",
                     joint=name, value=len(hits) / max(n, 1))]
+
+
+def _cmd_still(g: dict, k) -> bool:
+    """The gripper command in episode k (almost) never changes: under 1% of frames. Then a narrow
+    gripper span there means 'unused', not 'other units' (a command logged in other units still
+    moves through the grasp, just over a smaller range)."""
+    cs = g.get("cmd_spans") or {}
+    return k in cs and cs[k][2] < 0.01
 
 
 def _off_scale(spans: dict, k) -> bool:
@@ -344,6 +363,14 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
                                        f"gripper '{label_name}' spans {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here "
                                        f"but {typical:.3g} wide in a typical episode: this episode uses a different scale",
+                                       episode=k, joint=name, value=w / typical))
+                elif w > 0 and w / typical < 0.1 and _cmd_still(g, k):
+                    # the command never moved either: the gripper simply wasn't used this episode
+                    # (a unit mix-up would show in the command too)
+                    out.append(Finding("gripper", "gripper.unused", INFO,
+                                       f"gripper '{label_name}' is not used in this episode: the command stays at "
+                                       f"{g['cmd_spans'][k][0]:.3g} and the gripper at "
+                                       f"{g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g}",
                                        episode=k, joint=name, value=w / typical))
                 elif w > 0 and w / typical < 0.1 and _off_scale(g["spans"], k):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,

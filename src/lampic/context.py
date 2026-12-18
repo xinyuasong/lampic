@@ -10,6 +10,9 @@ import numpy as np
 from .schema import Dataset, Episode
 
 GRIPPER = re.compile(r"(gripper|grip|claw|finger|hand)", re.I)
+# readings that are not a position: they flicker with sensor noise and jump when a move starts, so
+# they say nothing about *whether* the arm moves (torque, velocity, motor current, temperature, force)
+RATE_LIKE = re.compile(r"(torq|effort|current|load|vel|speed|temp|force|wrench|accel)", re.I)
 
 
 @dataclass
@@ -21,6 +24,17 @@ class JointScale:
     hi: float           # 99th percentile value
     lo_nz: float = 0.0  # same, ignoring exact 0.0 readings (so dropouts don't hide themselves)
     hi_nz: float = 0.0
+    moving_share: float = 1.0   # share of frames where the value changes at all
+    dabs_p95_nz: float = 0.0    # 95th percentile of the changes that are not zero
+
+    @property
+    def step(self) -> float:
+        """A typical brisk step of this joint. Over all frames when it changes in most of them; when it
+        stands still most of the time (a robot that waits between moves), over the frames where it
+        changes, so long pauses do not shrink "a normal step" to nothing."""
+        if self.moving_share < 0.5 and self.dabs_p95_nz > 0:
+            return max(self.dabs_p95, self.dabs_p95_nz)
+        return self.dabs_p95
 
     @property
     def range(self) -> float:
@@ -32,6 +46,7 @@ class Context:
     fps: float
     scales: dict[str, list[JointScale]] = field(default_factory=dict)  # feature -> per joint
     motion: dict[int, np.ndarray] = field(default_factory=dict)        # episode -> per-frame motion
+    motion_peak: dict[int, np.ndarray] = field(default_factory=dict)   # episode -> busiest joint's motion
     all_loaded: bool = True
 
 
@@ -54,6 +69,8 @@ def _scale(cols: list[np.ndarray]) -> JointScale:
     lo_nz = float(np.median([np.percentile(p, 1) for p in per])) if per else float(np.percentile(vnz, 1))
     hi_nz = float(np.median([np.percentile(p, 99) for p in per])) if per else float(np.percentile(vnz, 99))
     return JointScale(
+        moving_share=float(len(nz) / len(d)) if len(d) else 1.0,
+        dabs_p95_nz=float(np.percentile(nz, 95)) if len(nz) else 0.0,
         lo_nz=lo_nz,
         hi_nz=hi_nz,
         dabs_p95=float(np.percentile(d, 95)) if len(d) else 0.0,
@@ -68,10 +85,23 @@ def is_gripper(name: str) -> bool:
     return bool(GRIPPER.search(name))
 
 
-def motion_signal(ep: Episode, ctx: Context) -> np.ndarray:
-    """Per-frame robot motion: mean over joints of |change| / that joint's p95 change.
+def position_columns(names: list[str] | None, width: int) -> np.ndarray:
+    """Columns that are positions, not torque/velocity/current readings. All of them when the names
+    don't say, or when every column looks rate-like."""
+    keep = np.ones(width, dtype=bool)
+    if names and len(names) >= width:
+        keep = np.array([not RATE_LIKE.search(str(n)) for n in names[:width]], dtype=bool)
+        if not keep.any():
+            keep[:] = True
+    return keep
+
+
+def motion_signal(ep: Episode, ctx: Context, peak: bool = False) -> np.ndarray:
+    """Per-frame robot motion: mean over position joints of |change| / that joint's typical step.
 
     ~1.0 means "moving briskly", ~0 means still. Uses the measured state when available.
+    peak=True takes the busiest joint instead of the mean, so one joint moving on its own (a small
+    pan of the base) still counts as the arm moving.
     """
     feat = "observation.state" if ep.state is not None else "action"
     x = ep.signals.get(feat)
@@ -79,9 +109,13 @@ def motion_signal(ep: Episode, ctx: Context) -> np.ndarray:
         return np.zeros(ep.length)
     sc = ctx.scales.get(feat, [])
     d = np.abs(np.diff(x, axis=0))
-    norm = np.array([max(s.dabs_p95, 1e-9) for s in sc]) if sc else np.ones(x.shape[1])
+    norm = np.array([max(s.step, 1e-9) for s in sc])[: x.shape[1]] if sc else np.ones(x.shape[1])
+    if len(norm) < x.shape[1]:
+        norm = np.concatenate([norm, np.ones(x.shape[1] - len(norm))])
     m = np.nan_to_num(d / norm, nan=0.0, posinf=0.0)
-    m = np.minimum(m, 10.0).mean(axis=1)
+    keep = position_columns(ep.names.get(feat), x.shape[1])
+    m = np.minimum(m[:, keep], 10.0)
+    m = m.max(axis=1) if peak and m.shape[1] else m.mean(axis=1)
     return np.concatenate([[0.0], m])
 
 
@@ -98,4 +132,5 @@ def build_context(ds: Dataset) -> Context:
         ctx.scales[f] = [_scale([m[:, j] for m in mats if m.shape[1] > j]) for j in range(D)]
     for ep in ds.episodes:
         ctx.motion[ep.index] = motion_signal(ep, ctx)
+        ctx.motion_peak[ep.index] = motion_signal(ep, ctx, peak=True)
     return ctx
