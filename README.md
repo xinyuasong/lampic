@@ -170,6 +170,23 @@ lampic setup-check lerobot/robocasa_target_human_unified --stack lerobot \
 
 The verdict names only what it checked: without a prompt it says the task text was not checked.
 
+## A report to hand over with a batch (`lampic report`)
+
+After an audit, turn its output folder into one page a buyer or data vendor can read: the verdict
+first, which episodes to hold back and why (with camera frames), what to trim, what to fix before
+training, and what was not checked.
+
+```bash
+lampic audit lerobot/svla_so100_stacking --target openvla --out audit/
+lampic report audit/ --out report.html
+lampic report audit/ --out report.html --gpu-cost-per-hour 2.14 --run-hours 4   # adds a cost section
+```
+
+The page is one file with no outside links and prints on A4. Dollar figures appear only when you
+pass both cost flags, and the page says they are estimates from those flags. Pass `--target` to the
+audit to have the page say which model's gripper convention the data was checked against. Pointed
+at a batch audit folder (one with `summary.json`), it writes one report covering every dataset.
+
 ## What changed between a good run and a bad one (`lampic diff-runs`)
 
 When a policy that worked suddenly does worse, put the two setups side by side. Each run is a small
