@@ -170,6 +170,26 @@ lampic setup-check lerobot/robocasa_target_human_unified --stack lerobot \
 
 The verdict names only what it checked: without a prompt it says the task text was not checked.
 
+### OpenPI and GR00T
+
+Run it inside your OpenPI or Isaac-GR00T checkout and it picks the stack itself (or pass `--stack`).
+
+```bash
+cd openpi
+lampic setup-check physical-intelligence/libero --config pi0_libero
+lampic setup-check lerobot/aloha_sim_transfer_cube_human --config pi0_aloha_sim --norm-stats norm_stats.json
+
+cd Isaac-GR00T
+lampic setup-check lerobot/LIBERO_10-Cosmos3
+```
+
+OpenPI: it reads your `TrainConfig` from `src/openpi/training/config.py` without importing JAX,
+replays the policy's `Inputs`/`Outputs` and `DeltaActions` on the recording, and for LIBERO checks
+that `examples/libero/main.py` sends the action to the simulator unchanged. With `--norm-stats` it
+compares the stats against the actions after those transforms, the way OpenPI computes them.
+GR00T: it replays the LIBERO eval wrapper's gripper lines (deploy side). The training side needs
+torch and is reported as not checked.
+
 ## A report to hand over with a batch (`lampic report`)
 
 After an audit, turn its output folder into one page a buyer or data vendor can read: the verdict

@@ -199,3 +199,31 @@ def test_wp2_groot_libero_deploy_ok_and_broken_flip(tmp_path: Path) -> None:
     assert r_brk.status == "mismatch"
     assert any("libero_env.py:" in ln for ln in r_brk.lines)
     assert any("train side not checked" in ln for ln in r_brk.lines)
+
+
+def test_wp2_libero_eval_passthrough_is_really_checked(tmp_path) -> None:
+    """An env.step call is not enough: any edit to the action before it means 'not checked'."""
+    from lampic.setupcheck.openpi import OpenPI
+
+    (tmp_path / "src/openpi/training").mkdir(parents=True)
+    (tmp_path / "src/openpi/training/config.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "examples/libero").mkdir(parents=True)
+    main = tmp_path / "examples/libero/main.py"
+    base = (
+        "import collections\n"
+        "def run(client, env, element):\n"
+        "    action_plan = collections.deque()\n"
+        "    action_chunk = client.infer(element)['actions']\n"
+        "    action_plan.extend(action_chunk[:5])\n"
+        "    action = action_plan.popleft()\n"
+        "{extra}"
+        "    obs, reward, done, info = env.step(action.tolist())\n"
+    )
+    main.write_text(base.format(extra=""), encoding="utf-8")
+    ok, _, line, _ = OpenPI(str(tmp_path)).check_libero_eval_passthrough()
+    assert ok and line == 7
+    for extra in ("    action[-1] *= -1\n", "    action_chunk[..., 6] = -action_chunk[..., 6]\n",
+                  "    action = 1 - action\n"):
+        main.write_text(base.format(extra=extra), encoding="utf-8")
+        ok, _, _, why = OpenPI(str(tmp_path)).check_libero_eval_passthrough()
+        assert not ok and why, extra

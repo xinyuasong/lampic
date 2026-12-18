@@ -523,22 +523,62 @@ class OpenPI:
         res = rep._run_func(mod, call_fn, [_SelfObj(attrs), {"actions": np.asarray(actions, dtype=np.float64).copy()}])
         return np.asarray(res["actions"], dtype=np.float64), rep.steps
 
-    def check_libero_eval_passthrough(self) -> tuple[bool, str, int]:
-        """Verify examples/libero/main.py sends action to env.step unchanged."""
+    def check_libero_eval_passthrough(self) -> tuple[bool, str, int, str]:
+        """Is the policy action sent to env.step unchanged in examples/libero/main.py?
+
+        Returns (unchanged, file, line, why). Unchanged only when env.step gets NAME or NAME.tolist(),
+        NAME is only ever assigned from a .popleft() of the action plan, and nothing in the file
+        edits the action chunk, the plan or NAME in place (subscript stores, augmented assignment,
+        or rebinding from anything else).
+        """
         p = os.path.join(self.repo, LIBERO_EVAL_REL)
+        rel = self.rel(p)
         if not os.path.isfile(p):
-            return False, self.rel(p), 0
+            return False, rel, 0, "file not found"
         m = Module.parse(p)
+        step_call = None
         for node in ast.walk(m.tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "step"
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "env"
-            ):
-                return True, self.rel(p), node.lineno
-        return False, self.rel(p), 0
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "step"
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "env" and node.args):
+                step_call = node
+                break
+        if step_call is None:
+            return False, rel, 0, "no env.step(...) call found"
+        arg = step_call.args[0]
+        if (isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute) and arg.func.attr == "tolist"
+                and not arg.args):
+            arg = arg.func.value
+        if not isinstance(arg, ast.Name):
+            return False, rel, step_call.lineno, f"env.step gets {ast.unparse(step_call.args[0])}"
+        name = arg.id
+        watched = {name}
+        for node in ast.walk(m.tree):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+                v = node.value
+                if not (isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and v.func.attr == "popleft"):
+                    return False, rel, node.lineno, f"{name} is set from {ast.unparse(v)}"
+                if isinstance(v.func.value, ast.Name):
+                    watched.add(v.func.value.id)
+        for node in ast.walk(m.tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("extend", "append") \
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id in watched:
+                for a in node.args:
+                    for sub in ast.walk(a):
+                        if isinstance(sub, ast.Name):
+                            watched.add(sub.id)
+        for node in ast.walk(m.tree):
+            targets = []
+            if isinstance(node, ast.AugAssign):
+                targets = [node.target]
+            elif isinstance(node, ast.Assign):
+                targets = node.targets
+            for t in targets:
+                base = t
+                while isinstance(base, (ast.Subscript, ast.Attribute)):
+                    base = base.value
+                if isinstance(base, ast.Name) and base.id in watched and (t is not base or isinstance(node, ast.AugAssign)):
+                    return False, rel, node.lineno, f"{ast.unparse(t)} is changed before env.step"
+        return True, rel, step_call.lineno, ""
 
 
 def check_openpi(
@@ -709,9 +749,12 @@ def check_openpi(
     })
 
     if pipe.policy_module == "libero_policy":
-        ok_eval, eval_rel, eval_line = opi.check_libero_eval_passthrough()
+        ok_eval, eval_rel, eval_line, eval_why = opi.check_libero_eval_passthrough()
         if ok_eval:
-            r.lines.append(f"eval       {eval_rel}:{eval_line} sends policy action to env.step unchanged (LIBERO expects -1 open, +1 close)")
+            r.lines.append(f"eval       {eval_rel}:{eval_line} sends the policy action to env.step unchanged (LIBERO expects -1 open, +1 close)")
+        else:
+            where = f"{eval_rel}:{eval_line}" if eval_line else eval_rel
+            r.lines.append(f"eval       not checked: {where}: {eval_why}")
         # LIBERO expects close > open (-1 open, +1 close)
         if tc < to:
             r.status = "mismatch"
@@ -743,12 +786,20 @@ def check_openpi(
                 f"verdict    GRIPPER FLIPPED at deploy: {pipe.outputs_cls} flips the gripper ({_fmt(dc)} close, {_fmt(do)} open)."
             )
             return r
+        if not ok_eval:
+            where = f"{eval_rel}:{eval_line}" if eval_line else eval_rel
+            r.status = "unknown"
+            r.fixes.append(f"check {where}: {eval_why}")
+            r.lines.append("verdict    CANNOT TELL: the model is taught the gripper the right way round, but "
+                           f"{where}: {eval_why}, so what LIBERO receives was not checked.")
+            return r
         r.status = "ok"
         r.lines.append("verdict    OK: the gripper reaches the model and LIBERO the right way round.")
         return r
 
     # ALOHA / other OpenPI policies: verify round-trip direction consistency + norm stats
-    same_dir = (dc > do) == (close_val > open_val) if (dc != do and close_val != open_val) else True
+    direction_known = measured or closes_at is not None
+    same_dir = (dc > do) == (close_val > open_val) if (direction_known and dc != do and close_val != open_val) else True
     if not same_dir:
         r.status = "mismatch"
         r.lines.append(
@@ -761,5 +812,16 @@ def check_openpi(
         r.lines.append("verdict    NORM STATS MISMATCH: transformed actions do not match the supplied norm_stats.json.")
         return r
     r.status = "ok"
-    r.lines.append("verdict    OK: input/output transforms and gripper direction are consistent.")
+    checked = []
+    if direction_known:
+        checked.append("the gripper comes back out of the policy the way the recording closes it")
+    if norm_stats_path and "norm_stats_actions_transformed_max_mean_diff" in r.data:
+        checked.append("the transformed actions match the supplied norm_stats.json")
+    not_checked = [] if direction_known else ["gripper direction (no clear grasps; pass --closes-at VALUE)"]
+    if not norm_stats_path:
+        not_checked.append("norm stats (pass --norm-stats FILE)")
+    msg = "verdict    OK: " + ("; ".join(checked) if checked else "nothing contradicts the setup")
+    if not_checked:
+        msg += f" (not checked: {', '.join(not_checked)})"
+    r.lines.append(msg + ".")
     return r
