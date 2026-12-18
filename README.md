@@ -154,6 +154,8 @@ lampic setup-check lerobot/robocasa_target_human_unified --stack lerobot \
 - **Cameras.** Which camera feeds which input slot after your `--rename-map` (default: the map stored
   in the checkpoint), compared with training from the video itself (a wrist camera's picture changes
   far more than a fixed one's). A swap gives CAMERAS SWAPPED and a corrected `--rename_map` to paste.
+  A `--rename-map` that sends the checkpoint's own cameras to different slots is flagged straight
+  away, with no video needed.
   Two fixed cameras (left vs right) are harder to tell apart; when the margin is small it says
   "could not tell".
 - **Inputs.** Every input the policy expects is there after renaming, with none missing or doubled.
