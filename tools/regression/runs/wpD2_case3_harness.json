@@ -1,0 +1,6 @@
+{
+  "name": "with eval_harness",
+  "stack": "lerobot",
+  "policy": "wpD2/pol_good",
+  "eval_harness": "lerobot-eval"
+}

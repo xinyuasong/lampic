@@ -1,0 +1,6 @@
+{
+  "name": "good (2x32, 512px, 20k)",
+  "stack": "lerobot",
+  "policy": "wpD2/pol_good",
+  "gpus": 2
+}

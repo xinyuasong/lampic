@@ -699,7 +699,7 @@ def _run_diff_runs_cmd(args, log) -> int:
         return rc
     n = int(doc["differences_count"])
     headline = "1 setting differs" if n == 1 else f"{n} settings differ"
-    skipped = [row["setting"] for row in doc["rows"] if row["status"] == "not available"]
+    skipped = [row["setting"] for row in doc["rows"] if row["status"] in ("not available", "not compared")]
     if skipped:
         headline += f" (not compared: {', '.join(skipped)})"
     print(f"{headline}: {doc['good_name']} vs {doc['bad_name']}")

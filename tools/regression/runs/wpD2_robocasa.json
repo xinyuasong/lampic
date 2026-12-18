@@ -1,0 +1,5 @@
+{
+  "name": "smolvla_robocasa",
+  "stack": "lerobot",
+  "policy": "lerobot/smolvla_robocasa"
+}

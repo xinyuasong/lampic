@@ -45,6 +45,131 @@ BANNED_WORDS = (
 _STAT_KEYS = ("mean", "std", "min", "max", "q01", "q10", "q50", "q90", "q99")
 _META_PREFIXES = ("index", "episode_index", "frame_index", "task_index", "timestamp")
 
+_BOOKKEEPING_EXACT = {
+    "output_dir",
+    "job_name",
+    "dataset.root",
+    "checkpoint_path",
+    "log_freq",
+    "save_freq",
+    "device",
+    "policy.device",
+    "policy.repo_id",
+}
+_BOOKKEEPING_PREFIXES = ("wandb.",)
+_BOOKKEEPING_TOP = {"wandb"}
+
+_MAIN_TC_KEYS = {
+    # Image size
+    "policy.resize_imgs_with_padding",
+    # Batch size & steps & seed
+    "batch_size",
+    "steps",
+    "seed",
+    # Chunk size / n_action_steps
+    "policy.chunk_size",
+    "policy.n_action_steps",
+    "policy.n_obs_steps",
+    # Optimizer & scheduler
+    "optimizer.type",
+    "optimizer.lr",
+    "optimizer.weight_decay",
+    "optimizer.grad_clip_norm",
+    "optimizer.betas",
+    "optimizer.eps",
+    "scheduler.type",
+    "scheduler.num_warmup_steps",
+    "scheduler.num_decay_steps",
+    "scheduler.peak_lr",
+    "scheduler.decay_lr",
+    "policy.optimizer_lr",
+    "policy.optimizer_betas",
+    "policy.optimizer_eps",
+    "policy.optimizer_weight_decay",
+    "policy.optimizer_grad_clip_norm",
+    "policy.scheduler_warmup_steps",
+    "policy.scheduler_decay_steps",
+    "policy.scheduler_decay_lr",
+    # Dataset
+    "dataset.repo_id",
+    "dataset.revision",
+    "dataset.episodes",
+    "dataset.image_transforms.enable",
+    "dataset.use_imagenet_stats",
+    "dataset.video_backend",
+    # Eval
+    "eval.n_episodes",
+    "eval.batch_size",
+    "eval.use_async_envs",
+    # Env
+    "env",
+    "env.type",
+    "env.task",
+    "env.fps",
+}
+
+_SKIP_LEAF_PREFIXES = (
+    "rename_map.",
+    "policy.input_features.",
+    "policy.output_features.",
+    "policy.normalization_mapping.",
+    "dataset.image_transforms.tfs.",
+    "env.features.",
+    "env.features_map.",
+)
+
+
+def _get_nested(d: dict[str, Any] | None, path: str, default: Any = None) -> Any:
+    if not isinstance(d, dict):
+        return default
+    cur: Any = d
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return default
+        cur = cur[part]
+    return cur
+
+
+def _flatten_leaves(obj: Any, prefix: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, dict):
+                out.update(_flatten_leaves(v, key))
+            else:
+                out[key] = v
+    elif prefix:
+        out[prefix] = obj
+    return out
+
+
+def _is_bookkeeping(key: str) -> bool:
+    if key in _BOOKKEEPING_EXACT or key in _BOOKKEEPING_TOP:
+        return True
+    return any(key.startswith(pref) for pref in _BOOKKEEPING_PREFIXES)
+
+
+def _fmt_size(val: Any) -> str:
+    if val is None:
+        return "not set"
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        return f"{val[0]}x{val[1]}"
+    return str(val)
+
+
+def _fmt_scalar(val: Any) -> str:
+    if val is None:
+        return "none"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, float):
+        return f"{val:g}"
+    if isinstance(val, (list, tuple)):
+        return json.dumps(list(val))
+    return str(val)
+
+
 
 def _resolve_path(val: str | None, base_dir: Path) -> str | None:
     if not val:
@@ -420,14 +545,31 @@ def _resolve_lerobot_run(run: dict[str, Any], base_dir: Path) -> dict[str, Any]:
                 "error": "not available (no video file)",
             }
 
+    train_cfg = _read_model_json(policy_id, "train_config.json", revision=pol_rev, required=False)
+    if not isinstance(train_cfg, dict):
+        train_cfg = None
+    model_cfg = _read_model_json(policy_id, "config.json", revision=pol_rev, required=False)
+    if not isinstance(model_cfg, dict):
+        model_cfg = {}
+
     return {
         "name": str(run.get("name") or policy_id),
         "stack": "lerobot",
         "checkpoint": {
             "policy": policy_id,
+            "is_local": os.path.isdir(policy_id),
+            "pretrained_path": _get_nested(train_cfg, "policy.pretrained_path") or model_cfg.get("pretrained_path"),
             "sha": sha,
             "policy_type": policy.policy_type,
             "source": ckpt_src,
+        },
+        "train_config": train_cfg,
+        "model_config": model_cfg,
+        "run_extras": {
+            "gpus": run.get("gpus"),
+            "eval_harness": run.get("eval_harness"),
+            "eval_image_size": run.get("eval_image_size"),
+            "eval_n_action_steps": run.get("eval_n_action_steps"),
         },
         "camera_mapping": {
             "slots": slot_to_source,
@@ -520,7 +662,11 @@ def _compare_lerobot(good: dict[str, Any], bad: dict[str, Any]) -> list[dict[str
         return f"{ck['policy']} @ {sha} ({ck['policy_type']})"
 
     g_ck_txt, b_ck_txt = _ck_txt(g_ck), _ck_txt(b_ck)
-    same_id = (g_ck["policy"], g_ck["policy_type"]) == (b_ck["policy"], b_ck["policy_type"])
+    both_local = bool(g_ck.get("is_local") and b_ck.get("is_local"))
+    if both_local:
+        same_id = (g_ck["policy_type"], g_ck.get("pretrained_path")) == (b_ck["policy_type"], b_ck.get("pretrained_path"))
+    else:
+        same_id = (g_ck["policy"], g_ck["policy_type"]) == (b_ck["policy"], b_ck["policy_type"])
     sha_unread = any(str(ck["sha"]).startswith("not available") for ck in (g_ck, b_ck))
     if not same_id:
         ck_status = "differs"
@@ -651,8 +797,8 @@ def _compare_lerobot(good: dict[str, Any], bad: dict[str, Any]) -> list[dict[str
     g_td, b_td = good["train_dataset"], bad["train_dataset"]
     g_td_txt = f"{g_td['repo_id']}" + (f" @ {g_td['revision']}" if g_td.get("revision") else "") if g_td["repo_id"] else "not available (no train_config.json)"
     b_td_txt = f"{b_td['repo_id']}" + (f" @ {b_td['revision']}" if b_td.get("revision") else "") if b_td["repo_id"] else "not available (no train_config.json)"
-    if not g_td["repo_id"] and not b_td["repo_id"]:
-        td_status = "not available"
+    if not g_td["repo_id"] or not b_td["repo_id"]:
+        td_status = "not compared"
     else:
         td_status = "same" if (g_td["repo_id"], g_td["revision"]) == (b_td["repo_id"], b_td["revision"]) else "differs"
     rows.append({
@@ -664,7 +810,405 @@ def _compare_lerobot(good: dict[str, Any], bad: dict[str, Any]) -> list[dict[str
         "to_test": None if td_status != "differs" else f"Use a checkpoint trained on {g_td_txt}.",
     })
 
+    for r in rows:
+        r.setdefault("section", "core")
     return rows
+
+
+def _compare_training_eval(
+    good: dict[str, Any], bad: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compare training and eval settings from train_config.json, config.json, and run-file fields."""
+    g_tc = good.get("train_config")
+    b_tc = bad.get("train_config")
+    g_mc = good.get("model_config") or {}
+    b_mc = bad.get("model_config") or {}
+    g_ex = good.get("run_extras") or {}
+    b_ex = bad.get("run_extras") or {}
+    both_tc = isinstance(g_tc, dict) and isinstance(b_tc, dict)
+
+    rows: list[dict[str, Any]] = []
+
+    def _tc_str(tc: dict[str, Any] | None, val_fn) -> str:
+        if not isinstance(tc, dict):
+            return "not recorded (no train_config.json)"
+        return val_fn(tc)
+
+    # 1. Image size (train resize_imgs_with_padding vs stated eval_image_size)
+    g_tr_img = _get_nested(g_tc, "policy.resize_imgs_with_padding")
+    b_tr_img = _get_nested(b_tc, "policy.resize_imgs_with_padding")
+    g_ev_img = g_ex.get("eval_image_size")
+    b_ev_img = b_ex.get("eval_image_size")
+
+    def _fmt_img(tr_val: Any, ev_val: Any, has_tc: bool) -> str:
+        parts = [f"train={_fmt_size(tr_val)}" if has_tc else "train=not recorded (no train_config.json)"]
+        if ev_val is not None:
+            parts.append(f"eval={_fmt_size(ev_val)}")
+        return ", ".join(parts)
+
+    if not both_tc and (g_ev_img is None or b_ev_img is None):
+        img_status = "not compared"
+        img_test = None
+    else:
+        tr_same = (not both_tc) or (g_tr_img == b_tr_img)
+        ev_same = (g_ev_img is None or b_ev_img is None) or (g_ev_img == b_ev_img)
+        img_status = "same" if (tr_same and ev_same) else "differs"
+        if not tr_same:
+            img_test = f"rerun the bad setup with resize_imgs_with_padding {json.dumps(g_tr_img)}"
+        elif not ev_same:
+            img_test = f"rerun the bad setup with eval_image_size {json.dumps(g_ev_img)}"
+        else:
+            img_test = None
+    img_src = "train_config.json: policy.resize_imgs_with_padding"
+    if g_ev_img is not None or b_ev_img is not None:
+        img_src += "; stated in run file (eval_image_size)"
+    rows.append({
+        "setting": "Image size",
+        "good": _fmt_img(g_tr_img, g_ev_img, isinstance(g_tc, dict)),
+        "bad": _fmt_img(b_tr_img, b_ev_img, isinstance(b_tc, dict)),
+        "status": img_status,
+        "source": img_src,
+        "to_test": img_test,
+        "section": "training_eval",
+    })
+
+    # 2. Batch size and effective batch (batch_size x gpus when both are known)
+    g_bs = _get_nested(g_tc, "batch_size")
+    b_bs = _get_nested(b_tc, "batch_size")
+    g_gpu = g_ex.get("gpus")
+    b_gpu = b_ex.get("gpus")
+
+    def _fmt_bs(bs: Any, gpus: Any, has_tc: bool) -> str:
+        if not has_tc:
+            return "not recorded (no train_config.json)"
+        if bs is None:
+            return "not recorded"
+        if isinstance(bs, (int, float)) and isinstance(gpus, (int, float)):
+            eff = int(bs) * int(gpus)
+            return f"{int(bs)} (effective batch: {int(bs)}x{int(gpus)} = {eff})"
+        return str(bs)
+
+    if not both_tc:
+        bs_status = "not compared"
+        bs_test = None
+    else:
+        g_eff = int(g_bs) * int(g_gpu) if isinstance(g_bs, (int, float)) and isinstance(g_gpu, (int, float)) else None
+        b_eff = int(b_bs) * int(b_gpu) if isinstance(b_bs, (int, float)) and isinstance(b_gpu, (int, float)) else None
+        eff_diff = g_eff is not None and b_eff is not None and g_eff != b_eff
+        bs_same = (g_bs == b_bs) and not eff_diff
+        bs_status = "same" if bs_same else "differs"
+        bs_test = None if bs_same else f"rerun the bad setup with batch_size {g_bs}"
+    bs_src = "train_config.json: batch_size" + ("; stated in run file (gpus)" if (g_gpu is not None or b_gpu is not None) else "")
+    rows.append({
+        "setting": "Batch size",
+        "good": _fmt_bs(g_bs, g_gpu, isinstance(g_tc, dict)),
+        "bad": _fmt_bs(b_bs, b_gpu, isinstance(b_tc, dict)),
+        "status": bs_status,
+        "source": bs_src,
+        "to_test": bs_test,
+        "section": "training_eval",
+    })
+
+    # 3. GPU count (stated in run file only)
+    if g_gpu is None or b_gpu is None:
+        gpu_status = "not compared"
+        gpu_test = None
+    else:
+        gpu_status = "same" if g_gpu == b_gpu else "differs"
+        gpu_test = None if gpu_status == "same" else f"rerun the bad setup with gpus {g_gpu}"
+    rows.append({
+        "setting": "GPU count",
+        "good": str(g_gpu) if g_gpu is not None else "not recorded",
+        "bad": str(b_gpu) if b_gpu is not None else "not recorded",
+        "status": gpu_status,
+        "source": "stated in run file",
+        "to_test": gpu_test,
+        "section": "training_eval",
+    })
+
+    # 4. Training steps
+    g_steps = _get_nested(g_tc, "steps")
+    b_steps = _get_nested(b_tc, "steps")
+    if not both_tc:
+        st_status, st_test = "not compared", None
+    else:
+        st_status = "same" if g_steps == b_steps else "differs"
+        st_test = None if st_status == "same" else f"rerun the bad setup with steps {g_steps}"
+    rows.append({
+        "setting": "Training steps",
+        "good": _tc_str(g_tc, lambda tc: _fmt_scalar(tc.get("steps"))),
+        "bad": _tc_str(b_tc, lambda tc: _fmt_scalar(tc.get("steps"))),
+        "status": st_status,
+        "source": "train_config.json: steps",
+        "to_test": st_test,
+        "section": "training_eval",
+    })
+
+    # 5. Chunk size / n_action_steps (train vs inference config.json vs stated eval_n_action_steps)
+    g_cs = _get_nested(g_tc, "policy.chunk_size")
+    b_cs = _get_nested(b_tc, "policy.chunk_size")
+    g_nas_tr = _get_nested(g_tc, "policy.n_action_steps")
+    b_nas_tr = _get_nested(b_tc, "policy.n_action_steps")
+    g_nas_inf = g_mc.get("n_action_steps")
+    b_nas_inf = b_mc.get("n_action_steps")
+    g_nas_ev = g_ex.get("eval_n_action_steps")
+    b_nas_ev = b_ex.get("eval_n_action_steps")
+
+    def _fmt_chunk(cs: Any, nas_tr: Any, nas_inf: Any, nas_ev: Any, has_tc: bool) -> str:
+        parts = []
+        if has_tc:
+            parts.append(f"chunk_size={_fmt_scalar(cs)}, train n_action_steps={_fmt_scalar(nas_tr)}")
+        else:
+            parts.append("train=not recorded (no train_config.json)")
+        if nas_inf is not None:
+            parts.append(f"inference n_action_steps={_fmt_scalar(nas_inf)}")
+        if nas_ev is not None:
+            parts.append(f"eval_n_action_steps={_fmt_scalar(nas_ev)}")
+        return ", ".join(parts)
+
+    if not both_tc and (g_nas_inf is None or b_nas_inf is None):
+        ck_st, ck_test = "not compared", None
+    else:
+        tr_ok = (not both_tc) or ((g_cs, g_nas_tr) == (b_cs, b_nas_tr))
+        inf_ok = (g_nas_inf == b_nas_inf)
+        ev_ok = (g_nas_ev is None or b_nas_ev is None) or (g_nas_ev == b_nas_ev)
+        ck_st = "same" if (tr_ok and inf_ok and ev_ok) else "differs"
+        if not tr_ok:
+            ck_test = f"rerun the bad setup with chunk_size {g_cs} and n_action_steps {g_nas_tr}"
+        elif not inf_ok:
+            ck_test = f"set config.json n_action_steps to {g_nas_inf}"
+        elif not ev_ok:
+            ck_test = f"rerun the bad setup with eval_n_action_steps {g_nas_ev}"
+        else:
+            ck_test = None
+    ck_src = "train_config.json: policy.chunk_size, policy.n_action_steps; config.json: n_action_steps"
+    if g_nas_ev is not None or b_nas_ev is not None:
+        ck_src += "; stated in run file (eval_n_action_steps)"
+    rows.append({
+        "setting": "Chunk size / n_action_steps",
+        "good": _fmt_chunk(g_cs, g_nas_tr, g_nas_inf, g_nas_ev, isinstance(g_tc, dict)),
+        "bad": _fmt_chunk(b_cs, b_nas_tr, b_nas_inf, b_nas_ev, isinstance(b_tc, dict)),
+        "status": ck_st,
+        "source": ck_src,
+        "to_test": ck_test,
+        "section": "training_eval",
+    })
+
+    # 6. Learning rate and schedule
+    def _lr_tuple(tc: dict[str, Any] | None) -> tuple[Any, ...]:
+        return (
+            _get_nested(tc, "optimizer.type"),
+            _get_nested(tc, "optimizer.lr"),
+            _get_nested(tc, "optimizer.weight_decay"),
+            _get_nested(tc, "optimizer.grad_clip_norm"),
+            _get_nested(tc, "optimizer.betas"),
+            _get_nested(tc, "scheduler.type"),
+            _get_nested(tc, "scheduler.num_warmup_steps"),
+            _get_nested(tc, "scheduler.num_decay_steps"),
+            _get_nested(tc, "scheduler.peak_lr"),
+            _get_nested(tc, "scheduler.decay_lr"),
+        )
+
+    def _fmt_lr(tc: dict[str, Any]) -> str:
+        opt_t = _get_nested(tc, "optimizer.type")
+        lr = _get_nested(tc, "optimizer.lr")
+        wd = _get_nested(tc, "optimizer.weight_decay")
+        clip = _get_nested(tc, "optimizer.grad_clip_norm")
+        sch_t = _get_nested(tc, "scheduler.type")
+        wu = _get_nested(tc, "scheduler.num_warmup_steps")
+        dec = _get_nested(tc, "scheduler.num_decay_steps")
+        dlr = _get_nested(tc, "scheduler.decay_lr")
+        return (
+            f"{_fmt_scalar(opt_t)} lr={_fmt_scalar(lr)} (wd={_fmt_scalar(wd)}, clip={_fmt_scalar(clip)}); "
+            f"{_fmt_scalar(sch_t)} warmup={_fmt_scalar(wu)}, decay={_fmt_scalar(dec)}, decay_lr={_fmt_scalar(dlr)}"
+        )
+
+    if not both_tc:
+        lr_st, lr_test = "not compared", None
+    else:
+        lr_same = _lr_tuple(g_tc) == _lr_tuple(b_tc)
+        lr_st = "same" if lr_same else "differs"
+        lr_test = None if lr_same else f"rerun the bad setup with optimizer.lr {_fmt_scalar(_get_nested(g_tc, 'optimizer.lr'))} and matching schedule"
+    rows.append({
+        "setting": "Learning rate and schedule",
+        "good": _tc_str(g_tc, _fmt_lr),
+        "bad": _tc_str(b_tc, _fmt_lr),
+        "status": lr_st,
+        "source": "train_config.json: optimizer, scheduler",
+        "to_test": lr_test,
+        "section": "training_eval",
+    })
+
+    # 7. Seed
+    g_seed = _get_nested(g_tc, "seed")
+    b_seed = _get_nested(b_tc, "seed")
+    if not both_tc:
+        seed_st, seed_test = "not compared", None
+    else:
+        seed_st = "same" if g_seed == b_seed else "differs"
+        seed_test = None if seed_st == "same" else f"rerun the bad setup with seed {g_seed}"
+    rows.append({
+        "setting": "Seed",
+        "good": _tc_str(g_tc, lambda tc: _fmt_scalar(tc.get("seed"))),
+        "bad": _tc_str(b_tc, lambda tc: _fmt_scalar(tc.get("seed"))),
+        "status": seed_st,
+        "source": "train_config.json: seed",
+        "to_test": seed_test,
+        "section": "training_eval",
+    })
+
+    # 8. Dataset episodes / revision / image transforms
+    def _ds_tuple(tc: dict[str, Any] | None) -> tuple[Any, ...]:
+        return (
+            _get_nested(tc, "dataset.episodes"),
+            _get_nested(tc, "dataset.revision"),
+            _get_nested(tc, "dataset.image_transforms.enable"),
+            _get_nested(tc, "dataset.use_imagenet_stats"),
+            _get_nested(tc, "dataset.video_backend"),
+        )
+
+    def _fmt_ds(tc: dict[str, Any]) -> str:
+        return (
+            f"episodes={_fmt_scalar(_get_nested(tc, 'dataset.episodes'))}, "
+            f"revision={_fmt_scalar(_get_nested(tc, 'dataset.revision'))}, "
+            f"image_transforms={_fmt_scalar(_get_nested(tc, 'dataset.image_transforms.enable'))}, "
+            f"imagenet_stats={_fmt_scalar(_get_nested(tc, 'dataset.use_imagenet_stats'))}, "
+            f"video_backend={_fmt_scalar(_get_nested(tc, 'dataset.video_backend'))}"
+        )
+
+    if not both_tc:
+        ds_st, ds_test = "not compared", None
+    else:
+        ds_same = _ds_tuple(g_tc) == _ds_tuple(b_tc)
+        ds_st = "same" if ds_same else "differs"
+        ds_test = None if ds_same else f"rerun the bad setup with dataset.revision {_fmt_scalar(_get_nested(g_tc, 'dataset.revision'))} and matching dataset options"
+    rows.append({
+        "setting": "Dataset episodes / revision / image transforms",
+        "good": _tc_str(g_tc, _fmt_ds),
+        "bad": _tc_str(b_tc, _fmt_ds),
+        "status": ds_st,
+        "source": "train_config.json: dataset.episodes, dataset.revision, dataset.image_transforms.enable",
+        "to_test": ds_test,
+        "section": "training_eval",
+    })
+
+    # 9. Eval harness (stated in run file only)
+    g_eh = g_ex.get("eval_harness")
+    b_eh = b_ex.get("eval_harness")
+    if g_eh is None or b_eh is None:
+        eh_st, eh_test = "not compared", None
+    else:
+        eh_st = "same" if g_eh == b_eh else "differs"
+        eh_test = None if eh_st == "same" else f"rerun the bad setup with eval_harness {g_eh!r}"
+    rows.append({
+        "setting": "Eval harness",
+        "good": str(g_eh) if g_eh is not None else "not recorded",
+        "bad": str(b_eh) if b_eh is not None else "not recorded",
+        "status": eh_st,
+        "source": "stated in run file",
+        "to_test": eh_test,
+        "section": "training_eval",
+    })
+
+    # 10. Eval episodes
+    def _ev_tuple(tc: dict[str, Any] | None) -> tuple[Any, ...]:
+        return (
+            _get_nested(tc, "eval.n_episodes"),
+            _get_nested(tc, "eval.batch_size"),
+            _get_nested(tc, "eval.use_async_envs"),
+        )
+
+    def _fmt_ev(tc: dict[str, Any]) -> str:
+        return (
+            f"n_episodes={_fmt_scalar(_get_nested(tc, 'eval.n_episodes'))}, "
+            f"batch_size={_fmt_scalar(_get_nested(tc, 'eval.batch_size'))}, "
+            f"use_async_envs={_fmt_scalar(_get_nested(tc, 'eval.use_async_envs'))}"
+        )
+
+    if not both_tc:
+        ev_st, ev_test = "not compared", None
+    else:
+        ev_same = _ev_tuple(g_tc) == _ev_tuple(b_tc)
+        ev_st = "same" if ev_same else "differs"
+        ev_test = None if ev_same else f"rerun the bad setup with eval.use_async_envs {_fmt_scalar(_get_nested(g_tc, 'eval.use_async_envs'))} (n_episodes={_fmt_scalar(_get_nested(g_tc, 'eval.n_episodes'))})"
+    rows.append({
+        "setting": "Eval episodes",
+        "good": _tc_str(g_tc, _fmt_ev),
+        "bad": _tc_str(b_tc, _fmt_ev),
+        "status": ev_st,
+        "source": "train_config.json: eval.n_episodes, eval.batch_size, eval.use_async_envs",
+        "to_test": ev_test,
+        "section": "training_eval",
+    })
+
+    # 11. Env type / task
+    def _env_tuple(tc: dict[str, Any] | None) -> tuple[Any, ...]:
+        env = tc.get("env") if isinstance(tc, dict) else None
+        if not isinstance(env, dict):
+            return (None, None, None)
+        return (env.get("type"), env.get("task"), env.get("fps"))
+
+    def _fmt_env(tc: dict[str, Any]) -> str:
+        env = tc.get("env")
+        if not isinstance(env, dict):
+            return "none (trained without env)"
+        return f"type={_fmt_scalar(env.get('type'))}, task={_fmt_scalar(env.get('task'))}, fps={_fmt_scalar(env.get('fps'))}"
+
+    if not both_tc:
+        env_st, env_test = "not compared", None
+    else:
+        env_same = _env_tuple(g_tc) == _env_tuple(b_tc)
+        env_st = "same" if env_same else "differs"
+        env_test = None if env_same else f"rerun the bad setup with env {_fmt_env(g_tc)}"
+    rows.append({
+        "setting": "Env type / task",
+        "good": _tc_str(g_tc, _fmt_env),
+        "bad": _tc_str(b_tc, _fmt_env),
+        "status": env_st,
+        "source": "train_config.json: env.type, env.task, env.fps",
+        "to_test": env_test,
+        "section": "training_eval",
+    })
+
+    # Bookkeeping & other scalar leaves of train_config.json
+    other_rows: list[dict[str, Any]] = []
+    bookkeeping: list[dict[str, Any]] = []
+    if both_tc:
+        g_leaves = _flatten_leaves(g_tc)
+        b_leaves = _flatten_leaves(b_tc)
+        env_one_none = (g_tc.get("env") is None) != (b_tc.get("env") is None)
+        for key in sorted(set(g_leaves) | set(b_leaves)):
+            gv, bv = g_leaves.get(key), b_leaves.get(key)
+            if gv == bv:
+                continue
+            if _is_bookkeeping(key):
+                bookkeeping.append({
+                    "setting": key,
+                    "good": _fmt_scalar(gv),
+                    "bad": _fmt_scalar(bv),
+                    "source": f"train_config.json: {key}",
+                })
+                continue
+            if key in _MAIN_TC_KEYS:
+                continue
+            if any(key.startswith(pref) for pref in _SKIP_LEAF_PREFIXES):
+                continue
+            if env_one_none and key.startswith("env."):
+                continue
+            # Only scalar leaves (str, int, float, bool, None)
+            if not isinstance(gv, (str, int, float, bool, type(None))) or not isinstance(bv, (str, int, float, bool, type(None))):
+                continue
+            other_rows.append({
+                "setting": key,
+                "good": _fmt_scalar(gv),
+                "bad": _fmt_scalar(bv),
+                "status": "differs",
+                "source": f"train_config.json: {key}",
+                "to_test": f"rerun the bad setup with {key} {_fmt_scalar(gv)}",
+                "section": "other_train_config",
+            })
+
+    return rows, other_rows, bookkeeping
 
 
 def _compare_openvla(good: dict[str, Any], bad: dict[str, Any]) -> list[dict[str, Any]]:
@@ -733,7 +1277,7 @@ def _render_html(doc: dict[str, Any]) -> str:
     diffs = [r for r in doc["rows"] if r["status"] == "differs"]
     n_diff = len(diffs)
     headline = f"{n_diff} setting{'s' if n_diff != 1 else ''} differ" if n_diff != 1 else "1 setting differs"
-    skipped = [r["setting"] for r in doc["rows"] if r["status"] == "not available"]
+    skipped = [r["setting"] for r in doc["rows"] if r["status"] in ("not available", "not compared")]
     if skipped:
         headline += f" (not compared: {', '.join(skipped)})"
 
@@ -757,20 +1301,55 @@ def _render_html(doc: dict[str, Any]) -> str:
         else '<p class="none">No settings differ between the two runs.</p>'
     )
 
-    # Order table with differences first, then same / not available
-    ordered_rows = sorted(doc["rows"], key=lambda r: (0 if r["status"] == "differs" else 1))
-    table_rows = []
-    for r in ordered_rows:
-        cls = "status-diff" if r["status"] == "differs" else ("status-na" if r["status"] == "not available" else "status-same")
-        table_rows.append(
-            f'<tr class="{cls}">'
-            f'<td><strong>{esc(r["setting"])}</strong></td>'
-            f'<td>{esc(r["good"])}</td>'
-            f'<td>{esc(r["bad"])}</td>'
-            f'<td><span class="badge {cls}">{esc(r["status"])}</span></td>'
-            f'<td class="src">{esc(r["source"])}</td>'
-            f'</tr>'
+    def _render_rows(row_list: list[dict[str, Any]]) -> str:
+        ordered = sorted(row_list, key=lambda r: (0 if r["status"] == "differs" else 1))
+        out_tr = []
+        for r in ordered:
+            st = r["status"]
+            cls = "status-diff" if st == "differs" else ("status-na" if st in ("not available", "not compared") else "status-same")
+            out_tr.append(
+                f'<tr class="{cls}">'
+                f'<td><strong>{esc(r["setting"])}</strong></td>'
+                f'<td>{esc(r["good"])}</td>'
+                f'<td>{esc(r["bad"])}</td>'
+                f'<td><span class="badge {cls}">{esc(st)}</span></td>'
+                f'<td class="src">{esc(r["source"])}</td>'
+                f'</tr>'
+            )
+        return "".join(out_tr)
+
+    core_rows = [r for r in doc["rows"] if r.get("section", "core") == "core"]
+    te_rows = [r for r in doc["rows"] if r.get("section") == "training_eval"]
+    other_rows = [r for r in doc["rows"] if r.get("section") == "other_train_config"]
+    bookkeeping = doc.get("bookkeeping_differences") or []
+
+    table_rows_html = _render_rows(core_rows)
+    thead = (
+        f'<thead><tr><th>Setting</th><th>Good ({esc(doc["good_name"])})</th>'
+        f'<th>Bad ({esc(doc["bad_name"])})</th><th>Status</th><th>Where read from</th></tr></thead>'
+    )
+    te_html = (
+        f'<section><h2>Training and eval settings</h2><table>{thead}<tbody>{_render_rows(te_rows)}</tbody></table></section>'
+        if te_rows else ""
+    )
+    other_html = (
+        f'<section><h2>Other settings that differ</h2><table>{thead}<tbody>{_render_rows(other_rows)}</tbody></table></section>'
+        if other_rows else ""
+    )
+    if bookkeeping:
+        bk_trs = "".join(
+            f'<tr><td><strong>{esc(b["setting"])}</strong></td><td>{esc(b["good"])}</td>'
+            f'<td>{esc(b["bad"])}</td><td class="src">{esc(b["source"])}</td></tr>'
+            for b in bookkeeping
         )
+        bk_html = (
+            f'<details class="bookkeeping"><summary>Other differences (paths, logging) ({len(bookkeeping)})</summary>'
+            f'<table><thead><tr><th>Key</th><th>Good ({esc(doc["good_name"])})</th>'
+            f'<th>Bad ({esc(doc["bad_name"])})</th><th>Where read from</th></tr></thead>'
+            f'<tbody>{bk_trs}</tbody></table></details>'
+        )
+    else:
+        bk_html = ""
 
     # Camera panel
     cam_sections = []
@@ -833,6 +1412,8 @@ def _render_html(doc: dict[str, Any]) -> str:
   .strip {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; }}
   .strip img {{ width: 100%; height: auto; border-radius: 3px; display: block; border: 1px solid #ced4da; }}
   .na {{ color: #666; font-size: 0.85rem; }}
+  details.bookkeeping {{ margin-top: 18px; border: 1px solid #dee2e6; border-radius: 6px; padding: 10px 14px; background: #f8f9fa; }}
+  details.bookkeeping summary {{ cursor: pointer; font-weight: 600; color: #495057; }}
   footer {{ margin-top: 28px; padding-top: 12px; border-top: 1px solid #dee2e6; color: #495057; font-size: 0.9rem; font-style: italic; }}
 </style>
 </head>
@@ -848,10 +1429,13 @@ def _render_html(doc: dict[str, Any]) -> str:
 <table>
 <thead><tr><th>Setting</th><th>Good ({esc(doc["good_name"])})</th><th>Bad ({esc(doc["bad_name"])})</th><th>Status</th><th>Where read from</th></tr></thead>
 <tbody>
-{"".join(table_rows)}
+{table_rows_html}
 </tbody>
 </table>
 </section>
+{te_html}
+{other_html}
+{bk_html}
 {cam_html}
 <footer>{esc(FOOTER_TEXT)}</footer>
 </body>
@@ -867,10 +1451,13 @@ def diff_runs(good_path: str, bad_path: str, out_dir: str) -> tuple[dict[str, An
         raise ValueError(f"cannot compare different stacks: {good_raw['stack']!r} vs {bad_raw['stack']!r}")
     stack = good_raw["stack"]
 
+    bookkeeping: list[dict[str, Any]] = []
     if stack == "lerobot":
         good = _resolve_lerobot_run(good_raw, good_dir)
         bad = _resolve_lerobot_run(bad_raw, bad_dir)
         rows = _compare_lerobot(good, bad)
+        te_rows, other_rows, bookkeeping = _compare_training_eval(good, bad)
+        rows = rows + te_rows + other_rows
     else:
         good = _resolve_openvla_run(good_raw, good_dir)
         bad = _resolve_openvla_run(bad_raw, bad_dir)
@@ -907,6 +1494,7 @@ def diff_runs(good_path: str, bad_path: str, out_dir: str) -> tuple[dict[str, An
         "differences_count": n_diff,
         "differences": [r["setting"] for r in rows if r["status"] == "differs"],
         "rows": rows,
+        "bookkeeping_differences": bookkeeping,
         "cameras": cameras_json,
     }
     doc_render = dict(doc_json)

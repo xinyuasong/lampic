@@ -565,3 +565,45 @@ rows:
     command: ["diff-runs", "{runs}/robocasa_good.json", "{runs}/missing_policy.json"]
     expected_exit: 2
     expected_contains: ["lampic diff-runs:", "policy not found"]
+
+  # WP-D2: diff-runs reads training and eval settings
+  - id: wpD2-robocasa-vs-robotwin
+    group: wpD2
+    cwd: "."
+    stdin: none
+    command: ["diff-runs", "{runs}/wpD2_robocasa.json", "{runs}/wpD2_robotwin.json"]
+    expected_exit: 1
+    expected_contains: ["Training dataset", "Dataset episodes / revision / image transforms", "Eval episodes", "Env type / task"]
+    expected_not_contains: ["  - dataset.root"]
+
+  - id: wpD2-local-bad-4diffs
+    group: wpD2
+    cwd: "."
+    stdin: none
+    command: ["diff-runs", "{runs}/wpD2_case2_good.json", "{runs}/wpD2_case2_bad.json"]
+    expected_exit: 1
+    expected_contains: ["4 settings differ", "Image size", "Batch size", "GPU count", "Training steps", "batch_size 32"]
+
+  - id: wpD2-eval-harness-one-side
+    group: wpD2
+    cwd: "."
+    stdin: none
+    command: ["diff-runs", "{runs}/wpD2_case3_harness.json", "{runs}/wpD2_case3_no_harness.json"]
+    expected_exit: 0
+    expected_contains: ["0 settings differ", "Eval harness"]
+
+  - id: wpD2-control-good-vs-good
+    group: wpD2
+    cwd: "."
+    stdin: none
+    command: ["diff-runs", "{runs}/wpD2_case2_good.json", "{runs}/wpD2_case2_good.json"]
+    expected_exit: 0
+    expected_contains: ["0 settings differ"]
+
+  - id: wpD2-missing-train-config
+    group: wpD2
+    cwd: "."
+    stdin: none
+    command: ["diff-runs", "{runs}/wpD2_case3_no_harness.json", "{runs}/wpD2_case5_no_tc.json"]
+    expected_exit: 0
+    expected_contains: ["0 settings differ", "not compared:"]

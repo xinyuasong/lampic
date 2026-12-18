@@ -278,3 +278,137 @@ def test_wpD_unreadable_revision_is_not_a_difference(tmp_path: Path) -> None:
     assert rows["Checkpoint"]["status"] == "not available"
     assert rows["Checkpoint"]["to_test"] is None
     assert "not available (HfHubHTTPError)" in rows["Checkpoint"]["good"]
+
+
+def test_wpD2_training_eval_settings_and_bookkeeping(tmp_path: Path) -> None:
+    pol_good = _make_lerobot_policy(tmp_path / "pol_good")
+    pol_bad = _make_lerobot_policy(tmp_path / "pol_bad")
+    ds = _make_lerobot_dataset(tmp_path / "ds")
+
+    base_tc = {
+        "batch_size": 32,
+        "steps": 20000,
+        "seed": 1000,
+        "num_workers": 4,
+        "output_dir": "/tmp/run_good",
+        "job_name": "good_job",
+        "log_freq": 200,
+        "save_freq": 20000,
+        "checkpoint_path": None,
+        "wandb": {"enable": False, "project": "lerobot"},
+        "dataset": {
+            "repo_id": "demo/ds",
+            "root": "/tmp/ds_good",
+            "revision": None,
+            "episodes": None,
+            "image_transforms": {"enable": False},
+            "use_imagenet_stats": False,
+            "video_backend": "torchcodec",
+        },
+        "policy": {
+            "type": "smolvla",
+            "pretrained_path": "lerobot/smolvla_base",
+            "chunk_size": 50,
+            "n_action_steps": 50,
+            "n_obs_steps": 1,
+            "resize_imgs_with_padding": [512, 512],
+            "use_amp": False,
+            "device": "cuda",
+        },
+        "optimizer": {"type": "adamw", "lr": 1e-4, "weight_decay": 1e-10, "grad_clip_norm": 10.0, "betas": [0.9, 0.95]},
+        "scheduler": {"type": "cosine_decay_with_warmup", "num_warmup_steps": 1000, "num_decay_steps": 20000, "peak_lr": 1e-4, "decay_lr": 2.5e-6},
+        "eval": {"n_episodes": 50, "batch_size": 50, "use_async_envs": False},
+        "env": None,
+    }
+    bad_tc = json.loads(json.dumps(base_tc))
+    bad_tc["batch_size"] = 64
+    bad_tc["steps"] = 60000
+    bad_tc["policy"]["resize_imgs_with_padding"] = [256, 256]
+    # Bookkeeping differences must NOT be counted
+    bad_tc["output_dir"] = "/tmp/run_bad"
+    bad_tc["dataset"]["root"] = "/tmp/ds_bad"
+    bad_tc["wandb"]["project"] = "other_proj"
+
+    (pol_good / "train_config.json").write_text(json.dumps(base_tc), encoding="utf-8")
+    (pol_bad / "train_config.json").write_text(json.dumps(bad_tc), encoding="utf-8")
+
+    g_json = tmp_path / "good.json"
+    b_json = tmp_path / "bad.json"
+    g_json.write_text(json.dumps({"name": "g", "stack": "lerobot", "policy": str(pol_good), "dataset": str(ds), "gpus": 2}), encoding="utf-8")
+    b_json.write_text(json.dumps({"name": "b", "stack": "lerobot", "policy": str(pol_bad), "dataset": str(ds), "gpus": 1}), encoding="utf-8")
+
+    out = tmp_path / "out_wpD2"
+    doc, rc = diff_runs(str(g_json), str(b_json), str(out))
+    assert rc == 1
+    assert doc["differences_count"] == 4
+    assert set(doc["differences"]) == {"Image size", "Batch size", "GPU count", "Training steps"}
+    by_name = {r["setting"]: r for r in doc["rows"]}
+    assert "32x2 = 64" in by_name["Batch size"]["good"]
+    assert "64x1 = 64" in by_name["Batch size"]["bad"]
+    assert "batch_size 32" in (by_name["Batch size"]["to_test"] or "")
+    bk_keys = {b["setting"] for b in doc["bookkeeping_differences"]}
+    assert {"output_dir", "dataset.root", "wandb.project"} <= bk_keys
+    html, _ = _assert_clean_report(out)
+    assert "Training and eval settings" in html
+    assert "Other differences (paths, logging)" in html
+
+
+def test_wpD2_eval_harness_one_side_and_missing_train_config(tmp_path: Path) -> None:
+    pol_with = _make_lerobot_policy(tmp_path / "pol_with")
+    pol_no_tc = _make_lerobot_policy(tmp_path / "pol_no_tc")
+    (pol_no_tc / "train_config.json").unlink()
+    ds = _make_lerobot_dataset(tmp_path / "ds")
+
+    # Case 3: eval_harness stated on one side only -> not compared, exit 0
+    g3 = tmp_path / "g3.json"
+    b3 = tmp_path / "b3.json"
+    g3.write_text(json.dumps({"name": "g", "stack": "lerobot", "policy": str(pol_with), "dataset": str(ds), "eval_harness": "lerobot-eval"}), encoding="utf-8")
+    b3.write_text(json.dumps({"name": "b", "stack": "lerobot", "policy": str(pol_with), "dataset": str(ds)}), encoding="utf-8")
+    doc3, rc3 = diff_runs(str(g3), str(b3), str(tmp_path / "out3"))
+    assert rc3 == 0
+    assert doc3["differences_count"] == 0
+    eh = {r["setting"]: r for r in doc3["rows"]}["Eval harness"]
+    assert eh["status"] == "not compared"
+    assert eh["bad"] == "not recorded"
+    _assert_clean_report(tmp_path / "out3")
+
+    # Case 5: one folder has no train_config.json -> rows say not compared, exit 0 when nothing else differs
+    g5 = tmp_path / "g5.json"
+    b5 = tmp_path / "b5.json"
+    g5.write_text(json.dumps({"name": "with_tc", "stack": "lerobot", "policy": str(pol_with), "dataset": str(ds)}), encoding="utf-8")
+    b5.write_text(json.dumps({"name": "no_tc", "stack": "lerobot", "policy": str(pol_no_tc), "dataset": str(ds)}), encoding="utf-8")
+    doc5, rc5 = diff_runs(str(g5), str(b5), str(tmp_path / "out5"))
+    assert rc5 == 0
+    by5 = {r["setting"]: r for r in doc5["rows"]}
+    assert by5["Batch size"]["status"] == "not compared"
+    assert by5["Training steps"]["status"] == "not compared"
+    assert by5["Training dataset"]["status"] == "not compared"
+    html5, _ = _assert_clean_report(tmp_path / "out5")
+    assert "(not compared:" in html5
+
+    # Case 5b: if eval_prompt differs while train_config.json is missing -> exit 1
+    b5b = tmp_path / "b5b.json"
+    g5b = tmp_path / "g5b.json"
+    g5b.write_text(json.dumps({"name": "with_tc", "stack": "lerobot", "policy": str(pol_with), "dataset": str(ds), "eval_prompt": "OpenDrawer"}), encoding="utf-8")
+    b5b.write_text(json.dumps({"name": "no_tc", "stack": "lerobot", "policy": str(pol_no_tc), "dataset": str(ds), "eval_prompt": "CloseDrawer"}), encoding="utf-8")
+    doc5b, rc5b = diff_runs(str(g5b), str(b5b), str(tmp_path / "out5b"))
+    assert rc5b == 1
+    assert doc5b["differences"] == ["Task text"]
+    _assert_clean_report(tmp_path / "out5b")
+
+
+def test_wpD2_other_scalar_leaf_counts(tmp_path: Path) -> None:
+    pol_a = _make_lerobot_policy(tmp_path / "pol_a")
+    pol_b = _make_lerobot_policy(tmp_path / "pol_b")
+    ds = _make_lerobot_dataset(tmp_path / "ds")
+    (pol_a / "train_config.json").write_text(json.dumps({"dataset": {"repo_id": "demo/ds"}, "policy": {"use_amp": False}}), encoding="utf-8")
+    (pol_b / "train_config.json").write_text(json.dumps({"dataset": {"repo_id": "demo/ds"}, "policy": {"use_amp": True}}), encoding="utf-8")
+    ga = tmp_path / "ga.json"
+    gb = tmp_path / "gb.json"
+    ga.write_text(json.dumps({"name": "a", "stack": "lerobot", "policy": str(pol_a), "dataset": str(ds)}), encoding="utf-8")
+    gb.write_text(json.dumps({"name": "b", "stack": "lerobot", "policy": str(pol_b), "dataset": str(ds)}), encoding="utf-8")
+    doc, rc = diff_runs(str(ga), str(gb), str(tmp_path / "out_leaf"))
+    assert rc == 1
+    assert "policy.use_amp" in doc["differences"]
+    html, _ = _assert_clean_report(tmp_path / "out_leaf")
+    assert "Other settings that differ" in html

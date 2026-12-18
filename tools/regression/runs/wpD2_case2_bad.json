@@ -1,0 +1,6 @@
+{
+  "name": "bad (1x64, 256px, 60k)",
+  "stack": "lerobot",
+  "policy": "wpD2/pol_bad",
+  "gpus": 1
+}

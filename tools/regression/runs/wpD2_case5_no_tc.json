@@ -1,0 +1,5 @@
+{
+  "name": "no train_config.json",
+  "stack": "lerobot",
+  "policy": "wpD2/pol_no_tc"
+}
