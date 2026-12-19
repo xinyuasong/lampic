@@ -1,13 +1,13 @@
 """0.5.7 proposal: false alarms found by labelling flags on the top public LeRobot datasets (Dec 19)."""
 
 import numpy as np
-from test_v056 import ARM, _ds, _ep
+from test_v056 import ARM, _ds, _ep, _vf
 
 from lampic.checks import kinematics
 from lampic.checks import video as video_checks
 from lampic.config import Thresholds
 from lampic.context import build_context
-from lampic.schema import VideoFeatures
+from lampic.schema import ERROR, INFO, VideoFeatures
 
 DELTA = ["x", "y", "z", "roll", "pitch", "yaw", "gripper"]
 
@@ -106,3 +106,15 @@ def test_zero_skips_two_state_gripper():
     out = integrity.check_frozen_encoder(ds, build_context(ds))
     assert not [f for f in out if f.code in ("integrity.stuck_zero", "integrity.zero_episode")], \
         [f.message for f in out]
+
+
+def test_lone_camera_role_mismatch_is_a_note():
+    """0.5.7: a camera that behaves unlike its name, with no swap partner, is INFO (head cameras on
+    humanoids and mobile bases, wrist cameras on a still arm). A real swap stays an ERROR."""
+    lone = {i: [_vf("observation.images.wrist", 0.40), _vf("observation.images.top", 0.50)] for i in range(5)}
+    _, out = video_checks.check_camera_roles(lone, parked={})
+    roles = [f for f in out if f.code == "schema.camera_role"]
+    assert roles and all(f.severity == INFO for f in roles), out
+    swap = {i: [_vf("observation.images.wrist", 0.30), _vf("observation.images.top", 0.99)] for i in range(5)}
+    _, out = video_checks.check_camera_roles(swap, parked={})
+    assert any(f.code == "schema.camera_role_swap" and f.severity == ERROR for f in out), out

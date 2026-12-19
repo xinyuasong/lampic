@@ -535,12 +535,15 @@ def check_camera_roles(videos: dict[int, list[VideoFeatures]], min_episodes: int
                                    f"{len(per[c])} episodes, i.e. the whole dataset",
                                    camera=c, value=share[c]))
             else:
-                out.append(Finding("schema", "schema.camera_role", WARN,
+                # 0.5.7: a lone mismatch is a note. On 160 real datasets it was a head camera on a humanoid or
+                # mobile base, or a wrist camera on an arm that barely moves, every time. Only a swap partner
+                # (above) makes it a real problem.
+                out.append(Finding("schema", "schema.camera_role", INFO,
                                    f"'{c}' is named like a wrist camera but only {share[c] * 100:.0f}% of its pixels change "
                                    f"(wrist cameras see ~95-100%): check that this stream really comes from the arm",
                                    camera=c, value=share[c]))
         elif not partner:
-            out.append(Finding("schema", "schema.camera_role", WARN,
+            out.append(Finding("schema", "schema.camera_role", INFO,
                                f"'{c}' is named like a fixed camera but {share[c] * 100:.0f}% of its pixels change, "
                                f"as on a camera riding on the arm (or on a robot that drives around): check the key",
                                camera=c, value=share[c]))
