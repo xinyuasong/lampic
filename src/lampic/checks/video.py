@@ -219,6 +219,10 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                 continue
             rf = _robot_frame(ep.t, vf.t)
             mv = motion[rf] > th.moving
+            # a slow, steady move reads as still on the step-based motion signal, but the camera still
+            # sees the arm travel (ctx.busy): a long freeze during it is a frozen camera too
+            busy = ctx.busy.get(ei)
+            slow = (busy[: ep.length][rf] & ~mv) if busy is not None and len(busy) >= ep.length else np.zeros_like(mv)
             still = (vf.diff <= th.frozen_diff) & ~uni
             still[0] = False
             min_run = max(th.frozen_min_frames, int(round(th.frozen_min_s * cam_fps)))
@@ -228,7 +232,10 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                 if min_run > L:
                     continue
                 why = "the robot is moving"
-                if mv[a0: b + 1].mean() < 0.5:
+                if mv[a0: b + 1].mean() < 0.5 and (mv[a0: b + 1] | slow[a0: b + 1]).mean() >= 0.8 \
+                        and L / cam_fps >= th.frozen_still_s:
+                    why = "the robot is moving slowly"
+                elif mv[a0: b + 1].mean() < 0.5:
                     # robot still (often the first seconds): frozen if another camera keeps changing,
                     # e.g. a camera whose stream started late repeating its first picture. A fixed view of a
                     # still scene can repeat for a moment, so this needs a longer run.

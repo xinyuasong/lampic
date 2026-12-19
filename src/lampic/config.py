@@ -28,6 +28,8 @@ class Thresholds:
     gripper_overload_gap: float = 0.3  # command past a stalled gripper, share of its range (0.15-0.25 is an ordinary teleop grasp)
     gripper_overload_s: float = 3.0     # ... held this long in one stretch
     lag_min_episode_s: float = 4.0   # shorter episodes are not judged for single-episode desync
+    command_lag_s: float = 0.15      # an episode's command-to-motion delay this far from the dataset's = late commands
+    command_lag_frames: int = 3       # ...and at least this many frames
     lag_min_corr: float = 0.35       # below this the lag estimate is not trusted
     lag_warn_ms: float = 50.0        # deviation from the dataset's typical lag
     lag_error_ms: float = 100.0

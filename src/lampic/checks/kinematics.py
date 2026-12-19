@@ -358,3 +358,70 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
                                f"({abs(o[r] - mo) / sc[j].range * 100:.0f}% of range): leader/follower calibration shifted",
                                episode=eps[r].index, joint=sn[j], value=float(o[r] - mo)))
     return out
+
+
+def _lag_frames(a: np.ndarray, s: np.ndarray, lmax: int) -> tuple[int, float]:
+    """Delay (frames) by which measured position S follows command A, from the best correlation over
+    -lmax..lmax. Positive = the measured joint moves after the command (the normal servo delay)."""
+    ok = np.isfinite(a) & np.isfinite(s)
+    a, s = a[ok] - np.mean(a[ok]), s[ok] - np.mean(s[ok])
+    n = len(a)
+    best, bk = -2.0, 0
+    for k in range(-lmax, lmax + 1):
+        x, y = (a[: n - k], s[k:]) if k >= 0 else (a[-k:], s[: n + k])
+        if len(x) < 10:
+            continue
+        sx, sy = x.std(), y.std()
+        if sx < 1e-12 or sy < 1e-12:
+            continue
+        c = float(((x - x.mean()) * (y - y.mean())).mean() / (sx * sy))
+        if c > best:
+            best, bk = c, k
+    return bk, best
+
+
+def check_command_lag(ds: Dataset, ctx: Context, lag_s: float = 0.15, min_frames: int = 3) -> list[Finding]:
+    """Commands recorded late or early in some episodes: the delay between a joint's command and its
+    measured motion differs from the rest of the dataset (a leader-arm stream that lagged, a
+    timestamp offset). A policy trained on it learns to act late."""
+    out: list[Finding] = []
+    eps = [e for e in ds.episodes if e.state is not None and e.action is not None
+           and e.state.shape[1] == e.action.shape[1] and e.length > 20]
+    if len(eps) < 5:
+        return out
+    sn = eps[0].names["observation.state"]
+    if not paired_spaces(sn, eps[0].names["action"]):
+        return out
+    sc = ctx.scales.get("observation.state", [])
+    fps = float(ds.fps or ctx.fps or 30)
+    lmax = max(min_frames * 3, int(round(0.6 * fps)))
+    lags: dict[int, float] = {}
+    for e in eps:
+        ks = []
+        for j in range(min(e.state.shape[1], len(sc))):
+            if is_gripper(sn[j]) or RATE_LIKE.search(str(sn[j])):
+                continue
+            a, x = e.action[:, j], e.state[:, j]
+            if np.nanstd(x) < 0.05 * sc[j].range or np.nanstd(a) < 0.05 * sc[j].range:
+                continue
+            k, c = _lag_frames(a, x, lmax)
+            if c >= 0.8 and abs(k) < lmax:
+                ks.append(k)
+        if len(ks) >= 2:
+            lags[e.index] = float(np.median(ks))
+    if len(lags) < 5:
+        return out
+    v = np.array(list(lags.values()))
+    med = float(np.median(v))
+    lim = max(min_frames, lag_s * fps)
+    for ei, k in lags.items():
+        dev = k - med
+        if abs(dev) >= lim:
+            ms = abs(dev) / fps * 1000
+            out.append(Finding("sign", "sign.command_lag", ERROR,
+                               f"commands are {ms:.0f} ms {'late' if dev < 0 else 'early'} in this episode: the arm "
+                               f"follows its command after {k / fps * 1000:.0f} ms here vs {med / fps * 1000:.0f} ms "
+                               f"typical. A policy trained on it learns to act {'late' if dev < 0 else 'early'}. "
+                               f"Shift the action column by {abs(int(round(dev)))} frames, or drop the episode",
+                               episode=ei, value=float(dev / fps)))
+    return out

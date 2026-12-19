@@ -198,6 +198,7 @@ _HOLD_HEADINGS = {
     "spikes.zero_dropout": "Glitches and dropouts",
     "spikes.zero_frame": "Glitches and dropouts",
     "sign.inverted": "Inverted joint or gripper sign",
+    "sign.command_lag": "Commands recorded late",
     "gripper.polarity_flip": "Inverted joint or gripper sign",
     "gripper.scale_mixed": "Mixed gripper scale",
     "integrity.nan": "Data integrity error",

@@ -221,6 +221,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
     findings += safe("spikes", kinematics.check_spikes, ds, ctx)
     findings += safe("spikes", kinematics.check_pose_targets, ds, ctx)
     findings += safe("sign", kinematics.check_sign, ds, ctx)
+    findings += safe("sign", kinematics.check_command_lag, ds, ctx, th.command_lag_s, th.command_lag_frames)
     findings += safe("gripper", gripper.check_gripper, ds, ctx, target, grippers, th.gripper_overload_gap,
                      th.gripper_overload_s)
     findings += safe("flat", stats.check_stats_file, ds, ctx)
