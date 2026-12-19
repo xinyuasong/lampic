@@ -78,6 +78,26 @@ def _groups(names: list[str], rx: re.Pattern, parts: str) -> dict[str, list[int]
     return {p: [d[c] for c in parts] for p, d in found.items() if all(c in d for c in parts)}
 
 
+def _looks_like_delta(ds: Dataset, feat: str, cols: list[int]) -> bool:
+    """x/y/z that swing both ways around 0 on at least two axes are a step or velocity command
+    (Bridge, RT-1, DROID conversions), not a position: there exactly 0 is a normal pause. A real
+    position in the robot's base frame sits on one side of 0 on most axes (x ahead, z above)."""
+    both = 0
+    for c in cols:
+        vals = [e.signals[feat][:, c] for e in ds.episodes
+                if e.signals.get(feat) is not None and e.signals[feat].shape[1] > c]
+        if not vals:
+            return False
+        v = np.concatenate(vals)
+        v = v[np.isfinite(v) & (v != 0)]
+        if len(v) < 20:
+            return False
+        pos = float(np.mean(v > 0))
+        if 0.2 <= pos <= 0.8:
+            both += 1
+    return both >= 2
+
+
 def _pose_zero_runs(ds: Dataset, feat: str) -> dict[int, list[tuple[str, int, int, int]]]:
     """Episode -> [(group, first, last, length)] where a 3-D position (x, y, z) reads exactly 0.0 on
     all three axes. A real position is never exactly (0, 0, 0) frame after frame: it is a tracker or
@@ -97,14 +117,16 @@ def _pose_zero_runs(ds: Dataset, feat: str) -> dict[int, list[tuple[str, int, in
             z += int(zz.sum())
             n += len(zz)
         zero_share[g] = z / n if n else 1.0
+    delta = {g: _looks_like_delta(ds, feat, cols) for g, cols in groups.items()}
     out: dict[int, list] = {}
     for e in ds.episodes:
         X = e.signals.get(feat)
         if X is None:
             continue
         for g, cols in groups.items():
-            if zero_share[g] > 0.5 or X.shape[1] <= max(cols):
-                continue  # mostly zero: an unused group, the dead-joint checks cover it
+            if zero_share[g] > 0.5 or delta[g] or X.shape[1] <= max(cols):
+                continue  # mostly zero: an unused group (dead-joint checks cover it); or a delta /
+                # velocity command, where (0, 0, 0) just means "hold still this step"
             for a, b in _runs(np.all(X[:, cols] == 0, axis=1)):
                 if b - a + 1 >= 2 or a == 0:
                     out.setdefault(e.index, []).append((g, a, b, len(X)))

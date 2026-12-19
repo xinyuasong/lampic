@@ -199,9 +199,10 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                                            f"{cam}: {len(gaps)} timestamp gaps (~{lost} frames dropped, largest {dt.max() * 1000:.0f} ms)",
                                            episode=ei, camera=cam, frames=(i, i + 1), value=float(lost),
                                            thumbs=_thumbs(vf, [i, i + 1])))
-            # black / uniform frames
+            # black / uniform frames (not on depth streams: a depth map rendered as video is dark and
+            # low-contrast by design, so the RGB thresholds read every frame of it as black)
             uni = vf.luma_std < th.uniform_std
-            if uni.any():
+            if uni.any() and "depth" not in cam.lower():
                 k = int(uni.sum())
                 first = int(np.argmax(uni))
                 black = bool(np.median(vf.luma[uni]) < th.black_luma)
