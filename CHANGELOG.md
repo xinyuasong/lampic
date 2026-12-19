@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.8
+
+Fixed
+- A plain `pip install lampic` (no video decoder) no longer reads as a clean camera result. The run still checks
+  every joint, then says so in four places: a warning line at the start, "(cameras NOT checked)" in the PASS or FAIL
+  line, a whole-dataset warning `video.not_checked` in the report and the JSON, and a last line with
+  `pip install "lampic[video]"`. With `--fail-on warn` that warning fails the run. `--no-video` stays quiet.
+- `lampic export` stops with a clear message when the dataset has video and the decoder is missing. It used to write
+  a copy with every camera left out. `--no-video` still exports the joints only.
+- Short camera faults outside the video sample are now caught on the default run (LeRobot mp4 video). Each episode
+  left out of the sample gets a quick look, one frame every half second for the whole episode. It seeks when key
+  frames are close together and decodes straight through when they are far apart. An episode with a blank frame, or
+  with two looks in a row that show the same picture while the arm is not parked, is decoded in full (up to
+  `--video-episodes` more episodes), and the usual video checks decide on it. Camera roles, swaps, scene changes and
+  camera lag are still measured on the sample only. On 50 ALOHA transfer-cube episodes with a 1.5 s black or 2 s
+  frozen camera in 10 of them, the default run now holds back 10 of 10 of each (0.5.7: 4 of 10 each), with no clean
+  episode held. Default-run time on that clean set went from 8.3 s to 8.9 s (4-core cloud box); on 18 public
+  datasets the audit took up to about 30% longer where the quick look sent extra episodes to a full decode.
+  On those 18 datasets (20 episodes each, `--video-episodes 5`) the default run holds back 9 more episodes on 3
+  datasets, and `--full-video` on 0.5.7 holds back every one of them too.
+
+Tests
+- `tests/test_v058.py`.
+
 ## 0.5.7
 
 New

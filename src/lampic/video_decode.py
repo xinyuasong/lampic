@@ -105,6 +105,57 @@ def mean_image_mp4(path: str, from_ts: float, to_ts: float | None, n: int = 12) 
         return None
 
 
+def looks_mp4(path: str, from_ts: float, to_ts: float | None, step_s: float = 0.5):
+    """Yield (seconds on the episode clock, 80x60 gray frame) for one frame every STEP_S seconds of
+    an episode. Seeks to each look when key frames are close together (LeRobot encodes with one
+    every 2 frames), and decodes straight through when they are far apart, where every seek would
+    decode most of the gap anyway. Yields nothing for a file that cannot be read."""
+    try:
+        c = _open(path)
+        s = c.streams.video[0]
+        tb = float(s.time_base)
+        end = to_ts
+        if end is None:
+            end = s.duration * tb if s.duration else (c.duration / 1e6 if c.duration else None)
+        if end is None or end <= from_ts:
+            return
+        rate = float(s.average_rate or s.guessed_rate or 30)
+        times = list(np.arange(from_ts + step_s / 2, end, step_s))
+        seek = True
+        k = 0
+        while k < len(times):
+            t = times[k]
+            if seek:
+                c.seek(int(t / tb), stream=s, backward=True, any_frame=False)
+            n = 0
+            for frame in c.decode(s):
+                if frame.pts is None:
+                    continue
+                n += 1
+                ft = frame.pts * tb
+                if ft >= end:
+                    return
+                if ft < t - 0.5 / rate:
+                    continue
+                rgb = frame.to_ndarray(format="rgb24", width=SMALL_W, height=SMALL_H)
+                yield ft - from_ts, cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                k += 1
+                while k < len(times) and times[k] <= ft:
+                    k += 1
+                if k >= len(times):
+                    return
+                t = times[k]
+                if seek and n > max(3, step_s * rate / 2):
+                    seek = False          # key frames far apart: keep decoding forward from here
+                if seek:
+                    break
+            else:
+                return
+    except Exception:
+        _containers.pop(path, None)
+        return
+
+
 def decode_frames(frames: list[tuple[float, bytes]]) -> Decoded:
     ts, thumbs, gray, errors = [], [], [], []
     bad = 0

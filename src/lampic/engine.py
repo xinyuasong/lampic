@@ -29,6 +29,14 @@ from .config import Thresholds
 from .context import Context, build_context
 from .schema import ERROR, INFO, SEVERITY_RANK, WARN, Dataset, Finding, VideoFeatures
 
+# Quick-look screen (episodes left out of the video sample). Two looks half a second apart show the
+# same picture when their mean gray-level change (0-255, 80x60) is at or below SCREEN_SAME: a repeated
+# frame decodes to within a few hundredths, while even a slow arm move changes the picture by 0.25 or
+# more. The arm counts as not parked when its mean motion between the two looks is above
+# SCREEN_MOVING (the 0.5.7 frozen check also catches freezes during slow moves, so this is low).
+SCREEN_SAME = 0.1
+SCREEN_MOVING = 0.05
+
 CHECKS = [
     ("schema", "Broken or mislabelled columns"),
     ("integrity", "Bad values, stuck sensors, duplicates"),
@@ -137,9 +145,42 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
     return ei, vf
 
 
-def _mean_job(job):
-    _, ref = job
-    return vd.mean_image_mp4(ref.path, ref.from_ts, ref.to_ts)
+def _light_job(job) -> tuple[np.ndarray | None, float]:
+    """One camera of one episode: its average picture, and (when MOTION is given) the quick-look
+    score of _screen_score. Scored here, in the worker, so only two small values come back."""
+    _, ref, motion, fps, th = job
+    img = vd.mean_image_mp4(ref.path, ref.from_ts, ref.to_ts)
+    if motion is None:
+        return img, 0.0
+    return img, _screen_score(vd.looks_mp4(ref.path, ref.from_ts, ref.to_ts), ref.key, motion, fps, th)
+
+
+def _screen_score(looks, camera: str, motion: np.ndarray | None, fps: float, th: Thresholds) -> float:
+    """How strongly a quick look at one camera suggests a short camera fault: 2 for a blank frame,
+    1 for two looks in a row that show the same picture while the arm is not parked, 0 for neither.
+    LOOKS yields (seconds on the episode clock, 80x60 gray frame); it stops at the first hit."""
+    blank_ok = "depth" not in camera.lower()
+    prev = None
+    for t, g in looks:
+        if blank_ok and float(g.std()) < th.uniform_std:
+            return 2.0
+        if prev is not None and motion is not None and len(motion):
+            pt, pg = prev
+            if float(np.abs(g.astype(np.int16) - pg).mean()) <= SCREEN_SAME:
+                seg = motion[max(int(pt * fps), 0):min(int(t * fps) + 1, len(motion))]
+                if len(seg) and float(np.mean(seg)) > SCREEN_MOVING:
+                    return 1.0
+        prev = (t, g)
+    return 0.0
+
+
+def _camera_names(ds: Dataset) -> list[str]:
+    """Cameras the dataset has, whether or not their videos were loaded (LeRobot leaves the video
+    references out when video is off, so look at the declared features too)."""
+    names = {ref.key for ep in ds.episodes for ref in ep.videos}
+    names |= {k for k, v in (ds.features or {}).items()
+              if isinstance(v, dict) and v.get("dtype") in ("video", "image")}
+    return sorted(names)
 
 
 def _map_jobs(fn, jobs, workers):
@@ -190,7 +231,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
               video: bool = True, all_loaded: bool = True, progress=None,
               target: str | None = None, grippers: list[str] | None = None,
               norm_stats: dict | None = None, video_episodes: int | None = None,
-              on_joints_done=None) -> AuditResult:
+              on_joints_done=None, video_missing_extra: bool = False) -> AuditResult:
     th = th or Thresholds()
     t0 = time.time()
     full = ds
@@ -231,6 +272,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
     lag: list[sync.LagEstimate] = []
     jobs = []
     light_jobs: list = []
+    screen_hits: set[int] = set()
     mean_imgs: dict[int, dict[str, np.ndarray]] = {}
     if video:
         vids = [ep for ep in ds.episodes if ep.videos]
@@ -247,14 +289,39 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                     idle_share.append((float(np.mean(m <= th.moving)), i))
             extra = [i for sh, i in sorted(idle_share, reverse=True) if sh >= 0.5][:video_episodes]
             pick = sorted(set(pick) | set(extra))
+            # every episode gets an average picture for the split check (a dozen seeks each, the same
+            # way for all). The episodes left out of the sample also get a quick look for short camera
+            # faults (a frame every half second): one with a blank frame, or with two looks in a row
+            # that show the same picture while the arm is not parked, is decoded in full too, so the
+            # usual video checks decide on it
+            workers = workers or max(1, min(os.cpu_count() or 1, 8))
+            picked = {vids[i].index for i in pick}
+            light_jobs = [(ep.index, ref, ctx.motion.get(ep.index), ep.fps, th)
+                          for ep in vids for ref in ep.videos if ref.kind == "mp4"]
+            if light_jobs and on_joints_done is not None:
+                on_joints_done(list(findings))
+                on_joints_done = None
+            # sampled episodes only need the picture: their full decode looks at every frame anyway
+            light_jobs = [(ei, ref, None if ei in picked else m, fps, t) for ei, ref, m, fps, t in light_jobs]
+            scores: dict[int, float] = {}
+            for (ei, ref, *_), (img, score) in zip(light_jobs, _map_jobs(_light_job, light_jobs, workers),
+                                                   strict=False):
+                if img is not None:
+                    mean_imgs.setdefault(ei, {})[ref.key] = img
+                scores[ei] = max(scores.get(ei, 0.0), score)
+            pos = {ep.index: i for i, ep in enumerate(vids)}
+            hits = [(sc, pos[ei]) for ei, sc in scores.items() if sc > 0 and ei not in picked]
+            screen_extra = [i for _, i in sorted(hits, reverse=True)][:video_episodes]
+            pick = sorted(set(pick) | set(screen_extra))
+            screen_hits = {vids[i].index for i in screen_extra}
+            why = "evenly spread, plus those where the arm is mostly still"
+            if screen_extra:
+                why += f", plus {len(screen_extra)} where a quick look found a blank or unchanging picture"
             findings.append(Finding("video", "video.sampled", INFO,
-                                    f"video decoded for {len(pick)} of {len(vids)} episodes (evenly spread, plus those where the arm is "
-                                    f"mostly still) "
+                                    f"video decoded for {len(pick)} of {len(vids)} episodes ({why}) "
                                     f"(episodes {', '.join(str(vids[i].index) for i in pick)}); the joint checks cover "
                                     f"all {len(ds.episodes)}. Run with --full-video to check every episode's video",
                                     value=float(len(pick))))
-            # every episode (sampled ones too, so all pictures are made the same way)
-            light_jobs = [(ep.index, ref) for ep in vids for ref in ep.videos if ref.kind == "mp4"]
             vids = [vids[i] for i in pick]
         for ep in vids:
             for ref in ep.videos:
@@ -286,30 +353,40 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                             progress(done, len(jobs))
             except PermissionError:
                 _run_serial()
-        if light_jobs:
-            # the episodes left out of the sample still get an average picture (a dozen seeks each)
-            # so the split check can compare every episode with its neighbours
-            for (ei, ref), img in zip(light_jobs, _map_jobs(_mean_job, light_jobs, workers), strict=False):
-                if img is not None:
-                    mean_imgs.setdefault(ei, {})[ref.key] = img
-        sees = video_checks.camera_sees_motion(ctx, videos, ds, th)
+        # dataset-wide measures (what each camera sees, camera roles, swaps, scene changes, camera lag)
+        # come from the sample only: the episodes the quick look sent in are there because they look
+        # faulty, and would skew them in a way --full-video does not
+        pooled = {ei: v for ei, v in videos.items() if ei not in screen_hits}
+        sees = video_checks.camera_sees_motion(ctx, pooled, ds, th)
         findings += safe("video", video_checks.check_video, ds, ctx, videos, th, sees)
         # frames lost while recording show up twice: the metadata segment is short (schema) and the
         # decoded video is short (video). The video finding names the cause and where; keep that one.
         lost = {(f.episode, f.camera) for f in findings if f.code == "video.missing_frames"}
         findings = [f for f in findings if not (f.code == "schema.video_span" and (f.episode, f.camera) in lost)]
-        findings += safe("video", video_checks.check_camera_swap, videos)
+        findings += safe("video", video_checks.check_camera_swap, pooled)
         still = {ei for ei, m in ctx.motion.items() if len(m) and float(np.mean(m > th.idle_deadband)) < 0.1}
-        cams = sorted({vf.camera for vfs in videos.values() for vf in vfs})
+        cams = sorted({vf.camera for vfs in pooled.values() for vf in vfs})
         parked = video_checks.parked_cameras(ds, cams)
-        roles, rf = video_checks.check_camera_roles(videos, still_episodes=still, parked=parked)
+        roles, rf = video_checks.check_camera_roles(pooled, still_episodes=still, parked=parked)
         findings += rf
-        findings += safe("video", video_checks.check_scene_change, ds, ctx, videos, th, roles)
-        lf, lag = sync.check_lag(ds, ctx, videos, th, roles)
+        findings += safe("video", video_checks.check_scene_change, ds, ctx, pooled, th, roles)
+        lf, lag = sync.check_lag(ds, ctx, pooled, th, roles)
         findings += lf
         checks_run += ["video", "lag"]
     else:
         roles = {}
+        if video_missing_extra:
+            cams = _camera_names(ds)
+            if cams:
+                # a plain `pip install lampic` has no video decoder: say so in the report and the JSON,
+                # not only in one stderr line, so a PASS is never read as "the cameras are fine"
+                more = f" and {len(cams) - 3} more" if len(cams) > 3 else ""
+                findings.append(Finding(
+                    "video", "video.not_checked", WARN,
+                    f"camera checks did not run: the dataset has {len(cams)} camera{'s' if len(cams) != 1 else ''} "
+                    f"({', '.join(cams[:3])}{more}) but the video decoder is not installed. Black, frozen, lost "
+                    f"or torn frames and camera lag were not checked. Install it with "
+                    f"pip install \"lampic[video]\" and run again", value=float(len(cams))))
     findings += safe("split", split.check_split, ds, ctx, videos, roles, mean_imgs)
     checks_run.append("split")
     return AuditResult(full, ctx, findings, lag, videos, th, time.time() - t0, checks_run)

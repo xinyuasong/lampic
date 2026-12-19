@@ -508,9 +508,12 @@ def _run_audit_cmd(args, log) -> int:
         return 2
 
     if not args.no_video and not _have_video():
-        # plain `pip install lampic`: run every non-camera check rather than stopping
+        # plain `pip install lampic`: run every non-camera check rather than stopping, and say so
+        # again in the report, the JSON and at the end of the summary (video.not_checked)
         args.no_video = True
-        print('lampic: camera checks skipped (they need: pip install "lampic[video]")', file=sys.stderr)
+        args.video_missing_extra = True
+        print('lampic: WARNING camera checks will not run (they need: pip install "lampic[video]")',
+              file=sys.stderr)
     try:
         th = apply_overrides(Thresholds(), args.set)
         ds, eps = _load_source(args, log)
@@ -562,6 +565,7 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
                     all_loaded=(eps is None and args.max_episodes is None), progress=progress,
                     video_episodes=None if args.full_video else args.video_episodes,
                     on_joints_done=on_joints_done,
+                    video_missing_extra=getattr(args, "video_missing_extra", False),
                     **_check_args(args))
     os.makedirs(args.out, exist_ok=True)
     dpath = None
@@ -698,6 +702,9 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
     q, w = doc["quarantine_episodes"], [i for i in doc["warn_episodes"] if i not in doc["quarantine_episodes"]]
     out = []
     head = f"{s['episodes_checked']} episodes checked in {s['seconds']} s"
+    no_cams = any(f["code"] == "video.not_checked" for f in doc["dataset_findings"])
+    if no_cams:
+        head += " (cameras NOT checked)"
     if s["passed"] and not q and not w:
         out.append(f"\nPASS  {head}: nothing to keep out of training")
     else:
@@ -760,6 +767,8 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
 
     out.append(f"\nWhy, with plots and frames: {hpath}")
     out.append(f"Verdicts for scripts:      {qpath}" + (f"\nDetected objects:          {dpath}" if dpath else ""))
+    if no_cams:
+        out.append('\nCameras were NOT checked. Install the video decoder and run again: pip install "lampic[video]"')
     return "\n".join(out)
 
 
@@ -770,9 +779,12 @@ def _run_export_cmd(args, log) -> int:
     from .report import quarantine
 
     if not args.no_video and not _have_video():
-        # plain `pip install lampic`: run every non-camera check rather than stopping
+        # plain `pip install lampic`: run every non-camera check rather than stopping, and say so
+        # again in the report, the JSON and at the end of the summary (video.not_checked)
         args.no_video = True
-        print('lampic: camera checks skipped (they need: pip install "lampic[video]")', file=sys.stderr)
+        args.video_missing_extra = True
+        print('lampic: WARNING camera checks will not run (they need: pip install "lampic[video]")',
+              file=sys.stderr)
     try:
         th = apply_overrides(Thresholds(), args.set)
         ds, eps = _load_source(args, log)
@@ -783,6 +795,13 @@ def _run_export_cmd(args, log) -> int:
         return 2
     if not ds.episodes:
         print(f"lampic: no episodes loaded from {args.source}: nothing to export", file=sys.stderr)
+        return 2
+    from .engine import _camera_names
+
+    if getattr(args, "video_missing_extra", False) and _camera_names(ds):
+        # without the decoder the copy would leave out every camera and its camera checks: stop
+        print('lampic: this dataset has video, and exporting it needs the video decoder: '
+              'pip install "lampic[video]" (or pass --no-video to export the joints only)', file=sys.stderr)
         return 2
     try:
         from .export import _check_out_dir
