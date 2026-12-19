@@ -219,6 +219,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
     findings += safe("idle", stats.check_idle, ds, ctx, deadband=th.idle_deadband, min_tail_s=th.idle_tail_s,
                      min_tail_frac=th.idle_tail_frac)
     findings += safe("spikes", kinematics.check_spikes, ds, ctx)
+    findings += safe("spikes", kinematics.check_pose_targets, ds, ctx)
     findings += safe("sign", kinematics.check_sign, ds, ctx)
     findings += safe("gripper", gripper.check_gripper, ds, ctx, target, grippers, th.gripper_overload_gap,
                      th.gripper_overload_s)
@@ -298,7 +299,9 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         findings = [f for f in findings if not (f.code == "schema.video_span" and (f.episode, f.camera) in lost)]
         findings += safe("video", video_checks.check_camera_swap, videos)
         still = {ei for ei, m in ctx.motion.items() if len(m) and float(np.mean(m > th.idle_deadband)) < 0.1}
-        roles, rf = video_checks.check_camera_roles(videos, still_episodes=still)
+        cams = sorted({vf.camera for vfs in videos.values() for vf in vfs})
+        parked = video_checks.parked_cameras(ds, cams)
+        roles, rf = video_checks.check_camera_roles(videos, still_episodes=still, parked=parked)
         findings += rf
         findings += safe("video", video_checks.check_scene_change, ds, ctx, videos, th, roles)
         lf, lag = sync.check_lag(ds, ctx, videos, th, roles)

@@ -13,6 +13,11 @@ GRIPPER = re.compile(r"(gripper|grip|claw|finger|hand)", re.I)
 # readings that are not a position: they flicker with sensor noise and jump when a move starts, so
 # they say nothing about *whether* the arm moves (torque, velocity, motor current, temperature, force)
 RATE_LIKE = re.compile(r"(torq|effort|current|load|vel|speed|temp|force|wrench|accel)", re.I)
+# commands that drive a mobile base (LeKiwi/Innate Mars 'x.vel'/'theta.vel', 'base_vx', 'cmd_vel.linear_x',
+# ALOHA mobile 'linear_vel'/'angular_vel'): when they are non-zero the whole robot moves and so does
+# every camera on it, even while the arm joints stand still
+BASE_CMD = re.compile(r"(^|[._\s])(x|y|z|theta|yaw|omega)[._]?vel(ocity)?$|^base[._]|[._]base[._]|cmd_vel|"
+                      r"(linear|angular)[._]?vel|^(vx|vy|wz)$", re.I)
 
 
 @dataclass
@@ -47,6 +52,10 @@ class Context:
     scales: dict[str, list[JointScale]] = field(default_factory=dict)  # feature -> per joint
     motion: dict[int, np.ndarray] = field(default_factory=dict)        # episode -> per-frame motion
     motion_peak: dict[int, np.ndarray] = field(default_factory=dict)   # episode -> busiest joint's motion
+    # episode -> per frame: a joint drifts by a visible amount within +-0.5 s (slow, careful moves that a
+    # per-frame step test calls "still") or a mobile-base command is non-zero
+    busy: dict[int, np.ndarray] = field(default_factory=dict)
+    base: dict[int, np.ndarray] = field(default_factory=dict)           # episode -> base commanded to move
     all_loaded: bool = True
 
 
@@ -119,6 +128,88 @@ def motion_signal(ep: Episode, ctx: Context, peak: bool = False) -> np.ndarray:
     return np.concatenate([[0.0], m])
 
 
+def base_columns(names: list[str] | None) -> list[int]:
+    """Action columns that command a mobile base (velocities), by name."""
+    return [j for j, n in enumerate(names or []) if BASE_CMD.search(str(n))]
+
+
+def base_moving(ep: Episode, ctx: Context, level: float = 0.05) -> np.ndarray:
+    """Per frame: some base-velocity command is away from zero by more than LEVEL of its usual size."""
+    a = ep.signals.get("action")
+    cols = base_columns(ep.names.get("action")) if a is not None else []
+    if not cols:
+        return np.zeros(ep.length, dtype=bool)
+    sc = ctx.scales.get("action", [])
+    out = np.zeros(len(a), dtype=bool)
+    for j in cols:
+        if j >= a.shape[1]:
+            continue
+        big = max(abs(sc[j].lo), abs(sc[j].hi)) if j < len(sc) else float(np.nanmax(np.abs(a[:, j])))
+        if big <= 1e-9:
+            continue
+        out |= np.nan_to_num(np.abs(a[:, j])) > level * big
+    return out[: ep.length] if len(out) >= ep.length else np.concatenate([out, np.zeros(ep.length - len(out), bool)])
+
+
+def _window_range(x: np.ndarray, k: int) -> np.ndarray:
+    """Per frame: max - min of x over frames i-k..i+k (x: (T, D)); edges padded with the edge value."""
+    xp = np.pad(x, ((k, k), (0, 0)), mode="edge")
+    win = np.lib.stride_tricks.sliding_window_view(xp, 2 * k + 1, axis=0)   # (T, D, 2k+1)
+    return win.max(axis=-1) - win.min(axis=-1)
+
+
+SIDE_PREFIX = re.compile(r"^(left|right)", re.I)
+
+
+def parked_sides(ds: Dataset, feat: str = "observation.state", ratio: float = 0.1) -> dict[str, list[int]]:
+    """Sides of a two-armed robot that stay put over the whole dataset (a bimanual rig run one-handed):
+    side -> its columns. A side counts as parked when its joints' median p1..p99 range is under RATIO
+    of the other side's."""
+    eps = [e for e in ds.episodes if e.signals.get(feat) is not None and len(e.signals[feat]) > 1]
+    names = (eps[0].names.get(feat) or []) if eps else []
+    if not names:
+        return {}
+    X = np.concatenate([e.signals[feat] for e in eps if e.signals[feat].shape[1] == len(names)])
+    if not len(X):
+        return {}
+    rng = np.nanpercentile(X, 99, axis=0) - np.nanpercentile(X, 1, axis=0)
+    cols: dict[str, list[int]] = {}
+    for j, n in enumerate(names):
+        m = SIDE_PREFIX.match(str(n))
+        if m:
+            cols.setdefault(m.group(1).lower(), []).append(j)
+    if set(cols) != {"left", "right"}:
+        return {}
+    spread = {k: float(np.median(rng[v])) for k, v in cols.items()}
+    return {k: v for k, v in cols.items()
+            if spread[k] < ratio * spread["right" if k == "left" else "left"]}
+
+
+def drifting(ep: Episode, ctx: Context, win_s: float = 0.5, frac: float = 0.02,
+             skip: list[int] | None = None) -> np.ndarray:
+    """Per frame: some position joint travels more than FRAC of its full range within +-WIN_S. A slow,
+    careful move (lifting something heavy, a teleoperator easing the arm in) changes a joint by a
+    small fraction of its usual per-frame step, so the step-based motion signal reads it as still;
+    the camera still sees the arm move."""
+    feat = "observation.state" if ep.state is not None else "action"
+    x = ep.signals.get(feat)
+    sc = ctx.scales.get(feat, [])
+    if x is None or len(x) < 3 or not sc:
+        return np.zeros(ep.length, dtype=bool)
+    keep = position_columns(ep.names.get(feat), x.shape[1])
+    keep &= np.array([j < len(sc) and sc[j].range > 1e-6 for j in range(x.shape[1])])
+    for j in skip or []:
+        if j < len(keep):
+            keep[j] = False   # a parked arm's range is sensor jitter: any wobble would read as a big drift
+    if not keep.any():
+        return np.zeros(ep.length, dtype=bool)
+    rng = np.array([sc[j].range for j in range(x.shape[1]) if keep[j]])
+    k = max(1, int(round(win_s * (ep.fps or ctx.fps or 30))))
+    w = _window_range(np.nan_to_num(x[:, keep].astype(np.float64)), k) / rng
+    out = (w > frac).any(axis=1)
+    return out[: ep.length] if len(out) >= ep.length else np.concatenate([out, np.zeros(ep.length - len(out), bool)])
+
+
 def build_context(ds: Dataset) -> Context:
     ctx = Context(fps=ds.fps)
     feats = set()
@@ -130,7 +221,10 @@ def build_context(ds: Dataset) -> Context:
             continue
         D = max(m.shape[1] for m in mats)
         ctx.scales[f] = [_scale([m[:, j] for m in mats if m.shape[1] > j]) for j in range(D)]
+    parked = [j for v in parked_sides(ds).values() for j in v]
     for ep in ds.episodes:
         ctx.motion[ep.index] = motion_signal(ep, ctx)
         ctx.motion_peak[ep.index] = motion_signal(ep, ctx, peak=True)
+        ctx.base[ep.index] = base_moving(ep, ctx)
+        ctx.busy[ep.index] = drifting(ep, ctx, skip=parked if ep.state is not None else None) | ctx.base[ep.index]
     return ctx

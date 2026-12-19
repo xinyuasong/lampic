@@ -241,11 +241,49 @@ def _half_lags(ep, m: np.ndarray, vf: VideoFeatures, cw, th) -> list[float]:
     return res
 
 
+def _mask_base_motion(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
+                      pad_s: float = 0.5) -> dict[int, list[VideoFeatures]]:
+    """On a mobile robot, driving or turning the base moves every camera while the arm joints stand
+    still, so that image motion has nothing to do with joint timing. Blank those frames (plus PAD_S
+    either side) before matching camera motion to joint motion."""
+    import dataclasses
+
+    base = getattr(ctx, "base", {}) or {}
+    if not any(np.any(b) for b in base.values()):
+        return videos
+    eps = {e.index: e for e in ds.episodes}
+    out: dict[int, list[VideoFeatures]] = {}
+    for ei, vfs in videos.items():
+        b = base.get(ei)
+        ep = eps.get(ei)
+        if b is None or ep is None or not np.any(b):
+            out[ei] = vfs
+            continue
+        k = max(1, int(round(pad_s * (ep.fps or 30))))
+        wide = np.convolve(b.astype(float), np.ones(2 * k + 1), mode="same") > 0
+        new = []
+        for vf in vfs:
+            if len(vf.t) < 2:
+                new.append(vf)
+                continue
+            bad = np.interp(vf.t, ep.t[: len(wide)], wide[: len(ep.t)].astype(float)) > 0
+            fl = vf.flow.astype(np.float64).copy()
+            fl[bad] = np.nan
+            fc = vf.flow_cells
+            if fc is not None and len(fc) == len(vf.t):
+                fc = fc.astype(np.float64).copy()
+                fc[bad] = np.nan
+            new.append(dataclasses.replace(vf, flow=fl, flow_cells=fc))
+        out[ei] = new
+    return out
+
+
 def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
               th: Thresholds, roles: dict[str, str] | None = None) -> tuple[list[Finding], list[LagEstimate]]:
     out: list[Finding] = []
     ests: list[LagEstimate] = []
     eps = {e.index: e for e in ds.episodes}
+    videos = _mask_base_motion(ds, ctx, videos)
     speeds = {ei: _joint_speeds(eps[ei], ctx) for ei in videos if ei in eps}
     weights = _camera_weights(videos, speeds, eps)
     # "where the arm is in the picture" only means something for a camera that stands still

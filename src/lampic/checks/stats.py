@@ -6,6 +6,7 @@ import numpy as np
 
 from ..context import Context
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
+from ._util import model_input
 
 
 def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
@@ -17,7 +18,7 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
     dead = {(feat, j) for feat, scales in ctx.scales.items() for j, sc in enumerate(scales) if sc.hi - sc.lo <= 1e-9}
     # stats.json: degenerate normalisation ranges (a joint that is constant in the data is reported once, below)
     for feat, st in ds.stats.items():
-        if feat not in names0:
+        if feat not in names0 or not model_input(ds, feat):
             continue
         nm = names0[feat]
         q01, q99 = st.get("q01"), st.get("q99")
@@ -53,7 +54,7 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
                                                joint=nm[j]))
     # data itself: joints that never move anywhere
     for feat, scales in ctx.scales.items():
-        if feat.startswith(("next.", "complementary_info")) or feat in RL_BOOKKEEPING:
+        if feat.startswith(("next.", "complementary_info")) or feat in RL_BOOKKEEPING or not model_input(ds, feat):
             continue  # done/success/reward flags are not model inputs; constant 0 is normal when unused
         for j, s in enumerate(scales):
             if s.hi - s.lo <= 1e-9 and feat in names0 and j < len(names0[feat]):
@@ -104,6 +105,9 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
         k = max(1, int(round(0.2 * ep.fps)))
         ms = np.convolve(m, np.ones(k) / k, mode="same")
         idle = ms < deadband
+        base = getattr(ctx, "base", {}).get(ep.index)
+        if base is not None and len(base) == len(idle):
+            idle &= ~base   # a mobile base driving (constant velocity command) is not waiting
         n = ep.length
         frac_idle = float(idle.mean())
         n_idle += int(idle.sum())
@@ -169,6 +173,8 @@ def check_stats_file(ds: Dataset, ctx: Context) -> list[Finding]:
         if not ds.stats:
             break
         if k not in ds.stats:
+            if not key:
+                continue  # telemetry/bookkeeping columns are never normalised: no stats needed
             out.append(Finding("flat", "flat.missing_stats", ERROR if key else WARN,
                                f"'{k}' is in info.json but has no entry in stats.json: it cannot be normalised "
                                f"(typical after adding or modifying a feature)", joint=k))
@@ -199,7 +205,13 @@ def check_stats_file(ds: Dataset, ctx: Context) -> list[Finding]:
             for j in range(len(mu)):
                 if ds_[j] <= 1e-9 or not (np.isfinite(mu[j]) and np.isfinite(sd[j])):
                     continue
-                if abs(mu[j] - dm[j]) > 0.25 * ds_[j] or not (0.67 < (sd[j] + 1e-12) / ds_[j] < 1.5):
+                # LeRobot computes std in float32 as sqrt(E[x^2] - E[x]^2): on a joint that barely moves
+                # around a large value (std 0.001 at 1.5 rad) that cancellation alone is off by ~1e-3,
+                # so the file looks "computed on other data" when it was not
+                f32 = 4.0 * np.sqrt(np.finfo(np.float32).eps) * max(abs(mu[j]), abs(dm[j]))
+                off_mean = abs(mu[j] - dm[j]) > 0.25 * ds_[j] + f32
+                off_std = not (0.67 < (sd[j] + 1e-12) / ds_[j] < 1.5) and abs(sd[j] - ds_[j]) > f32
+                if off_mean or off_std:
                     bad.append(f"{names[j]} (stats mean {mu[j]:.4g} std {sd[j]:.4g}, data mean {dm[j]:.4g} std {ds_[j]:.4g})")
             if bad:
                 out.append(Finding("flat", "flat.stats_mismatch", WARN,

@@ -12,8 +12,8 @@ import re
 import numpy as np
 
 from ..config import Thresholds
-from ..context import Context, position_columns
-from ..schema import ERROR, WARN, Dataset, Finding, VideoFeatures
+from ..context import Context, parked_sides, position_columns
+from ..schema import ERROR, INFO, WARN, Dataset, Finding, VideoFeatures
 from ._util import _runs
 
 
@@ -268,16 +268,20 @@ def local_flow(cells: np.ndarray) -> np.ndarray:
     return cells.max(axis=1) - np.median(cells, axis=1)
 
 
-def arm_still(motion: np.ndarray, peak: np.ndarray | None, th: Thresholds) -> np.ndarray:
-    """Per joint row: the arm as a whole is still AND no single joint is clearly moving."""
+def arm_still(motion: np.ndarray, peak: np.ndarray | None, th: Thresholds,
+              busy: np.ndarray | None = None) -> np.ndarray:
+    """Per joint row: the arm as a whole is still AND no single joint is clearly moving AND (when
+    known) no joint drifts slowly within +-0.5 s and no mobile-base command is non-zero."""
     st = motion <= th.moving
     if peak is not None and len(peak) == len(motion):
         st &= peak <= 2 * th.moving
+    if busy is not None and len(busy) == len(motion):
+        st &= ~busy
     return st
 
 
 def scene_change_segments(ep, motion: np.ndarray, vf: VideoFeatures, th: Thresholds, thr: float,
-                          motion_peak: np.ndarray | None = None):
+                          motion_peak: np.ndarray | None = None, busy: np.ndarray | None = None):
     """Runs of video frames where the arm is still (with half a second of margin) but part of the
     picture moves: [(first_frame, last_frame, peak_flow)], plus the strict-still mask. Frames lost
     while recording shift the picture against the joints by up to that many frames, so the margin
@@ -285,7 +289,7 @@ def scene_change_segments(ep, motion: np.ndarray, vf: VideoFeatures, th: Thresho
     cam_fps, _ = _cam_rate(vf, ep.fps)
     rf = _robot_frame(ep.t, vf.t)
     lost = max(0, (vf.expected or 0) - len(vf.t))
-    still = _hold(arm_still(motion, motion_peak, th)[rf], int(round(0.5 * cam_fps)) + lost)
+    still = _hold(arm_still(motion, motion_peak, th, busy)[rf], int(round(0.5 * cam_fps)) + lost)
     still[0] = False
     peak = local_flow(vf.flow_cells)
     hit = still & (peak > thr)
@@ -322,7 +326,7 @@ def scene_thresholds(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeat
             if vf.flow_cells is None or len(vf.t) < 3 or _mounted(vf.camera, roles):
                 continue
             rf = _robot_frame(ep.t, vf.t)
-            st = _hold(arm_still(m, pk, th)[rf], int(round(0.5 * ep.fps)))
+            st = _hold(arm_still(m, pk, th, getattr(ctx, "busy", {}).get(ei))[rf], int(round(0.5 * ep.fps)))
             st[0] = False
             if st.sum() >= 10:
                 # the 75th percentile is robust to a hand passing through part of the episode
@@ -350,7 +354,8 @@ def check_scene_change(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFe
             if vf.camera not in thr or vf.flow_cells is None or len(vf.t) < 3:
                 continue
             cam_fps, _ = _cam_rate(vf, ep.fps)
-            segs, still = scene_change_segments(ep, m, vf, th, thr[vf.camera], ctx.motion_peak.get(ei))
+            segs, still = scene_change_segments(ep, m, vf, th, thr[vf.camera], ctx.motion_peak.get(ei),
+                                                getattr(ctx, "busy", {}).get(ei))
             total = sum(b - a + 1 for a, b, _ in segs) / cam_fps
             if total < th.scene_min_s:
                 continue
@@ -451,8 +456,26 @@ def camera_role_from_name(key: str) -> str | None:
     return None
 
 
+SIDE = re.compile(r"(left|right)", re.I)
+
+
+def parked_cameras(ds: Dataset, cameras: list[str], ratio: float = 0.1) -> dict[str, str]:
+    """Wrist cameras whose arm never really moves (a bimanual rig run one-handed): camera -> side.
+    The side's joints (by a left/right name prefix) cover under RATIO of the other side's range."""
+    sides = parked_sides(ds, ratio=ratio)
+    out = {}
+    for cam in cameras:
+        if camera_role_from_name(cam) != "mounted":
+            continue
+        m = SIDE.search(cam.split(".")[-1])
+        if m and m.group(1).lower() in sides:
+            out[cam] = m.group(1).lower()
+    return out
+
+
 def check_camera_roles(videos: dict[int, list[VideoFeatures]], min_episodes: int = 3,
                        mounted_share: float = 0.85, still_episodes: set[int] | None = None,
+                       parked: dict[str, str] | None = None, mounted_sure: float = 0.94,
                        ) -> tuple[dict[str, str], list[Finding]]:
     """Does each camera behave like its name says: riding on the arm (wrist) or standing still?
 
@@ -473,7 +496,24 @@ def check_camera_roles(videos: dict[int, list[VideoFeatures]], min_episodes: int
     share = {c: float(np.median(v)) for c, v in per.items() if len(v) >= min_episodes}
     roles = {c: ("mounted" if s >= mounted_share else "fixed") for c, s in share.items()}
     named = {c: camera_role_from_name(c) for c in share}
-    wrong = {c: named[c] for c in share if named[c] and named[c] != roles[c]}
+    parked = parked or {}
+    for c, side in parked.items():
+        if c in share:
+            # its arm stays put: the camera works as a fixed one (and can see a person or the other
+            # arm move), which is not a mislabelled key
+            roles[c] = "fixed"
+            out.append(Finding("schema", "schema.parked_arm", INFO,
+                               f"the {side} arm barely moves in this dataset, so '{c}' films from a fixed spot "
+                               f"({share[c] * 100:.0f}% of pixels change); it is checked like a fixed camera",
+                               camera=c, value=share[c]))
+    # a fixed camera with the arm right in front of it can change over most of the picture (85-93%);
+    # only call a fixed-named key "riding on the arm" when it changes like a real wrist camera, and
+    # until then believe its name
+    for c in share:
+        if named[c] == "fixed" and roles[c] == "mounted" and share[c] < mounted_sure:
+            roles[c] = "fixed"
+    wrong = {c: named[c] for c in share if named[c] and named[c] != roles[c] and c not in parked
+             and not (named[c] == "fixed" and share[c] < mounted_sure)}
     for c, want in wrong.items():
         # a swap partner: a camera named the other way that also behaves the other way
         partner = [o for o, w in wrong.items() if o != c and w != want]

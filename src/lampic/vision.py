@@ -234,7 +234,11 @@ def name_what_moved(res, workers_note: bool = False, every: int = 3, min_share: 
         if ref is None or ref.kind != "mp4":
             continue
         m = res.ctx.motion.get(ep.index, np.zeros(ep.length))
-        still = _hold(m <= th.moving, int(round(0.5 * ep.fps)))
+        busy = getattr(res.ctx, "busy", {}).get(ep.index)
+        st = m <= th.moving
+        if busy is not None and len(busy) == len(st):
+            st &= ~busy
+        still = _hold(st, int(round(0.5 * ep.fps)))
         scan = scan_episode(det, ref, ep.fps, still, every=every)
         area = float(scan["width"] * scan["height"]) or 1.0
 

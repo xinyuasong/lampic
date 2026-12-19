@@ -137,7 +137,7 @@ stop on the object while the command keeps squeezing.
   tell open from closed or the robot gets the wrong command, and says "could not tell" (exit 2) when
   it can't read your normalization settings.
 - Supported now: OpenVLA and OpenVLA-OFT (and forks that keep their file layout) for the gripper, and
-  LeRobot policies for task text and cameras (below). Not yet: OpenPI, GR00T.
+  LeRobot policies for task text and cameras, plus OpenPI and GR00T (below).
 - On OpenVLA-OFT, a gripper that reaches the L1 head outside 0..1 gets "OK, 1 warning" when the eval
   code's open/close threshold sits far from the middle of what the model was taught. `--strict` turns
   warnings into exit 1.

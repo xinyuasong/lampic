@@ -50,6 +50,20 @@ def _openpi(x, q01, q99):
     return (x - q01) / (q99 - q01 + 1e-6) * 2.0 - 1.0
 
 
+def _openpi_quantiles(v: np.ndarray, bins: int = 5000) -> tuple[float, float]:
+    """q01/q99 the way OpenPI's compute_norm_stats gets them (openpi/shared/normalize.py RunningStats):
+    a 5000-bin histogram over [min, max], each quantile = the left edge of the bin where the running
+    count reaches it. On a joint that sits on one value for >98% of frames both land on that bin's edge."""
+    lo, hi = float(v.min()), float(v.max())
+    edges = np.linspace(lo - 1e-10, hi + 1e-10, bins + 1)
+    cs = np.cumsum(np.histogram(v, bins=edges)[0])
+    return tuple(float(edges[min(np.searchsorted(cs, q * len(v)), bins)]) for q in (0.01, 0.99))
+
+
+def _fmt(x: float) -> str:
+    return f"{(x + 0.0):.4g}"   # + 0.0 turns -0.0 into 0.0
+
+
 def _columns(ds: Dataset, feat: str):
     eps = [e for e in ds.episodes if feat in e.signals and len(e.signals[feat])]
     if not eps:
@@ -130,8 +144,31 @@ def load_norm_stats(path: str) -> dict[str, dict[str, np.ndarray]]:
     return load_openpi_norm_stats(path)
 
 
+def _averaged(eps, feat: str, j: int, q01: float, q99: float, span: float) -> bool:
+    """Do stats.json's q01/q99 equal the frame-weighted MEAN of per-episode quantiles? Older LeRobot
+    releases merged episode stats that way, which pulls the tails in: a gripper that closes fully in
+    8 of 81 episodes gets q01 = -0.16 when 1% of all frames sit at -1."""
+    if len(eps) < 3 or span <= 0:
+        return False
+    lo, hi, n = [], [], []
+    for e in eps:
+        x = e.signals[feat][:, j]
+        x = x[np.isfinite(x)]
+        if len(x):
+            a, b = np.percentile(x, [1, 99])
+            lo.append(a)
+            hi.append(b)
+            n.append(len(x))
+    if not n:
+        return False
+    w = np.asarray(n, float) / sum(n)
+    tol = 0.02 * span
+    return abs(float(np.dot(w, lo)) - q01) < tol and abs(float(np.dot(w, hi)) - q99) < tol
+
+
 def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> list[Finding]:
     out: list[Finding] = []
+    averaged: list[tuple[str, str, float, float]] = []
     for feat in FEATS:
         eps, names = _columns(ds, feat)
         if not eps:
@@ -177,9 +214,27 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
             mean = float(ext["mean"][j]) if "mean" in ext and j < len(ext["mean"]) else float(v.mean())
             sd = float(ext["std"][j]) if "std" in ext and j < len(ext["std"]) else float(v.std())
             z = max(abs(mx - mean), abs(mn - mean)) / (sd + 1e-6)
-            worst_lr = float(max(abs(_lerobot(mx, q01, q99)), abs(_lerobot(mn, q01, q99))))
-            worst_pi = float(max(abs(_openpi(mx, q01, q99)), abs(_openpi(mn, q01, q99))))
+            # what each trainer will actually divide by: supplied stats when given; otherwise LeRobot
+            # reads meta/stats.json (its own histogram quantiles) and OpenPI recomputes them its way
+            lr01, lr99, pi01, pi99 = q01, q99, q01, q99
+            src_lr = src_pi = "the data"
+            if not ("q01" in ext and "q99" in ext and j < len(ext["q01"])):
+                dsq = (getattr(ds, "stats", None) or {}).get(feat, {})
+                try:
+                    a = float(np.asarray(dsq["q01"]).reshape(-1)[j])
+                    b = float(np.asarray(dsq["q99"]).reshape(-1)[j])
+                    if np.isfinite(a) and np.isfinite(b):
+                        lr01, lr99, src_lr = a, b, "stats.json"
+                except (KeyError, IndexError, TypeError, ValueError):
+                    pass
+                pi01, pi99 = _openpi_quantiles(v)
+                src_pi = "OpenPI's own"
+            worst_lr = float(max(abs(_lerobot(mx, lr01, lr99)), abs(_lerobot(mn, lr01, lr99))))
+            worst_pi = float(max(abs(_openpi(mx, pi01, pi99)), abs(_openpi(mn, pi01, pi99))))
             worst = max(worst_lr, worst_pi)
+            use_lr = worst_lr >= worst_pi
+            f01, f99 = (lr01, lr99) if use_lr else (pi01, pi99)
+            fy = _lerobot if use_lr else _openpi
             rng = q99 - q01
             if worst > 10:
                 per = []
@@ -187,31 +242,49 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
                     x = e.signals[feat][:, j]
                     x = x[np.isfinite(x)]
                     if len(x):
-                        y = np.max(np.abs(_lerobot(x, q01, q99)))
+                        y = np.max(np.abs(fy(x, f01, f99)))
                         if y > 10:
                             per.append((float(y), e.index))
                 per.sort(reverse=True)
-                yall = np.abs(_lerobot(v, q01, q99))
+                yall = np.abs(fy(v, f01, f99))
                 share = float(np.mean(yall > 3))
                 sev = ERROR if worst > 100 else WARN
                 fp16 = (" Overflows FP16 (max 65504) to inf." if worst > FP16_MAX else
                         " FP16 survives but these frames swamp the loss.")
                 epl = ", ".join(str(i) for _, i in per[:8]) + (" ..." if len(per) > 8 else "")
+                if (lr01, lr99) == (pi01, pi99):
+                    qtxt = f"q01..q99 = {_fmt(lr01)}..{_fmt(lr99)} (width {_fmt(lr99 - lr01)})"
+                else:
+                    qtxt = (f"q01..q99 = {_fmt(lr01)}..{_fmt(lr99)} in {src_lr} (LeRobot), "
+                            f"{_fmt(pi01)}..{_fmt(pi99)} from {src_pi} quantiles (OpenPI)")
+                if src_lr == "stats.json" and use_lr and worst_pi <= 10 and _averaged(eps, feat, j, lr01, lr99, mx - mn):
+                    averaged.append((feat, name, worst_lr, share))
+                    continue
                 out.append(Finding("flat", "flat.quantile_blowup", sev,
-                                   f"{feat} '{name}': q01..q99 = {q01:.4g}..{q99:.4g} (width {rng:.3g}) but the data spans "
-                                   f"{mn:.4g}..{mx:.4g}. After quantile normalisation frames reach |y| = {worst_lr:.3g} "
-                                   f"(LeRobot) / {worst_pi:.3g} (OpenPI).{fp16} {share * 100:.2f}% of frames land past +-3, "
+                                   f"{feat} '{name}': {qtxt} but the data spans "
+                                   f"{_fmt(mn)}..{_fmt(mx)}. After quantile normalisation frames reach |y| = {worst_lr:.3g} "
+                                   f"(LeRobot) / {worst_pi:.3g} (OpenPI).{fp16} {share * 100:.2f}% of frames land past +-3 ({'LeRobot' if use_lr else 'OpenPI'}), "
                                    f"in {len(per)} episode(s): {epl}. Mean/std normalisation would put them at {z:.3g} sigma"
                                    + (" (a safer choice for this joint)." if z < 50 else "."),
                                    joint=name, value=worst))
             elif rng < 0.01 * (mx - mn):
                 out.append(Finding("flat", "flat.quantile_collapse", WARN,
                                    f"{feat} '{name}': q01..q99 covers {rng / (mx - mn) * 100:.2f}% of the joint's range "
-                                   f"({mn:.4g}..{mx:.4g}); the rare moves outside it are what the model will see least",
+                                   f"({_fmt(mn)}..{_fmt(mx)}); the rare moves outside it are what the model will see least",
                                    joint=name, value=rng / (mx - mn)))
             if z > 50:
                 out.append(Finding("flat", "flat.zscore_blowup", WARN,
                                    f"{feat} '{name}': mean/std normalisation sends some frames to {z:.3g} sigma "
-                                   f"(std {sd:.3g}, data {mn:.4g}..{mx:.4g})",
+                                   f"(std {sd:.3g}, data {_fmt(mn)}..{_fmt(mx)})",
                                    joint=name, value=z))
+    if averaged:
+        averaged.sort(key=lambda h: -h[2])
+        top = "; ".join(f"{f} '{n}' |y| {y:.3g}, {sh * 100:.1f}% of frames past +-3" for f, n, y, sh in averaged[:4])
+        out.append(Finding("flat", "flat.quantiles_averaged", WARN,
+                           f"stats.json q01/q99 for {len(averaged)} joint(s) equal the frame-weighted average of each "
+                           f"episode's own q01/q99, not the quantiles of all frames together (how older LeRobot "
+                           f"releases merged stats; current LeRobot keeps the widest per-episode bounds). Rare moves "
+                           f"then fall outside the range: {top}{'; and more' if len(averaged) > 4 else ''}. Recompute "
+                           f"stats.json with current LeRobot or `lampic export`",
+                           value=float(len(averaged))))
     return out

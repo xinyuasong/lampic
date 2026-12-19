@@ -267,6 +267,9 @@ def _overload(ds: Dataset, name: str, j: int, closing: int, spans: dict, gap_min
     n = 0
     widths = [h - l for l, h in spans.values() if h - l > 0]
     typical = float(np.median(widths)) if widths else 0.0
+    # the gripper's full travel over the dataset: an episode that only closes part-way (a big object)
+    # has a small span of its own, and the gap to the command would look huge against it
+    full = (max(h for _, h in spans.values()) - min(l for l, _ in spans.values())) if spans else 0.0
     for e in ds.episodes:
         ja = j if ja is None else ja
         if e.state is None or e.action is None or ja >= e.action.shape[1] or e.index not in spans:
@@ -280,7 +283,7 @@ def _overload(ds: Dataset, name: str, j: int, closing: int, spans: dict, gap_min
             continue
         n += 1
         still = np.abs(np.gradient(x)) < 0.01 * span
-        push = closing * (u - x) / span
+        push = closing * (u - x) / max(span, full)
         blocked = still & (push > gap_min)
         # longest run, bridging single-frame gaps
         best, cur, miss, best_end = 0, 0, 0, 0

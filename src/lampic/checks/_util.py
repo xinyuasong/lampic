@@ -157,3 +157,17 @@ def gripper_like_channels(ds, feat: str = "observation.state") -> set[int]:
             out.add(j)
     cache[feat] = out
     return set(out)
+
+
+def model_input(ds, feat: str) -> bool:
+    """Would a trainer feed (and so normalise) this feature? LeRobot's dataset_to_policy_features keeps
+    'observation.*' and 'action*' keys only; booleans and text are never normalised. Telemetry such
+    as 'debug.*', 'teleop.engaged' or 'quality.replay_verified' is bookkeeping, not a model input."""
+    spec = (getattr(ds, "features", None) or {}).get(feat)
+    dtype = spec.get("dtype") if isinstance(spec, dict) else None
+    if dtype in ("bool", "string", "language", "dict", "struct", "video", "image"):
+        return False
+    if feat == "action" or feat.startswith(("action.", "observation.")):
+        return True
+    # formats without an info.json schema name their streams freely: keep the old behaviour there
+    return getattr(ds, "fmt", None) != "lerobot"

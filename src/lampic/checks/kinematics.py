@@ -3,6 +3,8 @@ leader-follower calibration drift)."""
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from ..context import RATE_LIKE, Context, is_gripper
@@ -61,8 +63,106 @@ def _moving_step_p99(ds: Dataset, ctx: Context, moving: float = 0.3, min_frames:
     return out
 
 
+_XYZ = re.compile(r"^(.*?)[._]?([xyz])$", re.I)
+_QUAT = re.compile(r"^(.*?)[._]?q([xyzw])$", re.I)
+
+
+def _groups(names: list[str], rx: re.Pattern, parts: str) -> dict[str, list[int]]:
+    """prefix -> column indexes in PARTS order, for names like 'left_target_x'..'_z' (or ..._qx.._qw)."""
+    found: dict[str, dict[str, int]] = {}
+    for j, n in enumerate(names):
+        m = rx.match(str(n))
+        if m and not (rx is _XYZ and m.group(1).lower().rstrip("_.").endswith(("_q", ".q", "quat")) or
+                      rx is _XYZ and m.group(1).lower().endswith("q")):
+            found.setdefault(m.group(1), {})[m.group(2).lower()] = j
+    return {p: [d[c] for c in parts] for p, d in found.items() if all(c in d for c in parts)}
+
+
+def _pose_zero_runs(ds: Dataset, feat: str) -> dict[int, list[tuple[str, int, int, int]]]:
+    """Episode -> [(group, first, last, length)] where a 3-D position (x, y, z) reads exactly 0.0 on
+    all three axes. A real position is never exactly (0, 0, 0) frame after frame: it is a tracker or
+    teleop target that is not engaged yet, or lost. Only for groups that are non-zero in most frames."""
+    names = next((e.names.get(feat) for e in ds.episodes if e.names.get(feat)), None) or []
+    groups = _groups(names, _XYZ, "xyz")
+    if not groups:
+        return {}
+    zero_share = {}
+    for g, cols in groups.items():
+        z = n = 0
+        for e in ds.episodes:
+            X = e.signals.get(feat)
+            if X is None or X.shape[1] <= max(cols):
+                continue
+            zz = np.all(X[:, cols] == 0, axis=1)
+            z += int(zz.sum())
+            n += len(zz)
+        zero_share[g] = z / n if n else 1.0
+    out: dict[int, list] = {}
+    for e in ds.episodes:
+        X = e.signals.get(feat)
+        if X is None:
+            continue
+        for g, cols in groups.items():
+            if zero_share[g] > 0.5 or X.shape[1] <= max(cols):
+                continue  # mostly zero: an unused group, the dead-joint checks cover it
+            for a, b in _runs(np.all(X[:, cols] == 0, axis=1)):
+                if b - a + 1 >= 2 or a == 0:
+                    out.setdefault(e.index, []).append((g, a, b, len(X)))
+    return out
+
+
+def check_pose_targets(ds: Dataset, ctx: Context) -> list[Finding]:
+    """Position targets stuck at exactly (0, 0, 0), and quaternion sign flips (q -> -q)."""
+    out: list[Finding] = []
+    for feat in ("action", "observation.state"):
+        for ei, runs in _pose_zero_runs(ds, feat).items():
+            ep = next(e for e in ds.episodes if e.index == ei)
+            fps = ep.fps or ctx.fps or 30
+            for g, a, b, n in runs:
+                k = b - a + 1
+                label = g.rstrip("_.") or "xyz"
+                if a == 0 and b == n - 1:
+                    msg = (f"{feat} '{label}' x/y/z is exactly 0 for the whole episode ({n} frames) while other "
+                           f"episodes have real values: that side was not tracked/engaged here, so the policy "
+                           f"learns (0, 0, 0) as a target. Drop the episode or mask that side")
+                elif a == 0:
+                    msg = (f"{feat} '{label}' x/y/z is exactly 0 for the first {k} frames ({k / fps:.2f} s), then jumps to a "
+                           f"real position: the tracker/teleop target was not initialised yet. Trim those frames")
+                else:
+                    msg = (f"{feat} '{label}' x/y/z drops to exactly 0 for {k} frames ({k / fps:.2f} s, "
+                           f"{a / fps:.2f}-{b / fps:.2f} s) and comes back: tracking lost mid-episode")
+                out.append(Finding("spikes", "spikes.pose_zero", WARN, msg, episode=ei, frames=(int(a), int(b)),
+                                   joint=label, value=float(k)))
+        names = next((e.names.get(feat) for e in ds.episodes if e.names.get(feat)), None) or []
+        for g, cols in _groups(names, _QUAT, "xyzw").items():
+            for e in ds.episodes:
+                X = e.signals.get(feat)
+                if X is None or X.shape[1] <= max(cols) or len(X) < 2:
+                    continue
+                q = X[:, cols].astype(np.float64)
+                nrm = np.linalg.norm(q, axis=1)
+                ok = (np.abs(nrm - 1) < 0.05)
+                d = np.sum(q[1:] * q[:-1], axis=1)
+                flips = np.nonzero((d < -0.5) & ok[1:] & ok[:-1])[0]
+                if len(flips):
+                    i = int(flips[0])
+                    turn = float(np.degrees(2 * np.arccos(np.clip(abs(d[i]), 0, 1))))
+                    out.append(Finding("spikes", "spikes.quat_sign_flip", WARN,
+                                       f"{feat} '{g.rstrip('_.') or 'q'}' quaternion flips sign in {len(flips)} frame(s) "
+                                       f"(first at frame {i + 1}: q -> -q"
+                                       + (f" plus a {turn:.0f} degree turn" if turn >= 10 else "") +
+                                       "). q and -q are the same rotation, but a policy regressing the four numbers sees "
+                                       "a jump of up to 2 per component: make the sign consistent (e.g. qw >= 0, or "
+                                       "keep the dot product with the previous frame positive)",
+                                       episode=e.index, frames=(i, i + 1), joint=g, value=float(len(flips))))
+    return out
+
+
 def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
+    # frames where a pose target sits at exactly (0, 0, 0): check_pose_targets explains them, so the
+    # jump onto or off that placeholder is not also called a teleport
+    zero_runs = {feat: _pose_zero_runs(ds, feat) for feat in ("action", "observation.state")}
     noop, n_noop, noop_share = _zero_action_convention(ds)
     if noop:
         out.append(Finding("spikes", "spikes.noop_actions", INFO,
@@ -155,7 +255,12 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 # sustained step discontinuities (no return): teleports or wrap-arounds
                 # torque, velocity and current jump when a move starts or something is touched: that is
                 # physics, not a teleport
-                steps = [] if (grip or rate_like) else [i for i in big if i not in reported and abs(d[i]) > max(10 * p99, 0.3 * s.range)]
+                zr = zero_runs.get(feat, {}).get(ep.index, [])
+                skip = set()
+                for _g, a, b, _n in zr:
+                    skip.update((a - 1, b))   # the jump onto the placeholder (frame a-1 -> a) and off it (b -> b+1)
+                steps = [] if (grip or rate_like) else [i for i in big if i not in reported and i not in skip
+                                                         and abs(d[i]) > max(10 * p99, 0.3 * s.range)]
                 if steps:
                     i = steps[0]
                     wrap = abs(abs(d[i]) - 2 * np.pi) < 0.3 or abs(abs(d[i]) - 360) < 15
