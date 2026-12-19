@@ -12,6 +12,7 @@ and are reported as unmeasured, not as failures.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 
 import numpy as np
@@ -311,6 +312,7 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
             ests.append(LagEstimate(ei, vf.camera, lag, c, lx, cy))
             kept[(ei, vf.camera)] = (ep, m, vf, cw)
     by_cam: dict[str, list[LagEstimate]] = {}
+    typical: dict[str, tuple[float, float]] = {}   # camera -> (median lag, warn limit)
     for e in ests:
         by_cam.setdefault(e.camera, []).append(e)
     for cam, es in by_cam.items():
@@ -336,6 +338,7 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
             continue
         lim_w = max(th.lag_warn_ms, 1.5 * frame_ms, 3 * spread)
         lim_e = max(th.lag_error_ms, 3.0 * frame_ms, 5 * spread)
+        typical[cam] = (med, lim_w)
         dur = {ep.index: ep.length / ep.fps for ep in ds.episodes if ep.fps}
         short = [e for e in good if dur.get(e.episode, 0.0) < th.lag_min_episode_s]
         if short:
@@ -369,4 +372,73 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
                                    f"{cam}: video {'lags' if e.lag_ms >= 0 else 'leads'} joints by {abs(e.lag_ms):.0f} ms in this episode, "
                                    f"{abs(dev):.0f} ms {'more' if dev > 0 else 'less'} than the dataset's typical {med:.0f} ms (match r={e.corr:.2f}){note}",
                                    episode=e.episode, camera=cam, value=e.lag_ms))
-    return out, ests
+    return _cross_check(out, ests, videos, eps, typical, th), ests
+
+
+def _camera_offset(a: VideoFeatures, b: VideoFeatures, window_s: float) -> tuple[float, float, float]:
+    """How much later camera A shows the same image motion as camera B, in ms (whole-frame flow of B
+    as the reference signal, on B's own timestamps, sub-frame peak), plus the correlation and B's
+    frame rate (video fps can differ from the joints'). (nan, 0, fps) when too short or the peak
+    sits at the edge of the search window."""
+    t = np.asarray(b.t, dtype=float)
+    if len(t) < 20 or len(b.flow) != len(t):
+        return float("nan"), 0.0, 0.0
+    dt = np.diff(t)
+    dt = dt[dt > 0]
+    if not len(dt):
+        return float("nan"), 0.0, 0.0
+    vfps = 1.0 / float(np.median(dt))
+    off, r, _, _ = estimate_lag(t, np.asarray(b.flow, dtype=float), a, vfps, window_s)
+    return off, (float(r) if np.isfinite(r) else 0.0), vfps
+
+
+def _cross_check(out: list[Finding], ests: list[LagEstimate], videos, eps, typical, th) -> list[Finding]:
+    """A camera that is really late shows the arm's motion later than the episode's other cameras
+    too. For each lag.desync, compare the camera with another camera of the same episode whose own
+    lag is normal. If the two pictures move together (no offset), the joints-vs-video estimate was a
+    poor match (DROID exterior cameras that mostly see the person, Dec 19) and the finding drops to
+    a note. If the other camera shows the same offset, the message says so."""
+    est = {(e.episode, e.camera): e for e in ests}
+    res = []
+    for f in out:
+        if f.code != "lag.desync" or f.episode is None:
+            res.append(f)
+            continue
+        ep = eps.get(f.episode)
+        vfs = {v.camera: v for v in videos.get(f.episode, [])}
+        me, mine = vfs.get(f.camera), est.get((f.episode, f.camera))
+        med, _ = typical.get(f.camera, (0.0, 0.0))
+        refs = []
+        for cam, v in vfs.items():
+            o = est.get((f.episode, cam))
+            if cam == f.camera or o is None or cam not in typical or not np.isfinite(o.lag_ms):
+                continue
+            omed, olim = typical[cam]
+            if abs(o.lag_ms - omed) < olim and o.corr >= th.lag_min_corr and (mine is None or o.corr >= mine.corr):
+                refs.append((o.corr, cam, v, o.lag_ms, omed))
+        if me is None or ep is None or not ep.fps or not refs:
+            res.append(f)
+            continue
+        _, cam, v, olag, omed = max(refs, key=lambda x: x[0])   # the reference whose own lag is surest
+        off, r, vfps = _camera_offset(me, v, th.lag_window_s)
+        expect = (f.value or 0.0) - olag      # offset between the two pictures if this camera really shifted
+        usual = med - omed                    # their offset in a normal episode (cameras differ in latency)
+        want = expect - usual
+        frame_ms = 1000.0 / vfps if vfps else 0.0   # the pictures are compared frame by frame
+        if not vfps or not np.isfinite(off) or r < 0.5 or abs(want) < 2 * frame_ms:
+            res.append(f)       # weak match between the two cameras, or too small a shift to tell apart
+        elif (off - usual) * want > 0 and abs(off - expect) <= max(frame_ms, 0.35 * abs(want)):
+            msg = f.message.replace("; not confirmed: the two halves of the episode disagree",
+                                    "; the two halves of the episode disagree")
+            res.append(dataclasses.replace(f, message=msg + f"; {cam} confirms the shift (this camera's picture "
+                                                            f"moves {abs(off):.0f} ms {'after' if off >= 0 else 'before'} it, "
+                                                            f"usually {usual:.0f} ms)"))
+        elif abs(off - usual) <= max(0.5 * frame_ms, 0.25 * abs(want)):
+            # one level down only: the second camera argues against the shift, it does not prove the match wrong
+            res.append(dataclasses.replace(
+                f, severity=WARN if f.severity == ERROR else INFO,
+                message=f.message + f"; not confirmed: {cam} shows the same motion at the usual offset "
+                                    f"({off:.0f} ms, usually {usual:.0f} ms, r={r:.2f}), so the joint match may be poor here"))
+        else:
+            res.append(f)
+    return res

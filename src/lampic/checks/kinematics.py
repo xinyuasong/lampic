@@ -319,29 +319,83 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
     sc = ctx.scales.get("observation.state", [])
     corr = np.full((len(eps), D), np.nan)
     offs = np.full((len(eps), D), np.nan)
+    wins: list[list[list[tuple[int, int, float]]]] = [[[] for _ in range(D)] for _ in eps]
     for r, e in enumerate(eps):
         for j in range(D):
             a, s = e.action[:, j], e.state[:, j]
             if j < len(sc) and np.nanstd(s) > 0.05 * sc[j].range and np.nanstd(a) > 0.05 * sc[j].range:
                 corr[r, j] = _corr(a, s)
             offs[r, j] = np.nanmedian(a - s)
+    for j in range(min(D, len(sc))):
+        vel = [(_velocity(e.action[:, j]), _velocity(e.state[:, j])) for e in eps]
+        delay_s = _follow_delay(vel, [e.fps or ctx.fps or 30.0 for e in eps])
+        for r, e in enumerate(eps):
+            fps = e.fps or ctx.fps or 30.0
+            wins[r][j] = _window_corr(e.action[:, j], e.state[:, j], fps, sc[j].range,
+                                      int(round(delay_s * fps)), vel=vel[r])
     for j in range(D):
         col = corr[:, j]
         ok = np.isfinite(col)
-        if ok.sum() < 3:
-            continue
-        med = float(np.median(col[ok]))
         label = "gripper" if is_gripper(sn[j]) else "joint"
-        if med < -0.5:
+        # every 2 s stretch where both the command and the measured position move: on a joint that
+        # tracks its command, their changes correlate strongly (0.09 at worst over 110 clean SO-100,
+        # SO-101 and ALOHA episodes, every joint, Dec 19; a flipped stretch reads about -0.96).
+        # A stretch at -0.5 or below is a command that runs backwards there.
+        allw = [c for r in range(len(eps)) for _, _, c in wins[r][j]]
+        wmed = float(np.median(allw)) if len(allw) >= 6 else float("nan")
+        # share of stretches that agree: robust to a dataset where some episodes are partly flipped
+        wagree = float(np.mean(np.asarray(allw) > 0.5)) if len(allw) >= 6 else 0.0
+        if ok.sum() >= 3 and float(np.median(col[ok])) < -0.5 and not (wmed > 0.5):
+            med = float(np.median(col[ok]))
             out.append(Finding("sign", "sign.dataset_inverted", WARN,
                                f"{label} '{sn[j]}': command and measured position move in opposite directions in most episodes (median r={med:.2f}): check the sign convention",
                                joint=sn[j], value=med))
             continue
-        if med > 0.5:
-            for r in np.nonzero(ok & (col < -0.5))[0]:
-                out.append(Finding("sign", "sign.inverted", ERROR,
-                                   f"{label} '{sn[j]}' sign is inverted in this episode: command vs measured r={col[r]:.2f} (dataset median r={med:.2f})",
-                                   episode=eps[r].index, joint=sn[j], value=float(col[r])))
+        pos = int((col[ok] > 0.5).sum())
+        neg = int((col[ok] < -0.5).sum())
+        # a joint follows its command if most 2 s stretches agree, or most episodes do, or the episodes
+        # split into two clear groups (a whole session recorded with the command flipped) where at least
+        # as many agree: a command running against the measured position is the wrong one
+        split = pos >= 3 and neg >= 3 and pos + neg >= 0.8 * ok.sum()
+        if split and pos <= neg:
+            # as many episodes (or more) run one way as the other: which group is right is a question
+            # for whoever recorded it, not something to hold back half the data for
+            out.append(Finding("sign", "sign.dataset_inverted", WARN,
+                               f"{label} '{sn[j]}': command and measured position move together in {pos} episodes and "
+                               f"in opposite directions in {neg} (of {int(ok.sum())}): part of the data was recorded "
+                               f"with the command flipped. Check which convention is right",
+                               joint=sn[j], value=float(neg)))
+            continue
+        tracks = (wagree >= SIGN_TRACKS or (ok.sum() >= 3 and float(np.median(col[ok])) > 0.5)
+                  or (split and pos > neg))
+        if tracks:
+            for r in range(len(eps)):
+                bad = [(a0, a1) for a0, a1, c in wins[r][j] if c <= -0.5]
+                whole = bool(ok[r] and col[r] < -0.5)
+                if whole and pos < neg:
+                    continue   # most episodes run the other way: the convention question is a dataset one
+                e = eps[r]
+                fps = e.fps or ctx.fps or 30.0
+                # one clearly reversed stretch is enough at 20 fps and up; below that a 2 s stretch
+                # holds few frames, so ask for two
+                strong = fps >= 20 and any(c <= -0.7 for _, _, c in wins[r][j])
+                if not whole and (not (len(bad) >= 2 or strong) or wagree < SIGN_TRACKS):
+                    continue
+                if whole:
+                    msg = (f"{label} '{sn[j]}' sign is inverted in this episode: command vs measured r={col[r]:.2f} "
+                           f"(r above 0.5 in {pos} of {int(ok.sum())} episodes)")
+                    val = float(col[r])
+                else:
+                    runs = _merge_runs([(a0, a1) for a0, a1, c in wins[r][j] if c <= -0.5]
+                                       or [min(wins[r][j], key=lambda w: w[2])[:2]])
+                    a0, a1 = max(runs, key=lambda x: x[1] - x[0])
+                    worst = min(c for _, _, c in wins[r][j])
+                    more = f" and {len(runs) - 1} more stretch{'es' if len(runs) > 2 else ''}" if len(runs) > 1 else ""
+                    msg = (f"{label} '{sn[j]}' command runs opposite to the measured position from {a0 / fps:.1f} s to "
+                           f"{a1 / fps:.1f} s{more} (r={worst:.2f}; this joint follows its command in "
+                           f"{wagree:.0%} of the dataset's stretches): the sign is inverted for part of the episode")
+                    val = float(worst)
+                out.append(Finding("sign", "sign.inverted", ERROR, msg, episode=e.index, joint=sn[j], value=val))
         # leader-follower calibration drift (skip grippers: load offsets are normal there)
         if is_gripper(sn[j]) or j >= len(sc):
             continue
@@ -360,9 +414,74 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
     return out
 
 
-def _lag_frames(a: np.ndarray, s: np.ndarray, lmax: int) -> tuple[int, float]:
+SIGN_TRACKS = 0.6   # share of 2 s stretches with r > 0.5 at which a joint counts as following its command
+
+
+def _velocity(x: np.ndarray) -> np.ndarray:
+    """Frame-to-frame change, lightly smoothed. Missing frames are filled from their neighbours
+    first, so a NaN does not read as a jump to 0 and back."""
+    x = np.asarray(x, dtype=np.float64)
+    ok = np.isfinite(x)
+    if not ok.any():
+        return np.zeros(len(x))
+    if not ok.all():
+        idx = np.arange(len(x))
+        x = np.interp(idx, idx[ok], x[ok])
+    return np.convolve(np.diff(x, prepend=x[0]), np.ones(3) / 3, mode="same")
+
+
+def _merge_runs(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for a0, a1 in sorted(spans):
+        if out and a0 <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], a1))
+        else:
+            out.append((a0, a1))
+    return out
+
+
+def _follow_delay(pairs: list[tuple[np.ndarray, np.ndarray]], fps: list[float]) -> float:
+    """Seconds by which a joint's measured changes follow its command's: per episode the delay of
+    the strongest correlation (either sign, so a flipped episode votes like the rest) from 0 to
+    0.25 s, then the median over episodes."""
+    votes = []
+    for (da, ds_), f in zip(pairs, fps, strict=False):
+        k, c = _lag_frames(da, ds_, max(1, int(round(0.25 * f))), signed=False)
+        if k >= 0 and c > 0.3:
+            votes.append(k / f)
+    return float(np.median(votes)) if votes else 0.0
+
+
+def _window_corr(a: np.ndarray, s: np.ndarray, fps: float, rng: float, delay: int = 0,
+                 w_s: float = 2.0, vel: tuple[np.ndarray, np.ndarray] | None = None) -> list[tuple[int, int, float]]:
+    """Command-vs-measured agreement over 2 s stretches (half overlapping) where both move by more
+    than 5% of the joint's range: the correlation of their frame-to-frame changes (lightly smoothed),
+    with the measured side DELAY frames later. Changes, not positions, so a gripper held open by an
+    object while the command squeezes on (a still measured value, a still command) adds nothing,
+    where positions would read the clamp as the two moving apart. Returns (first row, end row, r)."""
+    fps = fps or 30.0
+    n = len(a)
+    w = max(int(w_s * fps), 20)
+    out: list[tuple[int, int, float]] = []
+    if n < w + delay:
+        return out
+    da, ds_ = vel if vel is not None else (_velocity(a), _velocity(s))
+    for st in range(0, n - w - delay + 1, w // 2):
+        if not (np.nanstd(a[st:st + w]) > 0.05 * rng and np.nanstd(s[st:st + w]) > 0.05 * rng):
+            continue
+        u, v = da[st:st + w], ds_[st + delay:st + delay + w]
+        if u.std() < 1e-12 or v.std() < 1e-12:
+            continue
+        c = float(np.corrcoef(u, v)[0, 1])
+        if np.isfinite(c):
+            out.append((st, st + w, c))
+    return out
+
+
+def _lag_frames(a: np.ndarray, s: np.ndarray, lmax: int, signed: bool = True) -> tuple[int, float]:
     """Delay (frames) by which measured position S follows command A, from the best correlation over
-    -lmax..lmax. Positive = the measured joint moves after the command (the normal servo delay)."""
+    -lmax..lmax. Positive = the measured joint moves after the command (the normal servo delay).
+    signed=False takes the strongest correlation of either sign (and returns its absolute value)."""
     ok = np.isfinite(a) & np.isfinite(s)
     a, s = a[ok] - np.mean(a[ok]), s[ok] - np.mean(s[ok])
     n = len(a)
@@ -375,6 +494,8 @@ def _lag_frames(a: np.ndarray, s: np.ndarray, lmax: int) -> tuple[int, float]:
         if sx < 1e-12 or sy < 1e-12:
             continue
         c = float(((x - x.mean()) * (y - y.mean())).mean() / (sx * sy))
+        if not signed:
+            c = abs(c)
         if c > best:
             best, bk = c, k
     return bk, best

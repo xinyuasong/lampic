@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.6.0
+
+Fixed
+- A gripper or joint command that runs backwards for only part of an episode is now held back (`sign.inverted`).
+  Lampic compares how the command and the measured joint move in 2 second windows, after allowing for the usual
+  delay between them, and holds an episode with two or more stretches that move the wrong way (one is enough at
+  20 fps and above when it is strongly wrong). The message names the longest stretch in seconds.
+- When some recording sessions were made with the command flipped, those episodes are held back even when they are
+  close to half the dataset. 0.5.8 compared each episode with the dataset median, which sits near zero then. When
+  exactly half go each way there is no way to tell which half is right, so no episode is held and the dataset gets
+  the warning `sign.dataset_inverted` naming both counts.
+- A gripper that closes on something wide is no longer called a unit mix-up. When the measured gripper moves over
+  only part of its usual range but its command sweeps 3 or more times further, the episode gets the note
+  `gripper.blocked` instead of the error `gripper.scale_mixed`. A gripper logged 10x or more smaller than its
+  command stays an error.
+- A camera flagged late in one episode (`lag.desync`) is checked against another camera of the same episode whose own
+  lag is normal. If the two pictures show the shift, the message says the second camera confirms it. If they move at
+  their usual offset, the finding drops one level (error to warning, warning to note). Each camera's usual lag and
+  the video frame rate are taken into account.
+
+Measured (Dec 19, cloud box, `--no-video` for the sign check)
+- 120 episodes with a flipped gripper command injected into 4 public datasets (whole episode, half, or a 3 s
+  stretch, 10 each): 106 held (0.5.8: 43). The one even split (10 of 20 in so100_battery) gets the dataset warning.
+  No other episode newly held.
+- DROID 1.0.1, 450 episodes, `--full-video`: held back 5 to 3 (episodes 46 and 62 closed on a wide object).
+  `lag.desync` warnings 35 to 31, the other 4 now notes.
+- 18 public datasets, 20 episodes each, `--video-episodes 5`: the same episodes held as 0.5.8.
+
+Tests
+- `tests/test_v060.py`.
+
 ## 0.5.8
 
 Fixed

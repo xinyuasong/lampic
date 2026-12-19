@@ -323,6 +323,26 @@ def _cmd_still(g: dict, k) -> bool:
     return k in cs and cs[k][2] < 0.01
 
 
+def _cmd_full_range(g: dict, k, meas_ratio: float) -> bool:
+    """A unit mix-up scales the command along with the measured position, so both are narrow by the
+    same factor. When the command in episode k sweeps 3x more of its usual range than the measured
+    gripper does (and at least 20% of it), the gripper stopped on something wide or was blocked:
+    DROID episodes 46 and 62 (Dec 19) close on a wide object, measured 9% of the usual span while the
+    command sweeps 34%. A unit mix-up in the state alone (10x or more) leaves the measured span at a
+    tenth or less of the command's, so it stays a scale error."""
+    cs = g.get("cmd_spans") or {}
+    if k not in cs:
+        return False
+    widths = [hi - lo for lo, hi, _ in cs.values() if hi - lo > 0]
+    if len(widths) < 4:
+        return False
+    lo, hi, _ = cs[k]
+    cmd_ratio = (hi - lo) / float(np.median(widths))
+    # a gripper that stops on an object still closed part of the way the command asked (DROID: 9% of
+    # 34%, a quarter); one logged 10x or more smaller reaches a tenth or less of it
+    return cmd_ratio >= 0.2 and 0.15 * cmd_ratio <= meas_ratio <= cmd_ratio / 3
+
+
 def _off_scale(spans: dict, k) -> bool:
     """A narrow span is a unit mix-up (0..1 logged in a 0..100 dataset) when its values are an
     order of magnitude smaller than the typical episode's; a gripper that simply wasn't used sits
@@ -374,6 +394,12 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                                        f"gripper '{label_name}' is not used in this episode: the command stays at "
                                        f"{g['cmd_spans'][k][0]:.3g} and the gripper at "
                                        f"{g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g}",
+                                       episode=k, joint=name, value=w / typical))
+                elif w > 0 and w / typical < 0.1 and _cmd_full_range(g, k, w / typical):
+                    out.append(Finding("gripper", "gripper.blocked", INFO,
+                                       f"gripper '{label_name}' only moves over {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} "
+                                       f"here while its command sweeps {g['cmd_spans'][k][0]:.3g}..{g['cmd_spans'][k][1]:.3g} "
+                                       f"as usual: it closed on something wide or was blocked, not a different scale",
                                        episode=k, joint=name, value=w / typical))
                 elif w > 0 and w / typical < 0.1 and _off_scale(g["spans"], k):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
