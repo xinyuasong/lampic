@@ -235,6 +235,14 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
         sn = ep.names["observation.state"]
         grip = set(gripper_joints(ds, sn))
         min_run = max(10, int(round(1.0 * ep.fps)))
+        # the command for state joint j: same column when the two match, else the action with the same name
+        # (RoboCOIN Kuavo: 52 state channels, 40 actions, hand joints named alike in both)
+        if A is not None and A.shape[1] == S.shape[1]:
+            cmd_col = {j: j for j in range(S.shape[1])}
+        else:
+            an = ep.names.get("action") or []
+            pos = {n: i for i, n in enumerate(an) if A is not None and i < A.shape[1]}
+            cmd_col = {j: pos[n] for j, n in enumerate(sn) if n in pos}
         sc = ctx.scales.get("observation.state", [])
         for j in range(S.shape[1]):
             if j >= len(sc):
@@ -242,10 +250,13 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
             x = S[:, j]
             # stuck at exactly 0.0 where 0.0 is not a normal reading for this joint
             margin = 0.05 * max(sc[j].hi_nz - sc[j].lo_nz, 1e-9)
-            if sc[j].lo_nz - margin > 0 or sc[j].hi_nz + margin < 0:
+            # a two-state channel with no command to compare (open/closed gripper stored as 0 and 1):
+            # 0 is the other state, not a dropout
+            binary = j not in cmd_col and sc[j].hi_nz - sc[j].lo_nz <= 1e-6
+            if not binary and (sc[j].lo_nz - margin > 0 or sc[j].hi_nz + margin < 0):
                 for a, b in _runs(x == 0.0):
-                    if A is not None and A.shape[1] == S.shape[1] and b - a + 1 >= min_run:
-                        cmd = A[a: b + 1, j]
+                    if j in cmd_col and b - a + 1 >= min_run:
+                        cmd = A[a: b + 1, cmd_col[j]]
                         if np.nanmedian(np.abs(cmd)) <= margin:
                             continue  # commanded to 0 and reads 0 (a gripper closed all the way): normal
                     if b - a + 1 >= 0.95 * len(x):

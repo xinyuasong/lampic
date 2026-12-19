@@ -47,3 +47,62 @@ def test_black_check_skips_depth_streams():
                                    Thresholds(), {})
     black = [f for f in out if f.code == "video.black"]
     assert [f.camera for f in black] == ["observation.images.rgb.left_wrist"]
+
+
+def test_zero_skips_when_named_command_is_zero():
+    # RoboCOIN Leju_Kuavo_4: 52 state channels vs 40 actions; a hand joint is commanded to 0 and reads 0
+    from lampic.checks import integrity
+    sn = ARM + ["hand_joint_1_rad", "imu_x"]
+    an = ARM + ["hand_joint_1_rad"]
+    eps = []
+    for i in range(4):
+        n = 90
+        s = np.sin(np.linspace(0, 6, n) + i)[:, None] * np.ones((1, 8))
+        hand = np.full(n, 1.75)
+        if i < 2:
+            hand[20:80] = 0.0            # hand opened all the way, as commanded
+        s[:, 6] = hand
+        a = s[:, :7].copy()
+        eps.append(_ep(i, s, a, sn, an, fps=30.0))
+    ds = _ds(eps)
+    out = integrity.check_frozen_encoder(ds, build_context(ds))
+    assert not [f for f in out if f.code in ("integrity.stuck_zero", "integrity.zero_episode")], \
+        [f.message for f in out]
+
+
+def test_zero_still_fires_when_named_command_moves():
+    from lampic.checks import integrity
+    sn = ARM + ["hand_joint_1_rad", "imu_x"]
+    an = ARM + ["hand_joint_1_rad"]
+    eps = []
+    for i in range(4):
+        n = 90
+        s = np.sin(np.linspace(0, 6, n) + i)[:, None] * np.ones((1, 8))
+        hand = np.full(n, 1.75)
+        s[:, 6] = hand
+        a = s[:, :7].copy()
+        if i == 0:
+            s[20:80, 6] = 0.0            # reading drops to 0 while the command stays at 1.75
+        eps.append(_ep(i, s, a, sn, an, fps=30.0))
+    ds = _ds(eps)
+    out = integrity.check_frozen_encoder(ds, build_context(ds))
+    assert [f for f in out if f.code == "integrity.stuck_zero"], [f.message for f in out]
+
+
+def test_zero_skips_two_state_gripper():
+    # IPEC-COMMUNITY/fmb, lerobot/berkeley_autolab_ur5: gripper stored as 0 (closed) or 1 (open)
+    from lampic.checks import integrity
+    sn = ARM + ["gripper"]
+    eps = []
+    for i in range(4):
+        n = 90
+        s = np.sin(np.linspace(0, 6, n) + i)[:, None] * np.ones((1, 7))
+        s[:, 6] = 1.0
+        if i < 2:
+            s[20:80, 6] = 0.0
+        a = s[:, :6].copy()                # no gripper command column
+        eps.append(_ep(i, s, a, sn, ARM, fps=30.0))
+    ds = _ds(eps)
+    out = integrity.check_frozen_encoder(ds, build_context(ds))
+    assert not [f for f in out if f.code in ("integrity.stuck_zero", "integrity.zero_episode")], \
+        [f.message for f in out]
