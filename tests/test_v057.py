@@ -118,3 +118,38 @@ def test_lone_camera_role_mismatch_is_a_note():
     swap = {i: [_vf("observation.images.wrist", 0.30), _vf("observation.images.top", 0.99)] for i in range(5)}
     _, out = video_checks.check_camera_roles(swap, parked={})
     assert any(f.code == "schema.camera_role_swap" and f.severity == ERROR for f in out), out
+
+
+def _slow_freeze(action_moves: bool):
+    """One wrist camera frozen for 3 s (frames 60-150) while the state says "moving slowly"."""
+    n, fps = 300, 30.0
+    rng = np.random.default_rng(0)
+    state = np.cumsum(rng.normal(0, 0.01, (n, 6)), axis=0)
+    action = state.copy() if action_moves else np.tile(state[:1], (n, 1))
+    if not action_moves:
+        action[:40] += np.linspace(0, 1, 40)[:, None]   # the command moves elsewhere, so it has a range
+    eps = [_ep(i, state, action, ARM, ARM, fps=fps) for i in range(3)]
+    ds = _ds(eps)
+    ctx = build_context(ds)
+    for e in eps:
+        ctx.motion[e.index] = np.zeros(n)        # step-based motion reads "still"
+        ctx.busy[e.index] = np.ones(n, bool)     # the state drifts: "moving slowly"
+    diff = np.full(n, 5.0)
+    diff[60:151] = 0.0
+    vf = VideoFeatures(camera="observation.images.wrist", kind="mp4", t=np.arange(n) / fps,
+                       luma=np.full(n, 100.0), luma_std=np.full(n, 40.0), diff=diff, flow=np.zeros(n),
+                       expected=n)
+    videos = {0: [vf]}
+    return video_checks.check_video(ds, ctx, videos, Thresholds(), {"observation.images.wrist": True})
+
+
+def test_frozen_during_slow_move_still_caught():
+    out = _slow_freeze(action_moves=True)
+    assert any(f.code == "video.frozen" and "slowly" in f.message for f in out), out
+
+
+def test_frozen_while_command_holds_is_not_a_slow_move():
+    """Behavior-1K ep 60: a constant action for 3 s while force/base channels wander. The wrist picture
+    is still because the arm is still, not because the camera froze."""
+    out = _slow_freeze(action_moves=False)
+    assert not any(f.code == "video.frozen" for f in out), out

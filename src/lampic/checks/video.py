@@ -233,7 +233,7 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                     continue
                 why = "the robot is moving"
                 if mv[a0: b + 1].mean() < 0.5 and (mv[a0: b + 1] | slow[a0: b + 1]).mean() >= 0.8 \
-                        and L / cam_fps >= th.frozen_still_s:
+                        and L / cam_fps >= th.frozen_still_s and not _command_holds(ep, ctx, rf[a0: b + 1]):
                     why = "the robot is moving slowly"
                 elif mv[a0: b + 1].mean() < 0.5:
                     # robot still (often the first seconds): frozen if another camera keeps changing,
@@ -257,6 +257,25 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                                    episode=ei, camera=cam, frames=(a0, b), value=float(L),
                                    thumbs=_thumbs(vf, [a0, (a0 + b) // 2, b])))
     return out
+
+
+def _command_holds(ep, ctx: Context, rows: np.ndarray, frac: float = 0.005) -> bool:
+    """The recorded command does not change over ROWS (under FRAC of each column's range). Then a
+    "slow move" read from the state is sensor drift or settling, not the arm travelling (Behavior-1K:
+    a constant action for 3 s while force and base channels wander), and a still picture is expected."""
+    a = ep.signals.get("action")
+    sc = ctx.scales.get("action", [])
+    if a is None or len(rows) < 2 or not sc:
+        return False
+    rows = rows[(rows >= 0) & (rows < len(a))]
+    if len(rows) < 2:
+        return False
+    seg = np.nan_to_num(a[rows].astype(np.float64))
+    rng = np.array([sc[j].range if j < len(sc) else 0.0 for j in range(seg.shape[1])])
+    ok = rng > 1e-6
+    if not ok.any():
+        return False
+    return bool((np.ptp(seg[:, ok], axis=0) / rng[ok] < frac).all())
 
 
 def _hold(mask: np.ndarray, k: int) -> np.ndarray:
