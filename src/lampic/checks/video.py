@@ -112,7 +112,8 @@ def locate_slip(starts: list[int], px: np.ndarray, miss: int, fps: float) -> dic
 
 
 def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
-                th: Thresholds, sees_motion: dict[str, bool]) -> list[Finding]:
+                th: Thresholds, sees_motion: dict[str, bool],
+                roles: dict[str, str] | None = None) -> list[Finding]:
     out: list[Finding] = []
     eps = {e.index: e for e in ds.episodes}
     for ei, vfs in videos.items():
@@ -226,16 +227,20 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
             still = (vf.diff <= th.frozen_diff) & ~uni
             still[0] = False
             min_run = max(th.frozen_min_frames, int(round(th.frozen_min_s * cam_fps)))
+            # A stream stuck for most of the take is a freeze even when its pieces show no clear
+            # edges (codec blips split one long freeze into runs that start and end quietly).
+            mostly_still = float(still.mean()) >= 0.5
             for a, b in _runs(still):
                 a0 = max(a - 1, 0)   # frame a repeats frame a-1
                 L = b - a0 + 1
                 if min_run > L:
                     continue
+                moving = mv[a0: b + 1].mean() >= 0.5
                 why = "the robot is moving"
-                if mv[a0: b + 1].mean() < 0.5 and (mv[a0: b + 1] | slow[a0: b + 1]).mean() >= 0.8 \
+                if not moving and (mv[a0: b + 1] | slow[a0: b + 1]).mean() >= 0.8 \
                         and L / cam_fps >= th.frozen_still_s and not _command_holds(ep, ctx, rf[a0: b + 1]):
                     why = "the robot is moving slowly"
-                elif mv[a0: b + 1].mean() < 0.5:
+                elif not moving:
                     # robot still (often the first seconds): frozen if another camera keeps changing,
                     # e.g. a camera whose stream started late repeating its first picture. A fixed view of a
                     # still scene can repeat for a moment, so this needs a longer run.
@@ -252,6 +257,22 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                     if other is None:
                         continue
                     why = f"{other} keeps changing"
+                # A fixed view can lose sight of the arm mid-take. Compression noise
+                # crosses the repeat threshold even in a quiet scene. Look for a
+                # visible transition into or out of the run before holding it.
+                fixed = (roles or {}).get(cam, camera_role_from_name(cam)) == "fixed"
+                # Slow moves need little pixel change. Keep their existing test,
+                # as well as freezes corroborated by another active camera.
+                if moving and vf.changed_px is not None and fixed and not mostly_still and not _mounted(cam, None):
+                    edges = np.r_[vf.changed_px[max(1, a0 - 1):a0 + 1], vf.changed_px[b + 1:b + 3]]
+                    # A small but abrupt restart still looks like a real freeze.
+                    boundary = np.r_[vf.diff[a0:a0 + 1], vf.diff[b + 1:b + 2]]
+                    if not len(edges) or (np.max(edges) <= 0.005 and np.max(boundary) < 0.5):
+                        out.append(Finding("video", "video.static_view", WARN,
+                                           f"{cam}: repeated image with no clear motion at its edges, "
+                                           "check whether the arm is visible",
+                                           episode=ei, camera=cam, frames=(a0, b), value=float(L)))
+                        continue
                 out.append(Finding("video", "video.frozen", ERROR,
                                    f"{cam}: image frozen for {L} frames ({L / cam_fps:.2f} s) while {why}",
                                    episode=ei, camera=cam, frames=(a0, b), value=float(L),

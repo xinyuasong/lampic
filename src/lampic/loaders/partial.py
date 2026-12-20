@@ -137,6 +137,53 @@ def _rlds_dirs(files: list[str]) -> list[str]:
     return sorted(feats & shards)
 
 
+MAX_SWEEP = 50  # a bare id that expands past this many datasets asks for an explicit path
+
+
+def audit_sources(source: str, revision: str | None) -> list[str]:
+    """Expand only bare Hub ids. Explicit subpaths and local paths keep their meaning."""
+    from . import HF_ID, HF_SUB
+
+    repo = source.removeprefix("hf://").removeprefix("datasets/")
+    if os.path.exists(source) or not HF_ID.fullmatch(repo):
+        return [source]
+    from huggingface_hub import HfApi
+
+    # One metadata request. list_repo_files paginates through all shards on large repos.
+    from huggingface_hub.errors import OfflineModeIsEnabled
+
+    try:
+        info = HfApi().dataset_info(repo, revision=revision)
+    except OfflineModeIsEnabled:
+        return [source]
+    files = [entry.rfilename for entry in info.siblings or []]
+    roots = set(_subfolders_with_info(files)) | set(_rlds_dirs(files))
+    if "meta/info.json" in files:
+        roots.add("")
+    for path in files:
+        if path.lower().endswith(MCAP_EXT + HDF5_EXT):
+            roots.add(path.rpartition("/")[0])
+        if path.endswith("/meta/episode_ends/.zarray"):
+            roots.add(path.removesuffix("/meta/episode_ends/.zarray"))
+    if not roots and any(p.endswith(".tar") for p in files):
+        raise ValueError(f"{repo} contains tar archives. Extract a dataset and audit its local directory.")
+    if not roots or roots == {""}:
+        return [source]
+    if len(roots) > MAX_SWEEP:
+        first = min(r for r in roots if r)
+        raise ValueError(f"{repo} holds {len(roots)} datasets, more than {MAX_SWEEP} to download in one run. "
+                         f"Audit them one at a time, for example lampic audit hf://{repo}/{first}")
+    out = []
+    for folder in sorted(roots):
+        if not folder:
+            out.append(source)
+        elif HF_SUB.fullmatch(f"{repo}/{folder}") and not {"", ".", ".."}.intersection(folder.split("/")):
+            out.append(f"hf://{repo}/{folder}")
+        else:
+            raise ValueError(f"unsupported dataset path in {repo}: {folder!r}")
+    return out
+
+
 def hf_rlds_download(repo_id: str, files: list[str], local: str, revision, episodes, max_episodes,
                      hint: str | None = None) -> str:
     """RLDS kept on Hugging Face (openvla/modified_libero_rlds: libero_10_no_noops/1.0.0/*.tfrecord-*):
@@ -203,7 +250,17 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
                 raise FileNotFoundError(f"{repo_id} has no folder {sub!r}") from None
             if _rlds_dirs(under):
                 return hf_rlds_download(repo_id, under, local, revision, episodes, max_episodes, hint)
-            raise FileNotFoundError(f"no meta/info.json or RLDS .tfrecord shards in {repo_id}/{sub}") from None
+            if pre("meta/episode_ends/.zarray") in under:
+                _fetch(repo_id, under, local, revision)
+                return root
+            direct = [p[len(sub) + 1:] for p in under if p.rpartition("/")[0] == sub]
+            indexed = _episode_files_indexed(direct, episodes, max_episodes)
+            if indexed:
+                _fetch(repo_id, [pre(p) for _, p in indexed], local, revision)
+                with open(os.path.join(root, EPISODE_MAP_MARK), "w", encoding="utf-8") as mf:
+                    json.dump({p: i for i, p in indexed}, mf)
+                return root
+            raise FileNotFoundError(f"no supported dataset in {repo_id}/{sub}") from None
         repo_files = api.list_repo_files(repo_id, repo_type="dataset", revision=revision)
         if _rlds_dirs(repo_files) and not _episode_files(repo_files, episodes, max_episodes):
             return hf_rlds_download(repo_id, repo_files, local, revision, episodes, max_episodes, hint)

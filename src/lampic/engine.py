@@ -71,6 +71,7 @@ class AuditResult:
     thresholds: Thresholds
     seconds: float
     checks_run: list[str] = field(default_factory=list)
+    screen_hits: set[int] = field(default_factory=set)
 
     def episode_findings(self, ep: int) -> list[Finding]:
         return [f for f in self.findings if f.episode == ep]
@@ -148,14 +149,19 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
 def _light_job(job) -> tuple[np.ndarray | None, float]:
     """One camera of one episode: its average picture, and (when MOTION is given) the quick-look
     score of _screen_score. Scored here, in the worker, so only two small values come back."""
-    _, ref, motion, fps, th = job
+    _, ref, motion, fps, th, clock = job
+    if ref.kind != "mp4":
+        try:
+            return None, _screen_score(vd.looks_images(ref, fps), ref.key, motion, clock, th)
+        except (OSError, KeyError, ValueError, TypeError, vd.cv2.error):
+            return None, 2.0  # let the full decoder report unreadable images
     img = vd.mean_image_mp4(ref.path, ref.from_ts, ref.to_ts)
     if motion is None:
         return img, 0.0
-    return img, _screen_score(vd.looks_mp4(ref.path, ref.from_ts, ref.to_ts), ref.key, motion, fps, th)
+    return img, _screen_score(vd.looks_mp4(ref.path, ref.from_ts, ref.to_ts), ref.key, motion, clock, th)
 
 
-def _screen_score(looks, camera: str, motion: np.ndarray | None, fps: float, th: Thresholds) -> float:
+def _screen_score(looks, camera: str, motion: np.ndarray | None, clock: np.ndarray, th: Thresholds) -> float:
     """How strongly a quick look at one camera suggests a short camera fault: 2 for a blank frame,
     1 for two looks in a row that show the same picture while the arm is not parked, 0 for neither.
     LOOKS yields (seconds on the episode clock, 80x60 gray frame); it stops at the first hit."""
@@ -167,7 +173,8 @@ def _screen_score(looks, camera: str, motion: np.ndarray | None, fps: float, th:
         if prev is not None and motion is not None and len(motion):
             pt, pg = prev
             if float(np.abs(g.astype(np.int16) - pg).mean()) <= SCREEN_SAME:
-                seg = motion[max(int(pt * fps), 0):min(int(t * fps) + 1, len(motion))]
+                start, stop = video_checks._robot_frame(clock, np.array([pt, t]))
+                seg = motion[start:stop + 1]
                 if len(seg) and float(np.mean(seg)) > SCREEN_MOVING:
                     return 1.0
         prev = (t, g)
@@ -296,13 +303,14 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
             # usual video checks decide on it
             workers = workers or max(1, min(os.cpu_count() or 1, 8))
             picked = {vids[i].index for i in pick}
-            light_jobs = [(ep.index, ref, ctx.motion.get(ep.index), ep.fps, th)
-                          for ep in vids for ref in ep.videos if ref.kind == "mp4"]
+            light_jobs = [(ep.index, ref, ctx.motion.get(ep.index), ep.fps, th, ep.t)
+                          for ep in vids for ref in ep.videos if ref.kind == "mp4" or ep.index not in picked]
             if light_jobs and on_joints_done is not None:
                 on_joints_done(list(findings))
                 on_joints_done = None
             # sampled episodes only need the picture: their full decode looks at every frame anyway
-            light_jobs = [(ei, ref, None if ei in picked else m, fps, t) for ei, ref, m, fps, t in light_jobs]
+            light_jobs = [(ei, ref, None if ei in picked else m, fps, t, clock)
+                          for ei, ref, m, fps, t, clock in light_jobs]
             scores: dict[int, float] = {}
             for (ei, ref, *_), (img, score) in zip(light_jobs, _map_jobs(_light_job, light_jobs, workers),
                                                    strict=False):
@@ -358,16 +366,16 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         # faulty, and would skew them in a way --full-video does not
         pooled = {ei: v for ei, v in videos.items() if ei not in screen_hits}
         sees = video_checks.camera_sees_motion(ctx, pooled, ds, th)
-        findings += safe("video", video_checks.check_video, ds, ctx, videos, th, sees)
+        still = {ei for ei, m in ctx.motion.items() if len(m) and float(np.mean(m > th.idle_deadband)) < 0.1}
+        cams = sorted({vf.camera for vfs in pooled.values() for vf in vfs})
+        parked = video_checks.parked_cameras(ds, cams)
+        roles, rf = video_checks.check_camera_roles(pooled, still_episodes=still, parked=parked)
+        findings += safe("video", video_checks.check_video, ds, ctx, videos, th, sees, roles)
         # frames lost while recording show up twice: the metadata segment is short (schema) and the
         # decoded video is short (video). The video finding names the cause and where; keep that one.
         lost = {(f.episode, f.camera) for f in findings if f.code == "video.missing_frames"}
         findings = [f for f in findings if not (f.code == "schema.video_span" and (f.episode, f.camera) in lost)]
         findings += safe("video", video_checks.check_camera_swap, pooled)
-        still = {ei for ei, m in ctx.motion.items() if len(m) and float(np.mean(m > th.idle_deadband)) < 0.1}
-        cams = sorted({vf.camera for vfs in pooled.values() for vf in vfs})
-        parked = video_checks.parked_cameras(ds, cams)
-        roles, rf = video_checks.check_camera_roles(pooled, still_episodes=still, parked=parked)
         findings += rf
         findings += safe("video", video_checks.check_scene_change, ds, ctx, pooled, th, roles)
         lf, lag = sync.check_lag(ds, ctx, pooled, th, roles)
@@ -389,4 +397,4 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                     f"pip install \"lampic[video]\" and run again", value=float(len(cams))))
     findings += safe("split", split.check_split, ds, ctx, videos, roles, mean_imgs)
     checks_run.append("split")
-    return AuditResult(full, ctx, findings, lag, videos, th, time.time() - t0, checks_run)
+    return AuditResult(full, ctx, findings, lag, videos, th, time.time() - t0, checks_run, screen_hits)

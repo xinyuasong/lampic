@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.6.1
+
+Added
+- `lampic audit ORG/NAME` on a Hugging Face repo that holds several datasets in subfolders audits each one and
+  writes the usual batch summary. A folder that fails to load is reported and the others still run. A path such as
+  `ORG/NAME/task` still audits just that folder. `--max-episodes` applies to each dataset. A repo with more than 50
+  datasets asks for one path at a time instead of downloading them all. A repo of tar archives asks for an
+  extracted local copy.
+- The quick look that 0.5.8 added for LeRobot mp4 now covers HDF5 images, padded JPEGs and image frames from MCAP
+  and image datasets. Each camera gets a look every half second, matched to the nearest joint reading, and a
+  suspicious episode gets a full decode.
+- `quarantine.json` has a new top-level `not_checked` map. For every episode it lists the check families that did
+  not run on it, for example `video` and `lag` for an episode whose video was not decoded. All existing keys keep
+  their meaning.
+
+Fixed
+- A fixed camera that loses sight of the arm for part of a take, so its picture repeats while the joints move, gets
+  the warning `video.static_view` instead of the error `video.frozen` when the picture shows no clear change at
+  either end of the repeat. A visible jump, a camera on the arm, a slow move or a camera stuck for at least half
+  the take keeps the error.
+
+Tests
+- A regression from public DROID 1.0.1 episode 114 (seven reduced frames around the torn frame 138) keeps
+  `video.torn_frames` caught.
+
+Measured (Dec 20, cloud box, 18 public datasets, `--max-episodes 20 --video-episodes 5`)
+- Held back 47 to 43. Mesa episodes 1, 8, 10 and 18 are warnings now (shoulder camera loses the arm). No episode
+  newly held.
+
 ## 0.6.0
 
 Fixed

@@ -156,11 +156,46 @@ def looks_mp4(path: str, from_ts: float, to_ts: float | None, step_s: float = 0.
         return
 
 
+def looks_images(ref, fps: float, step_s: float = 0.5):
+    """Read only the selected images. MCAP timestamps can be irregular or slower than joints."""
+    def indices(times):
+        target = step_s / 2
+        for i, t in enumerate(times):
+            if t >= target:
+                yield i, float(t)
+                target = (int((t - step_s / 2) / step_s) + 1.5) * step_s
+
+    def gray(rgb):
+        return cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (SMALL_W, SMALL_H),
+                          interpolation=cv2.INTER_AREA)
+
+    if ref.kind == "hdf5":
+        import h5py
+
+        with h5py.File(ref.path, "r") as f:
+            ds = f[ref.dataset_path]
+            ts, lengths = ref.timestamps, ref.compress_len
+            times = (ts[i] if ts is not None and i < len(ts) else i / fps for i in range(len(ds)))
+            for i, t in indices(times):
+                size = int(lengths[i]) if lengths is not None and i < len(lengths) else None
+                rgb = decode_hdf5_frame_rgb(ds[i], ds.ndim, size)
+                if rgb is None:
+                    raise ValueError("unreadable sampled HDF5 image")
+                yield t, gray(rgb)
+    else:
+        frames = ref.frames or []
+        for i, t in indices(t for t, _ in frames):
+            img = cv2.imdecode(np.frombuffer(frames[i][1], dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                raise ValueError("unreadable sampled image")
+            yield t, cv2.resize(img, (SMALL_W, SMALL_H), interpolation=cv2.INTER_AREA)
+
+
 def decode_frames(frames: list[tuple[float, bytes]]) -> Decoded:
     ts, thumbs, gray, errors = [], [], [], []
     bad = 0
     for t, b in frames:
-        img = cv2.imdecode(np.frombuffer(b, dtype=np.uint8), cv2.IMREAD_COLOR)
+        img = cv2.imdecode(np.frombuffer(b, dtype=np.uint8), cv2.IMREAD_COLOR) if b else None
         if img is None:
             bad += 1
             continue

@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import asdict
 
 from .. import __version__
+from ..checks._util import paired_spaces
 from ..engine import CHECKS, AuditResult
 from ..schema import ERROR, WARN
 
@@ -37,7 +38,38 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR, target: str | 
     for e in result.lag:
         if e.lag_ms == e.lag_ms:  # not NaN
             lag.setdefault(str(e.episode), {})[e.camera] = {"lag_ms": round(e.lag_ms, 1), "match_r": round(e.corr, 3)}
+    # Keep "episodes" sparse for existing consumers. Quick looks are not full checks.
+    coverage = {}
+    failed = {f.check for f in result.findings if f.code.endswith(".check_failed")}
+    if any(f.code in {"gripper.dexterous", "gripper.unknown"} for f in result.findings):
+        failed.add("gripper")
+    skipped = {f.episode for f in result.findings if f.code in {"schema.too_short", "schema.shape_mismatch"}}
+    declared = {k for k, v in ds.features.items() if isinstance(v, dict) and v.get("dtype") in ("image", "video")}
+    for ep in ds.episodes:
+        i = ep.index
+        ran = set(result.checks_run) - failed if i not in skipped else set()
+        if ep.state is None or ep.length <= 20:
+            ran.discard("gripper")
+        if (ep.state is None or ep.action is None or ep.length <= 10
+                or ep.state.shape[1] != ep.action.shape[1]
+                or not paired_spaces(ep.names.get("observation.state", []), ep.names.get("action", []))):
+            ran.discard("sign")
+        if ep.state is None and ep.action is None:
+            ran.difference_update({"idle", "spikes", "flat"})
+        expected = declared | {ref.key for ref in ep.videos}
+        decoded = {v.camera for v in result.videos.get(i, []) if len(v.t) and not v.errors}
+        if not decoded or expected - decoded:
+            ran.discard("video")
+        if i in result.screen_hits:
+            # Frame checks ran, but pooled cross-episode checks omitted this take.
+            coverage[str(i)] = ["video.cross_episode"]
+        if "video" not in ran or expected - lag.get(str(i), {}).keys():
+            ran.discard("lag")
+        coverage.setdefault(str(i), []).extend(k for k, _ in CHECKS if k not in ran)
+    for i in set(q) | set(w):
+        coverage.setdefault(str(i), [k for k, _ in CHECKS])
     return {
+        "not_checked": coverage,
         "tool": "lampic",
         "tool_version": __version__,
         "source": source,

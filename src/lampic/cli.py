@@ -507,6 +507,8 @@ def _run_audit_cmd(args, log) -> int:
                               "error": msg, "summary": {"passed": False}}))
         return 2
 
+    if args.source in getattr(args, "discovery_errors", {}):
+        return fail(args.discovery_errors[args.source])
     if not args.no_video and not _have_video():
         # plain `pip install lampic`: run every non-camera check rather than stopping, and say so
         # again in the report, the JSON and at the end of the summary (video.not_checked)
@@ -1159,6 +1161,17 @@ def _main(argv: list[str] | None = None) -> int:
         return _run_watch(args)
     log = (lambda *x: None) if args.quiet else (lambda *x: (sys.stdout.flush(), print(*x, file=sys.stderr, flush=True)))
     if args.cmd == "audit":
+        from .loaders.partial import audit_sources
+
+        expanded = []
+        args.discovery_errors = {}
+        for src in args.sources:
+            try:
+                expanded.extend(audit_sources(src, args.revision))
+            except Exception as exc:
+                args.discovery_errors[src] = str(_plain_hf_error(exc, src))
+                expanded.append(src)  # keep this error in the batch and continue with its peers
+        args.sources = expanded
         if len(args.sources) == 1:
             args.source = args.sources[0]
             return _run_audit_cmd(args, log)
