@@ -693,6 +693,33 @@ def _ep_list(ids: list[int], n: int = 12) -> str:
     return ", ".join(str(i) for i in ids[:n]) + more
 
 
+def _hours(h: float) -> str:
+    """Recorded time in plain words: minutes under an hour, hours (one decimal) above."""
+    if h * 60 < 1:
+        return f"{round(h * 3600)} s"
+    if h < 1:
+        return f"{round(h * 60)} min"
+    return f"{h:.1f} h"
+
+
+def _cost_tag(f: dict) -> str:
+    """Short note after a hold reason: whether the signal means the wrong thing, and what a lab test
+    measured the fault to cost in training (nothing when it was not measured)."""
+    from .cost import COSTS_SUCCESS, NO_COST_SEEN, POSSIBLE_COST
+
+    parts = []
+    if f.get("meaning"):
+        parts.append("wrong meaning")
+    c = f.get("training_cost")
+    if c == COSTS_SUCCESS:
+        parts.append("cost training success in a lab test")
+    elif c == POSSIBLE_COST:
+        parts.append("possible training cost in a lab test")
+    elif c == NO_COST_SEEN:
+        parts.append("no training cost seen in a lab test")
+    return f" [{', '.join(parts)}]" if parts else ""
+
+
 def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -> str:
     """The terminal answer to an audit: the verdict, then why each episode is out, in plain words."""
     import shutil
@@ -704,6 +731,9 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
     q, w = doc["quarantine_episodes"], [i for i in doc["warn_episodes"] if i not in doc["quarantine_episodes"]]
     out = []
     head = f"{s['episodes_checked']} episodes checked in {s['seconds']} s"
+    hrs = s.get("hours") or {}
+    if hrs.get("total"):
+        head += f", {_hours(hrs['usable'])} of {_hours(hrs['total'])} usable"
     no_cams = any(f["code"] == "video.not_checked" for f in doc["dataset_findings"])
     if no_cams:
         head += " (cameras NOT checked)"
@@ -722,10 +752,11 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
         out.append("\nKeep out of training")
         for heading, ids in group_holds(q, by_ep):
             ids_sorted = sorted(ids)
-            out.append(f"  {heading}: {_ep_list(ids_sorted)}")
             ex_i = ids_sorted[0]
             fs = by_ep.get(ex_i, [])
             errs = [f for f in fs if f["severity"] == "error"] or fs
+            tag = _cost_tag(errs[0]) if errs else ""
+            out.append(f"  {heading}{tag}: {_ep_list(ids_sorted)}")
             more = f" (+{len(fs) - 1} more)" if len(fs) > 1 else ""
             msg = errs[0]["message"] if errs else "could not be read"
             prefix = f"    e.g. ep {ex_i}: " if len(ids_sorted) > 1 else f"    ep {ex_i}: "
@@ -755,7 +786,9 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
         out.append("\nWhole dataset")
         for f in ds_warn:
             tag = "ERROR" if f["severity"] == "error" else "WARN "
-            out.append(f"  {tag} " + _wrap(f["message"], width - 8, indent=" " * 8))
+            out.append(f"  {tag} " + _wrap(f["message"] + _cost_tag(f), width - 8, indent=" " * 8))
+    if hrs.get("with_measured_cost"):
+        out.append(f"\n{_hours(hrs['with_measured_cost'])} carry a fault that cost training success in a lab test")
 
     measured = [f for f in doc["dataset_findings"]
                 if f["severity"] == "info" and f["code"] in ("gripper.convention", "lag.typical")]

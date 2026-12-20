@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.2
+
+Added
+- Every finding in quarantine.json carries `training_cost`. "costs success" means a lab test measured a drop in
+  policy success from that fault, "no cost seen" means the lab test saw none beyond seed noise, "possible cost"
+  means one seed dropped but the others did not, "not measured" means it was not tested. Lab test: ACT on ALOHA
+  sim transfer-cube, one fault type in 10 of 50 takes, 3 seeds, 100 rollouts each.
+  Findings where a signal means the wrong thing (flipped gripper or command, unit or order mix-ups, swapped
+  cameras) also carry `"meaning": true`.
+- The summary counts recorded time. `summary.hours` has total, usable, held back and hours with a fault of
+  measured cost, and the first line of the terminal answer says how much of the batch is usable.
+
+Changed
+- Wrong-meaning faults lead. They are an episode's main hold reason when it has one, their group comes first in the
+  terminal and in autopsy.html, and each hold heading says if the fault means the wrong thing and what it cost in
+  the lab test. Holds are unchanged, nothing new is held or let through.
+
 ## 0.6.1
 
 Added

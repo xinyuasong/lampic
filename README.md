@@ -56,6 +56,22 @@ in the terminal and in `autopsy.html`. A channel with no gripper name that spans
 and snaps between two levels is treated as a gripper (shown as "inferred, not named"), so its
 open/close jumps are not reported as joint spikes.
 
+Each finding in `quarantine.json` also says what that kind of fault did to training in a lab test
+(`training_cost`), and the terminal puts the same note next to each hold.
+
+| Label | Meaning | Faults |
+|---|---|---|
+| costs success | lower policy success than clean on every seed | gripper command flipped open and close |
+| possible cost | lower on average, but one seed drove most of the gap | 3 s still tail at the end of a take |
+| no cost seen | within seed noise of clean | joint spikes, black frames, frozen camera, commands 0.3 s late |
+| not measured | not part of the lab test yet | everything else |
+
+The lab test trained ACT on `lerobot/aloha_sim_transfer_cube_human` (50 demos) with one fault in 10 of the 50,
+3 seeds, 100 sim rollouts each. Clean data scored 58.7%. A flipped gripper scored 38.3%, and leaving those 10 takes
+out gave 62.0%. It is one task and one policy, so "no cost seen" means not seen in that test. Holds don't change
+with the label. Faults that change what a signal means (a flipped gripper or command, mixed units or order, swapped
+cameras) are marked `"meaning": true` and listed first. `summary.hours` gives total, usable and held-back hours.
+
 `export` never writes into the source dataset or a folder inside it, and refuses a folder that
 already has files unless you pass `--overwrite`. Each episode's video is cut or padded to its
 number of data rows, so a camera that lost a few frames cannot borrow the next episode's pictures.

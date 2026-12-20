@@ -138,7 +138,7 @@ def test_wpA3_grouped_holds_in_terminal_and_html() -> None:
 
     term = _summary_text(doc, "a.html", "q.json")
     assert "Robot never moved: 37, 38, 39" in term
-    assert "Glitches and dropouts: 20" in term
+    assert "Glitches and dropouts [no training cost seen in a lab test]: 20" in term
 
     html = html_report.render(res, doc)
     assert "Robot never moved: 37, 38, 39" in html
@@ -286,3 +286,40 @@ def test_wpA5_batch_report_and_missing_dir_error(tmp_path) -> None:
     empty.mkdir()
     assert cli_main(["report", str(empty), "--out", str(tmp_path / "x.html")]) == 2
     assert cli_main(["report", str(tmp_path / "nonexistent"), "--out", str(tmp_path / "y.html")]) == 2
+
+
+def test_fault_cost_labels_order_and_hours() -> None:
+    """Wrong-meaning holds come first, each finding carries its lab training cost, and the summary counts hours."""
+    from lampic.cli import _summary_text
+    from lampic.config import Thresholds
+    from lampic.engine import AuditResult
+    from lampic.report import quarantine
+    from lampic.schema import ERROR, Finding
+
+    eps = [_make_ep(i, np.zeros((30, 2)), np.zeros((30, 2))) for i in range(5)]
+    ds = Dataset(root="mem", fmt="lerobot", version="3.0", fps=30.0, episodes=eps)
+    findings = [
+        Finding("spikes", "spikes.glitch", ERROR, "joint jumps", episode=0),
+        Finding("spikes", "spikes.glitch", ERROR, "joint jumps", episode=1),
+        Finding("spikes", "spikes.glitch", ERROR, "joint jumps", episode=2),
+        Finding("spikes", "spikes.glitch", ERROR, "joint jumps", episode=3),
+        Finding("sign", "sign.inverted", ERROR, "gripper command is mirrored", episode=3),
+    ]
+    res = AuditResult(dataset=ds, thresholds=Thresholds(), ctx=build_context(ds), findings=findings, lag=[],
+                      videos={}, seconds=0.1)
+    doc = quarantine.build(res, "mem", "error")
+
+    ep3 = doc["episodes"]["3"]["findings"]
+    assert ep3[0]["code"] == "sign.inverted" and ep3[0]["meaning"] is True
+    assert ep3[0]["training_cost"] == "costs success"
+    assert ep3[1]["training_cost"] == "no cost seen" and "meaning" not in ep3[1]
+
+    h = doc["summary"]["hours"]
+    assert h["total"] == round(5 * 30 / 30 / 3600, 4)
+    assert h["held_back"] == round(4 / 3600, 4) and h["with_measured_cost"] == round(1 / 3600, 4)
+
+    term = _summary_text(doc, "a.html", "q.json")
+    first_hold = term.split("Keep out of training\n", 1)[1].splitlines()[0]
+    assert "[wrong meaning, cost training success in a lab test]: 3" in first_hold
+    assert "1 s of 5 s usable" in term
+    assert "1 s carry a fault that cost training success in a lab test" in term

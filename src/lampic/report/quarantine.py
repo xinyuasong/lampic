@@ -7,10 +7,18 @@ import json
 from collections import Counter
 from dataclasses import asdict
 
-from .. import __version__
+from .. import __version__, cost
 from ..checks._util import paired_spaces
 from ..engine import CHECKS, AuditResult
 from ..schema import ERROR, WARN
+
+
+def _finding_doc(f) -> dict:
+    d = f.to_json()
+    d["training_cost"] = cost.training_cost(f.code)["label"]
+    if cost.is_meaning(f.code):
+        d["meaning"] = True
+    return d
 
 
 def build(result: AuditResult, source: str, fail_on: str = ERROR, target: str | None = None) -> dict:
@@ -21,6 +29,9 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR, target: str | 
     for f in result.findings:
         if f.episode is not None:
             per_ep.setdefault(f.episode, []).append(f)
+    for fs in per_ep.values():
+        # wrong-meaning faults first, then faults with a measured training cost (stable otherwise)
+        fs.sort(key=lambda f: cost.order_key(f.code))
     by_check = {}
     for key, label in CHECKS:
         fs = [f for f in result.findings if f.check == key]
@@ -87,6 +98,7 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR, target: str | 
             "fail_on": fail_on,
             "seconds": round(result.seconds, 1),
             "checks": by_check,
+            "hours": cost.hours(result),
             "codes": dict(Counter(f.code for f in result.findings if f.severity in (ERROR, WARN))),
         },
         "quarantine_episodes": sorted(q),
@@ -96,11 +108,12 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR, target: str | 
             str(i): {
                 "verdict": "quarantine" if i in q else "warn",
                 **({"label": ds.episode_labels[i]} if i in ds.episode_labels else {}),
-                "findings": [f.to_json() for f in fs],
+                "findings": [_finding_doc(f) for f in fs],
             }
             for i, fs in sorted(per_ep.items()) if i in q or i in w
         },
-        "dataset_findings": [f.to_json() for f in result.findings if f.episode is None],
+        "dataset_findings": [_finding_doc(f) for f in sorted((f for f in result.findings if f.episode is None),
+                                                               key=lambda f: cost.order_key(f.code))],
         "camera_lag": lag,
         "thresholds": asdict(result.thresholds),
         "target": _target_doc(target),

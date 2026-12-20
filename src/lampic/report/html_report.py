@@ -222,8 +222,16 @@ def group_holds(
     quarantine_ids: list[int],
     findings_by_ep: dict[int, list[dict | Finding]],
 ) -> list[tuple[str, list[int]]]:
-    """Group quarantined episodes by their primary hold reason heading."""
+    """Group quarantined episodes by their primary hold reason heading. An episode's primary reason is a
+    wrong-meaning fault when it has one, then a fault with a measured training cost; groups whose reason is a
+    wrong-meaning fault come first, then the largest."""
+    from ..cost import order_key
+
+    def code_of(f):
+        return str(f["code"] if isinstance(f, dict) else f.code)
+
     groups: dict[str, list[int]] = {}
+    rank: dict[str, int] = {}
     for ei in quarantine_ids:
         fs = findings_by_ep.get(ei) or []
         errs = [
@@ -231,14 +239,14 @@ def group_holds(
             if (f["severity"] if isinstance(f, dict) else f.severity) == "error"
         ] or fs
         if errs:
-            f0 = errs[0]
-            code = f0["code"] if isinstance(f0, dict) else f0.code
+            f0 = min(errs, key=lambda f: order_key(code_of(f)))
             chk = f0["check"] if isinstance(f0, dict) else f0.check
-            heading = hold_heading(str(code), str(chk))
+            heading = hold_heading(code_of(f0), str(chk))
+            rank[heading] = min(rank.get(heading, 2), order_key(code_of(f0)))
         else:
             heading = "Could not be read"
         groups.setdefault(heading, []).append(ei)
-    return sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[1][0]))
+    return sorted(groups.items(), key=lambda kv: (rank.get(kv[0], 2), -len(kv[1]), kv[1][0]))
 
 
 def _finding_li(f: Finding) -> str:
