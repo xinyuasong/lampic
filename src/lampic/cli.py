@@ -1068,6 +1068,9 @@ More: lampic audit --help, lampic setup-check --help"""
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .update_check import Check
+
+    upd = Check(sys.argv[1:] if argv is None else argv)
     try:
         return _main(argv)
     except ModuleNotFoundError as e:
@@ -1075,6 +1078,8 @@ def main(argv: list[str] | None = None) -> int:
             traceback.print_exc()
         _err(_missing_extra(e))
         return 2
+    finally:
+        upd.finish()
 
 
 def _main(argv: list[str] | None = None) -> int:

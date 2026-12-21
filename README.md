@@ -338,6 +338,9 @@ model trains on it, and the finding gives the formula.
   inside its box changed while the arm was still. It runs on the CPU, on every third frame of the
   flagged recordings only. Offline, download the model yourself and set
   `LAMPIC_DETECT_MODEL=/path/to/yolox_tiny.onnx`.
+- Once a day Lampic asks pypi.org for its latest version number (1 s timeout, in the background) and
+  says so when a newer one is out. Nothing about your data is sent. It is off in CI, when output is
+  piped, with `--quiet`, and with `LAMPIC_NO_UPDATE_CHECK=1`.
 
 ## Tests
 

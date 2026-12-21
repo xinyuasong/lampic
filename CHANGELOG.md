@@ -2,6 +2,12 @@
 
 ## 0.6.3
 
+Added
+- Lampic tells you when a newer version is on PyPI: "Lampic X is out ... Run: pip install -U "lampic[video]"",
+  printed on stderr after the command. It checks at most once a day with a 1 s timeout in the background, so a run
+  never waits on it. It stays silent offline, in CI, when output is piped, with `--quiet`, and with
+  `LAMPIC_NO_UPDATE_CHECK=1`. The only request is to pypi.org for the public version number.
+
 Fixed
 - A channel that is constant in every episode is no longer reported as a dead joint. It is almost always an unused
   or padding channel (a format conversion padded the state, or the robot has no such joint), not a broken sensor.
