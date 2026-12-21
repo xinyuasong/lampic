@@ -14,8 +14,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-
 import synth
+
 from lampic.checks.gripper import check_gripper
 from lampic.context import build_context
 from lampic.engine import run_audit
