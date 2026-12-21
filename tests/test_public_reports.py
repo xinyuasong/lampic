@@ -154,5 +154,8 @@ def test_constant_joint_fp16_4973(tmp_path):
     st = {"observation.state": {"mean": X.mean(0).tolist(), "std": X.std(0).tolist()}}
     with open(os.path.join(root, "meta", "stats.json"), "w") as f:
         json.dump(st, f)
-    dead = [f for f in run_audit(load(root), video=False, workers=1).findings if f.code == "flat.dead_joint"]
-    assert dead and "FP16" in dead[0].message and synth.NAMES[4] in dead[0].message
+    f = run_audit(load(root), video=False, workers=1).findings
+    # 0.6.3: the constant channel itself is info (unused/padding); the std-0 normalisation risk warns
+    assert [x for x in f if x.code == "flat.unused_channel" and x.joint == synth.NAMES[4]]
+    z = [x for x in f if x.code == "flat.zero_std" and x.joint == synth.NAMES[4]]
+    assert z and "FP16" in z[0].message

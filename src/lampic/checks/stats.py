@@ -1,4 +1,4 @@
-"""Check 3 (flat q01/q99, stale stats, dead joints) and check 4 (dead-band idle tails)."""
+"""Check 3 (flat q01/q99, stale stats, unused channels) and check 4 (dead-band idle tails)."""
 
 from __future__ import annotations
 
@@ -71,16 +71,24 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
                                        f"changes only in the rest ({v.min():g}..{v.max():g})",
                                        joint=names0[feat][j], value=s.lo))
                     continue
-                sd = np.asarray(ds.stats.get(feat, {}).get("std", []), dtype=float).reshape(-1)
-                note = ""
-                if j < len(sd) and sd[j] <= 1e-9:
-                    note = (", often padding from a format conversion. stats.json std is 0, so LeRobot divides by 1e-8: "
-                            "in float32 that gives 0 here, but in FP16 1e-8 rounds to 0 and the result "
-                            "is 0/0 = NaN, and any other value (a merged dataset, a different robot at deploy time) is "
-                            "multiplied by about 1e8. Drop the channel or set its std to 1")
-                out.append(Finding("flat", "flat.dead_joint", WARN,
-                                   f"{feat} '{names0[feat][j]}' never changes in any loaded episode (constant {s.lo:g}){note}",
+                # Constant in EVERY loaded episode: almost always an unused or padding channel (a
+                # format conversion pads state to a fixed width, or the robot has no such joint), not a
+                # broken sensor. A sensor that dies mid-dataset still moves in the other episodes.
+                # Hand check of public flags (Dec 2026): these were padding, so this is info, not a fault.
+                out.append(Finding("flat", "flat.unused_channel", INFO,
+                                   f"{feat} '{names0[feat][j]}' is constant {s.lo:g} in every loaded episode: "
+                                   "an unused or padding channel, not a broken sensor",
                                    joint=names0[feat][j], value=s.lo))
+                sd = np.asarray(ds.stats.get(feat, {}).get("std", []), dtype=float).reshape(-1)
+                if j < len(sd) and sd[j] <= 1e-9:
+                    # the real risk with an unused channel is normalisation, so that part stays a warning
+                    out.append(Finding("flat", "flat.zero_std", WARN,
+                                       f"stats.json {feat} '{names0[feat][j]}' has std 0 (unused channel, often padding "
+                                       "from a format conversion). LeRobot divides by 1e-8: in float32 that gives 0 here, "
+                                       "but in FP16 1e-8 rounds to 0 and the result is 0/0 = NaN, and any other value "
+                                       "(a merged dataset, a different robot at deploy time) is multiplied by about 1e8. "
+                                       "Drop the channel or set its std to 1",
+                                       joint=names0[feat][j]))
     return out
 
 

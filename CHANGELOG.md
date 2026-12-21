@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.3
+
+Fixed
+- A channel that is constant in every episode is no longer reported as a dead joint. It is almost always an unused
+  or padding channel (a format conversion padded the state, or the robot has no such joint), not a broken sensor.
+  It is now `flat.unused_channel` (info). The real risk, a std of 0 in stats.json that turns into NaN in FP16
+  training, is still a warning (`flat.zero_std`). `flat.dead_joint` is gone.
+- `gripper.polarity_flip` no longer fires on short pieces that start or end mid-grasp, such as pieces cut out of an
+  episode around a bad stretch. A piece where the gripper barely moves (under a quarter of a typical episode's
+  travel) has no grasp to read the direction from, and a piece where the jaws stand at their own travel limit while
+  the command pushes past it is seeing the open end stop, not a flipped close. Whole-episode flips are still caught.
+
 ## 0.6.2
 
 Added

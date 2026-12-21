@@ -92,6 +92,8 @@ class Vote:
     frames: int         # stalled frames that voted
     agree: float        # share of those frames pointing the same way
     strength: float     # median |command - measured| / span on those frames
+    at_end: float = 0.0  # share of those frames where the gripper sits at its own travel limit in
+                         # the voted closing direction (an end stop, not an object)
 
 
 def _vote(x: np.ndarray, u: np.ndarray, span: float) -> Vote | None:
@@ -106,7 +108,9 @@ def _vote(x: np.ndarray, u: np.ndarray, span: float) -> Vote | None:
         return None
     e = err[m]
     d = 1 if np.median(e) > 0 else -1
-    return Vote(-1, d, int(m.sum()), float(np.mean(np.sign(e) == d)), float(np.median(np.abs(e))))
+    end = float(np.nanmax(x)) if d > 0 else float(np.nanmin(x))
+    at_end = float(np.mean(np.abs(x[m] - end) <= 0.05 * span))
+    return Vote(-1, d, int(m.sum()), float(np.mean(np.sign(e) == d)), float(np.median(np.abs(e))), at_end)
 
 
 def _fix(conv: Convention, lo: float, hi: float, flip: bool) -> str:
@@ -438,8 +442,19 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                            f"({max(g['up'], g['down'])} of {n_vote} grasping episodes agree; the command keeps "
                            f"squeezing past where the gripper stopped). Same direction as: {', '.join(matches)}",
                            joint=name, value=float(-d)))
+        span_typ = float(np.median([hi - lo for lo, hi in g["spans"].values() if hi - lo > 0] or [0.0]))
         for v in g["votes"]:
             if v.closing != g["state_closing"] and v.agree >= 0.8 and v.frames >= 8 and v.strength >= 0.08:
+                lo, hi = g["spans"].get(v.episode, (0.0, 0.0))
+                if span_typ > 0 and hi - lo < 0.25 * span_typ:
+                    # the gripper barely moves here (a short piece cut mid-grasp, or one held open):
+                    # no grasp to read the direction from, and the stall test turns jitter into votes
+                    continue
+                if v.at_end >= 0.5:
+                    # the jaws stand at their own travel limit while the command pushes past it: the
+                    # other episodes' OPEN end stop (a piece that starts or ends mid-grasp sees only
+                    # the opening), not an object stopping a flipped close
+                    continue
                 out.append(Finding("gripper", "gripper.polarity_flip", ERROR,
                                    f"gripper '{label_name}' closes the other way in this episode: on {v.frames} stalled frames the "
                                    f"command pushes {'up' if v.closing > 0 else 'down'} past the measured position, while "
