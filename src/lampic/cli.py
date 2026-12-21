@@ -742,17 +742,24 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
         verdict = "PASS: nothing to keep out of training"
     if not s["passed"] and not q:
         verdict = "FAIL: see the dataset problems below"
-    checked = f"{n_eps} episode{'s' if n_eps != 1 else ''} checked in {s['seconds']} s"
-    if hrs.get("total"):
-        checked += f" ({_hours(hrs['total'])} recorded, {_hours(hrs['usable'])} usable)"
-    rows = [(n_eps - len(q), "fine to train on"), (len(q), "keep out of training")]
-    if w:
-        rows.append((len(w), "worth a look"))
+    total = s.get("episodes_in_source")
+    if total and total > n_eps:
+        checked = f"{n_eps} of {total} episodes checked (a subset)"
+    else:
+        checked = f"{n_eps} episode{'s' if n_eps != 1 else ''} checked"
+    checked += f" in {s['seconds']} s"
+    # three buckets that add up to the episodes checked
+    rows = [(n_eps - len(q) - len(w), "fine"), (len(w), "worth a look (can still train on)"),
+            (len(q), "keep out of training")]
+    rows = [r for r in rows if r[0] or r[1] != "worth a look (can still train on)"]
     nw = max(len(str(n)) for n, _ in rows)
     out.append(f"\n{verdict}")
     out.append(f"\n  {checked}" + ("   CAMERAS NOT CHECKED" if no_cams else ""))
     for n, label in rows:
         out.append(f"  {n:>{nw}}  {label}")
+    if hrs.get("total"):
+        out.append(f"  {'':>{nw}}  {_hours(hrs['total'])} recorded, {_hours(hrs['usable'])} of it in episodes you can "
+                   f"train on")
 
     # the one problem that matters most, and where to look
     top = None

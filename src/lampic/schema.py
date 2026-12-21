@@ -94,6 +94,7 @@ class Dataset:
     load_findings: list[Finding] = field(default_factory=list)
     robot_type: str | None = None
     episode_labels: dict[int, str] = field(default_factory=dict)  # e.g. mcap/hdf5 file names
+    total_episodes: int | None = None   # episodes the source says it holds (a subset may be loaded)
 
 
 @dataclass

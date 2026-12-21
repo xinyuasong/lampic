@@ -269,7 +269,6 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                     if b - a + 1 >= min_run:
                         # a dropout jumps to 0.0 from a real reading; a joint that glides down to 0.0 and
                         # back out (gripper closed all the way, a waist passing through 0) was really there
-                        # (FluxVLAData ALOHA eps 139, 347)
                         # (a dropout's neighbours sit inside the normal range; a glide's are already near 0)
                         gap = sc[j].lo_nz if sc[j].lo_nz > 0 else -sc[j].hi_nz   # how far 0 is from normal
                         nb = [x[k] for k in (a - 1, b + 1) if 0 <= k < len(x) and np.isfinite(x[k])]
@@ -390,10 +389,10 @@ def _side(name: str) -> str | None:
 
 def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> list[Finding]:
     """One arm of a two-arm robot reads bit-for-bit the same values for a whole episode while the other
-    arm works. A real parked arm still shows sensor noise (FluxVLAData ALOHA ep 208: 0.003 rad); a stream
+    arm works. A real parked arm still shows sensor noise (about 0.003 rad on a real ALOHA set); a stream
     that stopped updating shows none. When that arm's wrist camera is decoded and sees its view change
-    like a moving arm (share of changing pixels >= 0.85; parked ~0.2), the arm moved and its motion was
-    not recorded (FluxVLAData ALOHA: 42 of 522 episodes, right arm, same 7 values every time)."""
+    like a moving arm (share of changing pixels >= 0.85; parked ~0.2), the joints stopped updating while
+    the arm moved (seen on a public two-arm set: the same 7 values in every frozen episode)."""
     out: list[Finding] = []
     videos = videos or {}
     frozen: dict[int, tuple[str, tuple]] = {}
@@ -429,16 +428,17 @@ def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> l
                  if twins else "")
         if cam_seen and cam_seen[1] >= 0.85:
             out.append(Finding(
-                "integrity", "integrity.arm_not_recorded", ERROR,
-                f"the {sd} arm's readings never change for the whole episode, yet its wrist camera "
+                "integrity", "integrity.arm_stopped_updating", ERROR,
+                f"the {sd} arm's joint readings never change for the whole episode, yet its wrist camera "
                 f"'{cam_seen[0]}' shows it moving ({cam_seen[1] * 100:.0f}% of the picture changes; a parked arm's "
-                f"camera ~20%): its motion was not recorded, so a policy learns that this arm stays still{again}",
+                f"camera ~20%): the joint data does not match the video, so a policy would learn that this arm "
+                f"stays still{again}",
                 episode=ei, camera=cam_seen[0], value=cam_seen[1]))
         elif cam_seen is None and twins >= 2:
             out.append(Finding(
                 "integrity", "integrity.arm_frozen", WARN,
                 f"the {sd} arm reads exactly the same values on every frame (no sensor noise at all){again}: "
-                f"its readings likely stopped updating. Check its wrist camera; if the arm moves there, its motion "
-                f"was not recorded",
+                f"its readings likely stopped updating. Check its wrist camera: if the arm moves there, the joint data "
+                f"does not match the video",
                 episode=ei))
     return out

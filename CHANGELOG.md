@@ -3,14 +3,15 @@
 ## 0.6.4
 
 Added
-- New check: one arm's motion was not recorded (`integrity.arm_not_recorded`, keep out of training). On a two-arm
+- New check: one arm's joints stopped updating (`integrity.arm_stopped_updating`, keep out of training). On a two-arm
   robot, one arm reads bit-for-bit the same values for a whole episode while the other works, and that arm's wrist
   camera shows it moving. A really parked arm still shows sensor noise and its wrist camera barely changes (~20% of
   the picture), so it is not flagged. Without video, the same frozen values repeated in 3+ episodes give a warning
-  (`integrity.arm_frozen`). Found on FluxVLAData ALOHA: 42 of 522 episodes, right arm.
+  (`integrity.arm_frozen`). Lampic says what it saw (the joint readings never change), not why.
 - The terminal answer starts with a short block: the verdict in words ("FAIL: 5 episodes should come out before
-  training"), how many episodes were checked, aligned counts for fine / keep out / worth a look, the biggest
-  problem and where to look next. The old one-line "FAIL 522 episodes checked ..." read as "all 522 failed".
+  training"), how many episodes were checked ("14 of 522 episodes checked (a subset)" when only some were), aligned
+  counts that add up (fine + worth a look + keep out = checked), recorded time vs time in episodes you can train on,
+  the biggest problem and where to look next. The old one-line "FAIL 522 episodes checked ..." read as "all 522 failed".
 - Hugging Face downloads say what they are doing ("looking up ... (listing files)", "downloading N files") instead
   of a silent pause of up to a minute on big repos.
 

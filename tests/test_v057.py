@@ -156,7 +156,7 @@ def test_frozen_while_command_holds_is_not_a_slow_move():
 
 
 def test_zero_glide_is_not_a_dropout():
-    # FluxVLAData ALOHA ep 139: the gripper closes smoothly down to exactly 0.0 and opens again.
+    # Seen on a real ALOHA set: the gripper closes smoothly down to exactly 0.0 and opens again.
     # There is no command column, so only the approach tells it apart from a dropout.
     from lampic.checks import integrity
     sn = ARM + ["left_gripper"]
@@ -203,7 +203,7 @@ def test_frozen_arm_with_moving_wrist_camera_is_held():
         return VideoFeatures(camera=cam, kind="mp4", t=z, luma=z, luma_std=z, diff=z, flow=z, expected=3,
                              changing=changing)
     out = integrity.check_frozen_arm(ds, build_context(ds), {0: [vf("observation.images.cam_right_wrist", 0.99)]})
-    assert [f.episode for f in out if f.code == "integrity.arm_not_recorded"] == [0], [f.message for f in out]
+    assert [f.episode for f in out if f.code == "integrity.arm_stopped_updating"] == [0], [f.message for f in out]
     # a parked arm's wrist camera barely changes: no finding
     out = integrity.check_frozen_arm(ds, build_context(ds), {0: [vf("observation.images.cam_right_wrist", 0.17)]})
     assert not out, [f.message for f in out]
