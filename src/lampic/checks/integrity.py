@@ -267,6 +267,14 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                                            episode=ep.index, frames=(a, b), joint=sn[j], value=float((b - a + 1) / ep.fps)))
                         break
                     if b - a + 1 >= min_run:
+                        # a dropout jumps to 0.0 from a real reading; a joint that glides down to 0.0 and
+                        # back out (gripper closed all the way, a waist passing through 0) was really there
+                        # (FluxVLAData ALOHA eps 139, 347)
+                        # (a dropout's neighbours sit inside the normal range; a glide's are already near 0)
+                        gap = sc[j].lo_nz if sc[j].lo_nz > 0 else -sc[j].hi_nz   # how far 0 is from normal
+                        nb = [x[k] for k in (a - 1, b + 1) if 0 <= k < len(x) and np.isfinite(x[k])]
+                        if nb and all(abs(v) <= max(margin, 0.5 * gap) for v in nb):
+                            continue
                         out.append(Finding("integrity", "integrity.stuck_zero", ERROR,
                                            f"'{sn[j]}' reads exactly 0.0 for {(b - a + 1) / ep.fps:.1f} s; its normal range is "
                                            f"{sc[j].lo_nz:.3g} to {sc[j].hi_nz:.3g}: dropped encoder recorded as 0.0",
@@ -365,4 +373,72 @@ def check_duplicate_episodes(ds: Dataset, ctx: Context) -> list[Finding]:
         out.append(Finding("integrity", "integrity.duplicate_episode", ERROR,
                            f"same joint trajectory as episode {e1}{shift}: the recording was saved twice, so it counts "
                            f"double in training and can land in both train and test", episode=e2, value=float(e1)))
+    return out
+
+
+_SIDE = re.compile(r"(?:^|[^a-z])(left|right)(?:[^a-z]|$)|^(l|r)_", re.I)
+_MOUNTED_CAM = re.compile(r"(wrist|hand|gripper|eef|ee_|_ee|end_?effector|tool|finger|palm)", re.I)
+
+
+def _side(name: str) -> str | None:
+    m = _SIDE.search(name)
+    if not m:
+        return None
+    s = (m.group(1) or m.group(2)).lower()
+    return "left" if s.startswith("l") else "right"
+
+
+def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> list[Finding]:
+    """One arm of a two-arm robot reads bit-for-bit the same values for a whole episode while the other
+    arm works. A real parked arm still shows sensor noise (FluxVLAData ALOHA ep 208: 0.003 rad); a stream
+    that stopped updating shows none. When that arm's wrist camera is decoded and sees its view change
+    like a moving arm (share of changing pixels >= 0.85; parked ~0.2), the arm moved and its motion was
+    not recorded (FluxVLAData ALOHA: 42 of 522 episodes, right arm, same 7 values every time)."""
+    out: list[Finding] = []
+    videos = videos or {}
+    frozen: dict[int, tuple[str, tuple]] = {}
+    for ep in ds.episodes:
+        S = ep.state
+        if S is None or len(S) < max(10, int(2 * ep.fps)):
+            continue
+        sn = ep.names["observation.state"]
+        sides: dict[str, list[int]] = {}
+        for j, n in enumerate(sn[: S.shape[1]]):
+            sd = _side(n)
+            if sd:
+                sides.setdefault(sd, []).append(j)
+        if set(sides) != {"left", "right"} or min(len(v) for v in sides.values()) < 3:
+            continue
+        ptp = {sd: float(np.nanmax(np.ptp(S[:, cols], axis=0))) for sd, cols in sides.items()}
+        for sd, other in (("left", "right"), ("right", "left")):
+            if ptp[sd] == 0.0 and ptp[other] > 0.05:
+                frozen[ep.index] = (sd, tuple(np.round(S[0, sides[sd]], 6).tolist()))
+    if not frozen:
+        return out
+    same = {}
+    for ei, (sd, vec) in frozen.items():
+        same.setdefault((sd, vec), []).append(ei)
+    for ei, (sd, vec) in sorted(frozen.items()):
+        twins = len(same[(sd, vec)]) - 1
+        cam_seen = None
+        for vf in videos.get(ei, []):
+            if _side(vf.camera) == sd and _MOUNTED_CAM.search(vf.camera) and vf.changing is not None:
+                cam_seen = (vf.camera, float(vf.changing))
+                break
+        again = (f"; the same values appear frozen in {twins} other episode{'s' if twins != 1 else ''}"
+                 if twins else "")
+        if cam_seen and cam_seen[1] >= 0.85:
+            out.append(Finding(
+                "integrity", "integrity.arm_not_recorded", ERROR,
+                f"the {sd} arm's readings never change for the whole episode, yet its wrist camera "
+                f"'{cam_seen[0]}' shows it moving ({cam_seen[1] * 100:.0f}% of the picture changes; a parked arm's "
+                f"camera ~20%): its motion was not recorded, so a policy learns that this arm stays still{again}",
+                episode=ei, camera=cam_seen[0], value=cam_seen[1]))
+        elif cam_seen is None and twins >= 2:
+            out.append(Finding(
+                "integrity", "integrity.arm_frozen", WARN,
+                f"the {sd} arm reads exactly the same values on every frame (no sensor noise at all){again}: "
+                f"its readings likely stopped updating. Check its wrist camera; if the arm moves there, its motion "
+                f"was not recorded",
+                episode=ei))
     return out

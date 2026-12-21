@@ -395,6 +395,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                     f"({', '.join(cams[:3])}{more}) but the video decoder is not installed. Black, frozen, lost "
                     f"or torn frames and camera lag were not checked. Install it with "
                     f"pip install \"lampic[video]\" and run again", value=float(len(cams))))
+    findings += safe("integrity", integrity.check_frozen_arm, ds, ctx, videos)
     findings += safe("split", split.check_split, ds, ctx, videos, roles, mean_imgs)
     checks_run.append("split")
     return AuditResult(full, ctx, findings, lag, videos, th, time.time() - t0, checks_run, screen_hits)

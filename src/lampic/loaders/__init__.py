@@ -43,11 +43,14 @@ def resolve(source: str, cache_dir: str | None = None, revision: str | None = No
         from .partial import partial_download
 
         repo, sub = m.group(1), m.group(2).strip("/")
+        _say(f"Hugging Face: looking up {repo}/{sub} (listing files; big repos take up to a minute)...")
         rev_tag = (revision or "main").replace("/", "_")
         local = os.path.join(cache_dir or DEFAULT_CACHE, f"{repo.replace('/', '__')}@{rev_tag}")
         return partial_download(repo, local, revision, episodes, max_episodes, video, sub, hint)
     if HF_ID.match(source):
         from huggingface_hub import snapshot_download
+
+        _say(f"Hugging Face: looking up {source} (listing files; big repos take up to a minute)...")
 
         rev_tag = (revision or "main").replace("/", "_")
         local = os.path.join(cache_dir or DEFAULT_CACHE, f"{source.replace('/', '__')}@{rev_tag}")
@@ -60,6 +63,14 @@ def resolve(source: str, cache_dir: str | None = None, revision: str | None = No
 
         return partial_download(source, local, revision, episodes, max_episodes, video, hint=hint)
     raise FileNotFoundError(f"{source!r} is not a local path or a Hugging Face dataset id")
+
+
+def _say(msg: str) -> None:
+    """Status line on a terminal only, so a silent pause never looks like a hang (scripts see nothing)."""
+    import sys
+
+    if sys.stderr.isatty():
+        print(msg, file=sys.stderr, flush=True)
 
 
 def load(path: str, episodes=None, max_episodes=None, **opts) -> Dataset:

@@ -201,6 +201,8 @@ _HOLD_HEADINGS = {
     "sign.command_lag": "Commands recorded late",
     "gripper.polarity_flip": "Inverted joint or gripper sign",
     "gripper.scale_mixed": "Mixed gripper scale",
+    "integrity.arm_not_recorded": "One arm's motion was not recorded",
+    "integrity.arm_frozen": "One arm's readings stopped updating",
     "integrity.nan": "Data integrity error",
     "integrity.inf": "Data integrity error",
     "integrity.duplicate_t": "Data integrity error",

@@ -153,3 +153,72 @@ def test_frozen_while_command_holds_is_not_a_slow_move():
     is still because the arm is still, not because the camera froze."""
     out = _slow_freeze(action_moves=False)
     assert not any(f.code == "video.frozen" for f in out), out
+
+
+def test_zero_glide_is_not_a_dropout():
+    # FluxVLAData ALOHA ep 139: the gripper closes smoothly down to exactly 0.0 and opens again.
+    # There is no command column, so only the approach tells it apart from a dropout.
+    from lampic.checks import integrity
+    sn = ARM + ["left_gripper"]
+    eps = []
+    for i in range(4):
+        n = 120
+        s = np.sin(np.linspace(0, 6, n) + i)[:, None] * np.ones((1, 7))
+        g = np.full(n, 0.09)
+        if i == 0:
+            g[20:50] = np.linspace(0.09, 0.0, 30)   # glide down
+            g[50:90] = 0.0                          # held fully closed
+            g[90:120] = np.linspace(0.0, 0.09, 30)  # glide back up
+        else:
+            g = 0.06 + 0.03 * np.sin(np.linspace(0, 3, n) + i)
+        s[:, 6] = g
+        eps.append(_ep(i, s, s[:, :6].copy(), sn, ARM, fps=30.0))
+    ds = _ds(eps)
+    out = integrity.check_frozen_encoder(ds, build_context(ds))
+    assert not [f for f in out if f.code == "integrity.stuck_zero"], [f.message for f in out]
+
+
+def _two_arm_eps(n_eps=4, frozen=(), noise_parked=()):
+    sn = [f"left_j{k}" for k in range(6)] + ["left_gripper"] + [f"right_j{k}" for k in range(6)] + ["right_gripper"]
+    eps = []
+    for i in range(n_eps):
+        n = 120
+        t = np.linspace(0, 6, n)
+        s = np.sin(t + i)[:, None] * np.ones((1, 14)) * 0.5
+        if i in frozen:
+            s[:, 7:] = np.array([0.05, 1.34, -0.47, 1.29, 0.98, -2.10, 0.09])   # stale, identical every time
+        if i in noise_parked:
+            s[:, 7:] = 0.3 + 0.001 * np.sin(np.arange(n) * 1.7)[:, None]        # parked: tiny sensor noise
+        eps.append(_ep(i, s, s.copy(), sn, sn, fps=30.0))
+    return _ds(eps)
+
+
+def test_frozen_arm_with_moving_wrist_camera_is_held():
+    from lampic.checks import integrity
+    from lampic.schema import VideoFeatures
+    ds = _two_arm_eps(frozen=(0,))
+
+    def vf(cam, changing):
+        z = np.zeros(3)
+        return VideoFeatures(camera=cam, kind="mp4", t=z, luma=z, luma_std=z, diff=z, flow=z, expected=3,
+                             changing=changing)
+    out = integrity.check_frozen_arm(ds, build_context(ds), {0: [vf("observation.images.cam_right_wrist", 0.99)]})
+    assert [f.episode for f in out if f.code == "integrity.arm_not_recorded"] == [0], [f.message for f in out]
+    # a parked arm's wrist camera barely changes: no finding
+    out = integrity.check_frozen_arm(ds, build_context(ds), {0: [vf("observation.images.cam_right_wrist", 0.17)]})
+    assert not out, [f.message for f in out]
+
+
+def test_frozen_arm_joint_only_needs_repeats_and_skips_noisy_parking():
+    from lampic.checks import integrity
+    ds = _two_arm_eps(n_eps=6, frozen=(0, 2, 4), noise_parked=(1,))
+    out = integrity.check_frozen_arm(ds, build_context(ds))
+    assert sorted(f.episode for f in out if f.code == "integrity.arm_frozen") == [0, 2, 4], [f.message for f in out]
+    ds = _two_arm_eps(n_eps=4, frozen=(0,))   # one frozen episode alone, no camera: not enough to say
+    assert not integrity.check_frozen_arm(ds, build_context(ds))
+
+
+def test_nested_feature_names_are_read():
+    from lampic.loaders.lerobot import _names
+    spec = {"names": [["left_waist", "left_gripper", "right_waist"]]}
+    assert _names("observation.state", spec, 3) == ["left_waist", "left_gripper", "right_waist"]

@@ -33,6 +33,9 @@ def _names(feature: str, spec: dict[str, Any], dim: int) -> list[str]:
             if isinstance(v, list):
                 names = v
                 break
+    # [[...]]: the names wrapped in one more list (FluxVLAData, some converted ALOHA sets)
+    if isinstance(names, list) and len(names) == 1 and isinstance(names[0], list) and dim != 1:
+        names = names[0]
     if isinstance(names, list) and len(names) == dim and all(isinstance(n, str) for n in names):
         return list(names)
     return [f"{feature}[{i}]" for i in range(dim)]

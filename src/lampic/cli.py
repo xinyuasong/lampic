@@ -730,20 +730,50 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
     eps = doc["episodes"]
     q, w = doc["quarantine_episodes"], [i for i in doc["warn_episodes"] if i not in doc["quarantine_episodes"]]
     out = []
-    head = f"{s['episodes_checked']} episodes checked in {s['seconds']} s"
+    # lead with how many episodes are fine: "FAIL 522 episodes checked" read as "all 522 failed"
+    n_eps = s["episodes_checked"]
+    head = f"{n_eps - len(q)} of {n_eps} episodes fine to train on"
+    tail = f"checked in {s['seconds']} s"
     hrs = s.get("hours") or {}
     if hrs.get("total"):
-        head += f", {_hours(hrs['usable'])} of {_hours(hrs['total'])} usable"
+        tail += f", {_hours(hrs['usable'])} of {_hours(hrs['total'])} usable"
     no_cams = any(f["code"] == "video.not_checked" for f in doc["dataset_findings"])
     if no_cams:
         head += " (cameras NOT checked)"
     if s["passed"] and not q and not w:
-        out.append(f"\nPASS  {head}: nothing to keep out of training")
+        out.append(f"\nPASS  {head}, nothing to keep out of training ({tail})")
     else:
         parts = [f"{len(q)} to keep out of training" if q else "none to keep out of training"]
         if w:
             parts.append(f"{len(w)} worth a look")
-        out.append(f"\n{'PASS' if s['passed'] else 'FAIL'}  {head}: " + ", ".join(parts))
+        out.append(f"\n{'PASS' if s['passed'] else 'FAIL'}  {head}: " + ", ".join(parts) + f" ({tail})")
+        # the plain answer first: the one problem that matters most, and where to look
+        top = None
+        if q:
+            from .report.html_report import group_holds
+
+            g = group_holds(q, {i: eps.get(str(i), {}).get("findings", []) for i in q})
+            if g:
+                top = g[0]
+        else:
+            from .report.html_report import hold_heading
+
+            wg: dict[str, list] = {}
+            code_of: dict[str, str] = {}
+            for i in w:
+                for f in eps.get(str(i), {}).get("findings", []):
+                    if f["severity"] == "warn" and i not in wg.setdefault(f["check"], []):
+                        wg[f["check"]].append(i)
+                        code_of.setdefault(f["check"], f["code"])
+            if wg:
+                # "robot not moving" is the least specific reason (a frozen sensor also looks still)
+                k, ids = max(wg.items(), key=lambda kv: len(kv[1]) * (0.5 if kv[0] == "idle" else 1.0))
+                top = (hold_heading(code_of[k], k), ids)
+        if top:
+            n = len(top[1])
+            out.append(f"      Biggest problem: {top[0]}, {n} episode{'s' if n != 1 else ''} "
+                       f"(e.g. {', '.join(str(i) for i in sorted(top[1])[:4])})")
+        out.append(f"      Next: open {hpath}")
 
     if q:
         from .report.html_report import group_holds
@@ -1083,6 +1113,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _main(argv: list[str] | None = None) -> int:
+    import warnings
+
+    from ._quiet import load_video_libs
+
+    load_video_libs()
+    # numpy's "Mean of empty slice" etc. on tiny runs (one episode): the checks already treat NaN as
+    # "not enough data", the raw warning only reads like a crash
+    warnings.filterwarnings("ignore", category=RuntimeWarning, module=r"numpy(\..*)?")
     p = argparse.ArgumentParser(prog="lampic", description="Pre-training data-quality gate for robot datasets.")
     p.add_argument("--version", action="version", version=f"lampic {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
