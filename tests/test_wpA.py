@@ -321,5 +321,5 @@ def test_fault_cost_labels_order_and_hours() -> None:
     term = _summary_text(doc, "a.html", "q.json")
     first_hold = term.split("Keep out of training\n", 1)[1].splitlines()[0]
     assert "[wrong meaning, cost training success in a lab test]: 3" in first_hold
-    assert "1 s of 5 s usable" in term
+    assert "(5 s recorded, 1 s usable)" in term
     assert "1 s carry a fault that cost training success in a lab test" in term

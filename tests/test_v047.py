@@ -31,7 +31,9 @@ def test_summary_names_the_reason_for_each_quarantined_episode():
         8: [_f("idle", "warn", "robot and command still for the first 2.0 s")],
     })
     out = _summary_text(doc, "r/autopsy.html", "r/quarantine.json")
-    assert "FAIL  8 of 10 episodes fine to train on: 2 to keep out of training, 1 worth a look (checked in 1.5 s)" in out
+    assert "FAIL: 2 episodes should come out before training" in out
+    assert "10 episodes checked in 1.5 s" in out
+    assert " 8  fine to train on" in out and " 2  keep out of training" in out and " 1  worth a look" in out
     assert "ep 3: episode has 1 row" in out
     assert "ep 7: robot is still for 100% of the episode (+1 more)" in out
     assert "Robot not moving: 1 episode (8)" in out
@@ -42,7 +44,7 @@ def test_clean_pass_still_reports_what_was_measured():
     doc = _doc([], [], {}, [_f("gripper", "info", "gripper 'g': bigger value = more open", code="gripper.convention"),
                             _f("lag", "info", "top: video lags joint motion by 73 ms", code="lag.typical")])
     out = _summary_text(doc, "a.html", "q.json")
-    assert "PASS  10 of 10 episodes fine to train on, nothing to keep out of training (checked in 1.5 s)" in out
+    assert "PASS: nothing to keep out of training" in out and "10  fine to train on" in out
     assert "bigger value = more open" in out and "73 ms" in out
 
 
@@ -71,7 +73,7 @@ def test_audit_terminal_lists_reasons_end_to_end(tmp_path):
     p = subprocess.run([sys.executable, "-m", "lampic", "audit", ds, "--no-video", "--out", str(tmp_path / "r")],
                        capture_output=True, text=True)
     assert p.returncode in (0, 1), p.stderr
-    assert "episodes fine to train on" in p.stdout
+    assert "fine to train on" in p.stdout
     if p.returncode == 1:
         assert "Keep out of training\n  " in p.stdout
     assert "Why, with plots and frames:" in p.stdout

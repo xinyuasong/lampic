@@ -8,9 +8,9 @@ Added
   camera shows it moving. A really parked arm still shows sensor noise and its wrist camera barely changes (~20% of
   the picture), so it is not flagged. Without video, the same frozen values repeated in 3+ episodes give a warning
   (`integrity.arm_frozen`). Found on FluxVLAData ALOHA: 42 of 522 episodes, right arm.
-- The terminal answer now leads with how many episodes are fine ("520 of 522 episodes fine to train on"), then
-  "Biggest problem" and "Next: open autopsy.html", before the details. "FAIL 522 episodes checked" read as
-  "all 522 failed".
+- The terminal answer starts with a short block: the verdict in words ("FAIL: 5 episodes should come out before
+  training"), how many episodes were checked, aligned counts for fine / keep out / worth a look, the biggest
+  problem and where to look next. The old one-line "FAIL 522 episodes checked ..." read as "all 522 failed".
 - Hugging Face downloads say what they are doing ("looking up ... (listing files)", "downloading N files") instead
   of a silent pause of up to a minute on big repos.
 
