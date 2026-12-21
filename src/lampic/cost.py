@@ -34,7 +34,7 @@ MEANING_CODES = frozenset({
     "sign.inverted", "sign.dataset_inverted", "sign.calibration_offset",
     "gripper.polarity_flip", "gripper.convention_mismatch", "gripper.scale_mixed", "gripper.range_mismatch",
     "schema.key_swap", "schema.name_order", "schema.camera_swap", "schema.camera_role_swap", "schema.camera_role",
-    "spikes.quat_sign_flip",
+    "spikes.quat_sign_flip", "integrity.arm_stopped_updating",
 })
 
 

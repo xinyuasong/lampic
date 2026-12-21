@@ -91,6 +91,7 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR, target: str | 
         "created_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": {
             "episodes_checked": n_eps,
+            "episodes_in_source": getattr(ds, "total_episodes", None),
             "quarantined": len(q),
             "warned": len(w),
             "quarantined_pct": round(100 * len(q) / n_eps, 1) if n_eps else 0.0,

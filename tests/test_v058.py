@@ -72,7 +72,8 @@ def test_missing_video_extra_is_loud(faulty, tmp_path, monkeypatch, capsys):
     assert rc == 0, text.out
     assert "WARNING camera checks will not run" in text.err
     head = [ln for ln in text.out.splitlines() if ln.startswith(("PASS", "FAIL"))][0]
-    assert head.startswith("PASS") and "(cameras NOT checked)" in head, head
+    assert head.startswith("PASS"), head
+    assert "CAMERAS NOT CHECKED" in text.out
     assert text.out.rstrip().endswith('pip install "lampic[video]"')
     import json
     with open(os.path.join(out, "quarantine.json")) as f:

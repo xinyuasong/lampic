@@ -113,6 +113,9 @@ def _fetch(repo_id: str, paths: list[str], local: str, revision) -> None:
     def one(p):
         return hf_hub_download(repo_id, p, repo_type="dataset", revision=revision, local_dir=local)
 
+    from . import _say
+
+    _say(f"Hugging Face: downloading {len(paths)} file{'s' if len(paths) != 1 else ''}...")
     with ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(one, paths))
 

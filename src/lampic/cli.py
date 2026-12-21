@@ -730,20 +730,68 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
     eps = doc["episodes"]
     q, w = doc["quarantine_episodes"], [i for i in doc["warn_episodes"] if i not in doc["quarantine_episodes"]]
     out = []
-    head = f"{s['episodes_checked']} episodes checked in {s['seconds']} s"
+    # a short aligned block, not one long line: "FAIL 522 episodes checked" read as "all 522 failed"
+    n_eps = s["episodes_checked"]
     hrs = s.get("hours") or {}
-    if hrs.get("total"):
-        head += f", {_hours(hrs['usable'])} of {_hours(hrs['total'])} usable"
     no_cams = any(f["code"] == "video.not_checked" for f in doc["dataset_findings"])
-    if no_cams:
-        head += " (cameras NOT checked)"
-    if s["passed"] and not q and not w:
-        out.append(f"\nPASS  {head}: nothing to keep out of training")
+    if q:
+        verdict = f"FAIL: {len(q)} episode{'s' if len(q) != 1 else ''} should come out before training"
+    elif w:
+        verdict = "PASS: nothing to keep out of training, but some episodes are worth a look"
     else:
-        parts = [f"{len(q)} to keep out of training" if q else "none to keep out of training"]
-        if w:
-            parts.append(f"{len(w)} worth a look")
-        out.append(f"\n{'PASS' if s['passed'] else 'FAIL'}  {head}: " + ", ".join(parts))
+        verdict = "PASS: nothing to keep out of training"
+    if not s["passed"] and not q:
+        verdict = "FAIL: see the dataset problems below"
+    total = s.get("episodes_in_source")
+    if total and total > n_eps:
+        checked = f"{n_eps} of {total} episodes checked (a subset)"
+    else:
+        checked = f"{n_eps} episode{'s' if n_eps != 1 else ''} checked"
+    checked += f" in {s['seconds']} s"
+    # three buckets that add up to the episodes checked
+    rows = [(n_eps - len(q) - len(w), "fine"), (len(w), "worth a look (can still train on)"),
+            (len(q), "keep out of training")]
+    rows = [r for r in rows if r[0] or r[1] != "worth a look (can still train on)"]
+    nw = max(len(str(n)) for n, _ in rows)
+    out.append(f"\n{verdict}")
+    out.append(f"\n  {checked}" + ("   CAMERAS NOT CHECKED" if no_cams else ""))
+    for n, label in rows:
+        out.append(f"  {n:>{nw}}  {label}")
+    if hrs.get("total"):
+        out.append(f"  {'':>{nw}}  {_hours(hrs['total'])} recorded, {_hours(hrs['usable'])} of it in episodes you can "
+                   f"train on")
+
+    # the one problem that matters most, and where to look
+    top = None
+    if q:
+        from .report.html_report import group_holds
+
+        g = group_holds(q, {i: eps.get(str(i), {}).get("findings", []) for i in q})
+        if g:
+            top = g[0]
+    elif w:
+        from .report.html_report import hold_heading
+
+        wg: dict[str, list] = {}
+        code_of: dict[str, str] = {}
+        for i in w:
+            for f in eps.get(str(i), {}).get("findings", []):
+                if f["severity"] == "warn" and i not in wg.setdefault(f["check"], []):
+                    wg[f["check"]].append(i)
+                    code_of.setdefault(f["check"], f["code"])
+        if wg:
+            # "robot not moving" is the least specific reason (a frozen sensor also looks still)
+            k, ids = max(wg.items(), key=lambda kv: len(kv[1]) * (0.5 if kv[0] == "idle" else 1.0))
+            top = (hold_heading(code_of[k], k), ids)
+    out.append("")
+    if top:
+        n = len(top[1])
+        ids = sorted(top[1])
+        eg = ", ".join(str(i) for i in ids[:5]) + (", ..." if n > 5 else "")
+        out.append(f"  Biggest problem:  {top[0]}")
+        out.append(f"                    {n} episode{'s' if n != 1 else ''}: {eg}")
+    if q or w:
+        out.append(f"  Next:             open {hpath}")
 
     if q:
         from .report.html_report import group_holds
@@ -1083,6 +1131,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _main(argv: list[str] | None = None) -> int:
+    import warnings
+
+    from ._quiet import load_video_libs
+
+    load_video_libs()
+    # numpy's "Mean of empty slice" etc. on tiny runs (one episode): the checks already treat NaN as
+    # "not enough data", the raw warning only reads like a crash
+    warnings.filterwarnings("ignore", category=RuntimeWarning, module=r"numpy(\..*)?")
     p = argparse.ArgumentParser(prog="lampic", description="Pre-training data-quality gate for robot datasets.")
     p.add_argument("--version", action="version", version=f"lampic {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)

@@ -33,6 +33,9 @@ def _names(feature: str, spec: dict[str, Any], dim: int) -> list[str]:
             if isinstance(v, list):
                 names = v
                 break
+    # [[...]]: the names wrapped in one more list (some converted ALOHA sets)
+    if isinstance(names, list) and len(names) == 1 and isinstance(names[0], list) and dim != 1:
+        names = names[0]
     if isinstance(names, list) and len(names) == dim and all(isinstance(n, str) for n in names):
         return list(names)
     return [f"{feature}[{i}]" for i in range(dim)]
@@ -256,7 +259,8 @@ def load_lerobot(root: str, episodes: list[int] | None = None, max_episodes: int
         ds_findings += _orphan_data_files(root, info)
     return Dataset(root=root, fmt="lerobot", version=version, fps=fps, episodes=eps,
                    stats=stats, features=features, load_findings=ds_findings,
-                   robot_type=info.get("robot_type"))
+                   robot_type=info.get("robot_type"),
+                   total_episodes=total if isinstance(total, int) else None)
 
 
 def _video_sizes(eps: list[Episode], features: dict) -> list[Finding]:
