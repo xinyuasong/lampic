@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lampic"
-version = "0.7.0"
+version = "0.7.1"
 description = "Check robot training data before you train: is the gripper backwards for your OpenVLA code, and which episodes to keep out (LeRobot, MCAP, HDF5, RLDS, Zarr, WebDataset)"
 readme = "README.md"
 license = "MIT"

@@ -225,10 +225,15 @@ def _sensors(sample: Sample, shard: str, side: dict, seconds: float, idx: int):
         try:
             if sample.files[ext][1] > _MAX_SIDE:
                 raise ValueError("too large to be a sensor log")
-            cols = _read_csv(_bytes(shard, sample.files[ext]))
+            data = _bytes(shard, sample.files[ext])
+            cols = _read_csv(data)
         except Exception as e:  # noqa: BLE001  one unreadable table must not lose the recording
             out.append(Finding("integrity", "integrity.sensor_unreadable", ERROR, f"{ext} cannot be read: {e}",
                                episode=idx))
+            continue
+        if b"\n" not in data.strip():
+            out.append(Finding("integrity", "integrity.sensor_empty", ERROR,
+                               f"{ext} has no readings in it, only column names", episode=idx))
             continue
         clock = [c for c in cols if _TIME.search(c)]
         if not clock or not len(cols[clock[0]]):

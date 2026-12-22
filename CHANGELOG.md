@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1
+
+Fixed
+- A sensor log that holds only its column names is now an error (`integrity.sensor_empty`). It used to pass without a
+  word.
+
 ## 0.7.0
 
 Added

@@ -497,3 +497,16 @@ def test_terminal_summary_names_label_problems_for_what_they_are(tmp_path):
     text = r.stdout + r.stderr
     assert "stops at 0:20" in text
     assert "Broken files or mislabelled recordings" in text and "columns" not in text
+
+
+def test_sensor_log_with_a_header_and_no_readings(tmp_path, good):
+    head = good["rec1"]["imu.csv"].split(b"\n")[0] + b"\n"
+    s = {**good, "rec1": {**good["rec1"], "imu.csv": head}}
+    res = _audit(_shard(tmp_path / "s.tar", s), video=False)
+    assert "integrity.sensor_empty" in _codes(res, 1, sev=("error",))
+    assert not _codes(res, 0)
+
+
+def test_table_of_words_is_not_an_empty_sensor_log(tmp_path, good):
+    s = {**good, "rec1": {**good["rec1"], "notes.csv": b"who,what\na,b\n"}}
+    assert _codes(_audit(_shard(tmp_path / "s.tar", s), video=False)) == set()
