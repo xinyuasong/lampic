@@ -269,6 +269,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
     else:
         findings += safe("integrity", integrity.check_frozen_encoder, ds, ctx)
         findings += safe("integrity", integrity.check_duplicate_episodes, ds, ctx)
+        findings += safe("integrity", integrity.check_marked_missing, ds, ctx)
         findings += safe("flat", stats.check_flat, ds, ctx)
         findings += safe("flat", norm.check_norm, ds, ctx, norm_stats)
         findings += safe("idle", stats.check_idle, ds, ctx, deadband=th.idle_deadband, min_tail_s=th.idle_tail_s,

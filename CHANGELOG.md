@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.2
+
+Added
+- `flat.quantiles_too_wide` (warning): the q01..q99 range in `stats.json` is at least twice as wide as the data's, so
+  quantile normalisation squeezes real motion into a small part of -1..1. The usual cause is how LeRobot merges
+  episodes: it keeps the lowest q01 and the highest q99 of any single episode, so a few unusual episodes set the range
+  for all. Lampic says so when the numbers match. `lampic export` writes q01/q99 over all frames. Quiet when the wide
+  range is what keeps a rare move (a gripper that opens once) in scale, for a parked joint, and below 2x, which is
+  normal for LeRobot datasets.
+- `integrity.marked_missing` (warning, once per dataset): zeros that the dataset itself marks as "hand not found".
+
+Fixed
+- Hand-tracking data: a hand that is out of view is often stored as zeros next to a 0/1 column such as
+  `observation.hands.valid`. Those zeros were called dropped messages (which held good episodes out of training), lost
+  tracking, or a robot standing still. Zeros that the column does not explain are still reported.
+- The advice for averaged q01/q99 said to recompute with current LeRobot. That gives the widest per-episode range
+  instead, not the percentiles of all frames, so it now points to `lampic export` only.
+
 ## 0.7.1
 
 Fixed

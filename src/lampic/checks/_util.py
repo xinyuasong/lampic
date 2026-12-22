@@ -171,3 +171,112 @@ def model_input(ds, feat: str) -> bool:
         return True
     # formats without an info.json schema name their streams freely: keep the old behaviour there
     return getattr(ds, "fmt", None) != "lerobot"
+
+
+_SIDE = re.compile(r"(?:^|[^a-z])(left|right)(?:[^a-z]|$)|^(l|r)_", re.I)
+
+
+def side_of(name: str) -> str | None:
+    """'left' or 'right' when the name says so (left_x, observation.right_arm, l_wrist), else None."""
+    m = _SIDE.search(name)
+    if not m:
+        return None
+    s = (m.group(1) or m.group(2)).lower()
+    return "left" if s.startswith("l") else "right"
+
+
+_FOUND_FLAG = re.compile(r"(?:^|[._\[])(?:is_?)?(valid|visible|detected|tracked|present|found)(?:$|[._\]])", re.I)
+# only tracking of people: a hand out of view is normal there. A robot arm whose own "valid" column drops
+# has lost its encoder, and that must stay a fault.
+_PERSON = re.compile(r"hand|finger|palm|body|skeleton|keypoint|human|person", re.I)
+
+
+def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str, str, float]]]:
+    """Zeros in FEAT that the dataset itself marks as "not found" (hand tracking writes zeros for a hand
+    that is out of view, next to a 0/1 column such as 'observation.hands.valid').
+
+    Returns ({episode: (T, D) bool mask of such zeros}, [(side or 'all', flag column, share of frames)]).
+    A flag counts only when it lines up with the zeros over the whole dataset: at least 90% of the flagged
+    frames are zeros for that side, and it explains at least half of that side's zeros. The flag may be
+    read at the same frame or one later (an action that is the next frame's pose). Zeros the flag does
+    not explain stay out of the mask, so a real dropout is still reported."""
+    cache = getattr(ds, "_marked_missing", None)
+    if cache is None:
+        cache = {}
+        with contextlib.suppress(AttributeError):
+            ds._marked_missing = cache
+    if feat in cache:
+        return cache[feat]
+    masks: dict[int, np.ndarray] = {}
+    how: list[tuple[str, str, float]] = []
+    cache[feat] = (masks, how)
+    eps = [e for e in ds.episodes if e.signals.get(feat) is not None and e.signals[feat].ndim == 2 and len(e.signals[feat])]
+    names = next((e.names.get(feat) for e in eps if e.names.get(feat)), None)
+    if not names:
+        return cache[feat]
+    D = len(names)
+    eps = [e for e in eps if e.signals[feat].shape[1] == D]
+    groups: dict[str, list[int]] = {}
+    for j, n in enumerate(names):
+        sd = side_of(str(n))
+        if sd:
+            groups.setdefault(sd, []).append(j)
+    groups["all"] = list(range(D))
+    groups = {g: c for g, c in groups.items() if len(c) >= 3}   # one or two zeros can be a real reading
+    zero = {g: [np.all(e.signals[feat][:, c] == 0, axis=1) for e in eps] for g, c in groups.items()}
+    groups = {g: c for g, c in groups.items() if any(z.any() for z in zero[g])}
+    if not groups:
+        return cache[feat]
+
+    # 0/1 columns named like a "found" flag, by the side they speak for
+    flags: list[tuple[str, str, int]] = []
+    for key in sorted({k for e in eps for k in e.signals}):
+        cn = next((e.names.get(key) for e in eps if e.names.get(key)), None) or []
+        whole = bool(_FOUND_FLAG.search(key))
+        for c, n in enumerate(cn):
+            if not (whole or _FOUND_FLAG.search(str(n))) or not _PERSON.search(f"{key} {n}"):
+                continue
+            cols = [e.signals[key][:, c] for e in eps
+                    if key in e.signals and e.signals[key].ndim == 2 and e.signals[key].shape[1] > c]
+            if len(cols) == len(eps) and all(np.isin(x, (0.0, 1.0)).all() for x in cols):
+                flags.append((side_of(str(n)) or side_of(key) or "all", key, c))
+
+    for g, cols in groups.items():
+        best = None
+        for sd, key, c in flags:
+            if sd != g:
+                continue
+            for shift in (0, 1):
+                gone, both, nz, ng = [], 0, 0, 0
+                for e, z in zip(eps, zero[g], strict=True):
+                    x = e.signals[key][:, c] == 0
+                    if len(x) != len(z):
+                        break
+                    if shift:
+                        x = np.append(x[1:], x[-1])   # the last action has no next frame: it repeats
+                    gone.append(x)
+                    both += int((x & z).sum())
+                    nz += int(z.sum())
+                    ng += int(x.sum())
+                if len(gone) == len(eps) and both and both >= 0.9 * ng and both >= 0.5 * nz:
+                    score = both / nz + both / ng
+                    if best is None or score > best[0]:
+                        best = (score, key, gone, both)
+        if best is None:
+            continue
+        _, key, gone, both = best
+        for e, z, x in zip(eps, zero[g], gone, strict=True):
+            hit = z & x
+            if hit.any():
+                m = masks.setdefault(e.index, np.zeros((len(z), D), dtype=bool))
+                m[np.ix_(hit, cols)] = True
+        how.append((g, key, both / sum(len(z) for z in zero[g])))
+    return cache[feat]
+
+
+def explained_rows(X: np.ndarray, mask: np.ndarray | None) -> np.ndarray:
+    """Frames where everything that is ever non-zero in X is a marked-missing zero."""
+    if mask is None:
+        return np.zeros(len(X), dtype=bool)
+    live = np.any(X != 0, axis=0) | mask.any(axis=0)
+    return mask.any(axis=1) & np.all(mask[:, live], axis=1)

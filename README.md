@@ -272,7 +272,9 @@ setting changed back to confirm. Exit codes: `0` nothing differs, `1` something 
    stopped on an object. A policy copies that and holds the servo at stall.
 3. **Normalisation stats that blow up.** Replays the LeRobot and OpenPI formulas on every frame.
    Catches joints whose stats turn normal motion into huge numbers (or past FP16), a constant joint
-   that becomes NaN, and stats files that are stale, missing keys or computed on other episodes.
+   that becomes NaN, and stats files that are stale, missing keys or computed on other episodes. Also
+   a q01..q99 range at least twice as wide as the data, which squeezes real motion into a small part
+   of the scale (LeRobot keeps the widest range of any single episode when it merges them).
    With `--norm-stats`, checks the stats a checkpoint will use against this data.
 4. **Camera late vs joints.** How many milliseconds each camera lags the joints, per episode
    (optical flow on the arm against joint speed; flicker and moving backgrounds don't count).
@@ -289,6 +291,8 @@ setting changed back to confirm. Exit codes: `0` nothing differs, `1` something 
    moves (a policy thinking, an operator pausing) is flagged for trimming, not thrown out.
 9. **Stuck sensor.** A joint reading that stays on one value for 1 s or more while its command moves.
 10. **Glitches.** One-to-three-frame spikes, exact-zero dropouts, all-zero frames, NaN or Inf values.
+    In hand-tracking data, zeros that a 0/1 column (such as `observation.hands.valid`) marks as "hand
+    not found" are not called glitches. You get one line for the dataset instead.
 11. **Command and reading disagree.** The command and the measured joint move in opposite directions.
 12. **Broken or mislabelled columns.** Missing or mis-shaped columns, frame index or timestamp breaks,
     an action channel that tracks the wrong joint, episodes under 3 rows, "quaternions" that are not
