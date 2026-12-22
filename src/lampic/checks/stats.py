@@ -105,14 +105,14 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
             continue  # no joint data to judge motion from: say nothing rather than "still"
         # also count commanded motion, so a robot waiting on a slow command is not "idle"
         if ep.action is not None and "action" in ctx.scales:
-            d = np.abs(np.diff(ep.action, axis=0))
+            d = np.abs(np.diff(ctx.readings(ep, "action"), axis=0))
             norm = np.array([max(s.step, 1e-9) for s in ctx.scales["action"]])[: d.shape[1]]
-            ma = np.concatenate([[0.0], np.nan_to_num(np.minimum(d / norm, 10.0), nan=0).mean(axis=1)])
+            ma = np.concatenate([[0.0], ctx.mean_seen(np.nan_to_num(np.minimum(d / norm, 10.0), nan=0), ep, "action")])
             m = np.maximum(m, ma)
         # smooth over ~0.2 s so a single quiet frame mid-motion is not idle
         k = max(1, int(round(0.2 * ep.fps)))
         ms = np.convolve(m, np.ones(k) / k, mode="same")
-        idle = ms < deadband
+        idle = (ms < deadband) & ~ctx.unseen(ep)   # nothing found in view is not "standing still"
         base = getattr(ctx, "base", {}).get(ep.index)
         if base is not None and len(base) == len(idle):
             idle &= ~base   # a mobile base driving (constant velocity command) is not waiting

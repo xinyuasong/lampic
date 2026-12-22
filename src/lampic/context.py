@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .checks._util import explained_rows, marked_missing
 from .schema import Dataset, Episode
 
 GRIPPER = re.compile(r"(gripper|grip|claw|finger|hand)", re.I)
@@ -57,6 +58,33 @@ class Context:
     busy: dict[int, np.ndarray] = field(default_factory=dict)
     base: dict[int, np.ndarray] = field(default_factory=dict)           # episode -> base commanded to move
     all_loaded: bool = True
+    # feature -> episode -> (T, D) mask of zeros the dataset marks as "not found" (see marked_missing)
+    missing: dict[str, dict[int, np.ndarray]] = field(default_factory=dict)
+
+    def mean_seen(self, m: np.ndarray, ep: Episode, feat: str, keep: np.ndarray | None = None) -> np.ndarray:
+        """Mean of per-step, per-joint values M over the joints that were seen on both sides of the step
+        (all joints, unless the dataset marks some as not found); 0 where none was."""
+        gone = self.missing.get(feat, {}).get(ep.index)
+        if gone is None:
+            return m.mean(axis=1)
+        seen = ~(gone[1:] | gone[:-1])
+        seen = seen if keep is None else seen[:, keep]
+        return np.where(seen, m, 0.0).sum(axis=1) / np.maximum(seen.sum(axis=1), 1)
+
+    def unseen(self, ep: Episode) -> np.ndarray:
+        """Frames where the dataset says nothing at all was found, so nothing is known about motion."""
+        out = np.ones(ep.length, dtype=bool)
+        for feat in ("observation.state", "action"):
+            x = ep.signals.get(feat)
+            if x is not None:
+                out &= explained_rows(x, self.missing.get(feat, {}).get(ep.index))
+        return out
+
+    def readings(self, ep: Episode, feat: str) -> np.ndarray | None:
+        """The episode's signal with NaN where the dataset says nothing was found."""
+        x = ep.signals.get(feat)
+        gone = self.missing.get(feat, {}).get(ep.index)
+        return x if x is None or gone is None else np.where(gone, np.nan, x)
 
 
 def _scale(cols: list[np.ndarray]) -> JointScale:
@@ -117,14 +145,14 @@ def motion_signal(ep: Episode, ctx: Context, peak: bool = False) -> np.ndarray:
     if x is None or len(x) < 2:
         return np.zeros(ep.length)
     sc = ctx.scales.get(feat, [])
-    d = np.abs(np.diff(x, axis=0))
+    d = np.abs(np.diff(ctx.readings(ep, feat), axis=0))
     norm = np.array([max(s.step, 1e-9) for s in sc])[: x.shape[1]] if sc else np.ones(x.shape[1])
     if len(norm) < x.shape[1]:
         norm = np.concatenate([norm, np.ones(x.shape[1] - len(norm))])
     m = np.nan_to_num(d / norm, nan=0.0, posinf=0.0)
     keep = position_columns(ep.names.get(feat), x.shape[1])
     m = np.minimum(m[:, keep], 10.0)
-    m = m.max(axis=1) if peak and m.shape[1] else m.mean(axis=1)
+    m = m.max(axis=1) if peak and m.shape[1] else ctx.mean_seen(m, ep, feat, keep)
     return np.concatenate([[0.0], m])
 
 
@@ -216,7 +244,9 @@ def build_context(ds: Dataset) -> Context:
     for ep in ds.episodes:
         feats.update(ep.signals)
     for f in feats:
-        mats = [ep.signals[f] for ep in ds.episodes if f in ep.signals and len(ep.signals[f])]
+        if f in ("observation.state", "action"):
+            ctx.missing[f] = marked_missing(ds, f)[0]
+        mats = [ctx.readings(ep, f) for ep in ds.episodes if f in ep.signals and len(ep.signals[f])]
         if not mats:
             continue
         D = max(m.shape[1] for m in mats)

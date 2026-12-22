@@ -15,7 +15,9 @@ from ._util import (
     _runs,
     action_is_delta,
     discrete_channel,
+    explained_rows,
     gripper_like_channels,
+    marked_missing,
     orientation_channels,
     paired_spaces,
 )
@@ -118,6 +120,7 @@ def _pose_zero_runs(ds: Dataset, feat: str) -> dict[int, list[tuple[str, int, in
             n += len(zz)
         zero_share[g] = z / n if n else 1.0
     delta = {g: _looks_like_delta(ds, feat, cols) for g, cols in groups.items()}
+    marked = marked_missing(ds, feat)[0]   # zeros the dataset itself explains: that hand was not found
     out: dict[int, list] = {}
     for e in ds.episodes:
         X = e.signals.get(feat)
@@ -127,7 +130,10 @@ def _pose_zero_runs(ds: Dataset, feat: str) -> dict[int, list[tuple[str, int, in
             if zero_share[g] > 0.5 or delta[g] or X.shape[1] <= max(cols):
                 continue  # mostly zero: an unused group (dead-joint checks cover it); or a delta /
                 # velocity command, where (0, 0, 0) just means "hold still this step"
-            for a, b in _runs(np.all(X[:, cols] == 0, axis=1)):
+            z = np.all(X[:, cols] == 0, axis=1)
+            if e.index in marked:
+                z &= ~np.all(marked[e.index][:, cols], axis=1)
+            for a, b in _runs(z):
                 if b - a + 1 >= 2 or a == 0:
                     out.setdefault(e.index, []).append((g, a, b, len(X)))
     return out
@@ -193,6 +199,7 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                            f"(OpenVLA's no_noops) so the policy doesn't learn to stand still", value=noop_share))
     inferred_grip = {f: gripper_like_channels(ds, f) for f in ("observation.state", "action")}
     moving_p99 = _moving_step_p99(ds, ctx)
+    marked = {f: marked_missing(ds, f)[0] for f in ("observation.state", "action")}
     for ep in ds.episodes:
         for feat in ("observation.state", "action"):
             X = ep.signals.get(feat)
@@ -207,6 +214,8 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 allzero[:] = False
             if feat == "action" and nm and sum(bool(DELTA_NAME.search(n)) for n in nm) >= len(nm) / 2:
                 allzero[:] = False
+            gone = marked[feat].get(ep.index)
+            allzero &= ~explained_rows(X, gone)
             step = float(np.nanmedian(np.linalg.norm(np.diff(X, axis=0), axis=1))) if len(X) > 2 else 0.0
             for a, b in _runs(allzero):
                 # a dropped message is a big jump to zero and back; a step/velocity command at zero
@@ -228,6 +237,8 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 p99 = max(s.dabs_p99, float(mp99[j])) if mp99 is not None and j < len(mp99) else s.dabs_p99
                 rate_like = bool(RATE_LIKE.search(str(nm[j]))) if j < len(nm) else False
                 d = np.diff(x)
+                missing = gone[:, j] if gone is not None else np.zeros(len(x), dtype=bool)
+                d[missing[1:] | missing[:-1]] = 0.0   # onto or off a "not found" zero: nothing moved
                 # one or two encoder ticks on a joint that is otherwise still is sensor noise,
                 # not a glitch: never call a jump smaller than a few quantisation steps a spike
                 nz = np.abs(d[np.abs(d) > 0])
@@ -240,7 +251,7 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 # short runs of exactly 0.0 between readings that are clearly away from zero
                 # (and on the same side of it): a dropped encoder read written as 0.0
                 away = max(3.0 * p99, 0.05 * s.range)
-                for a, b in _runs(x == 0.0):
+                for a, b in _runs((x == 0.0) & ~missing):
                     if b - a + 1 > 3 or a == 0 or b == len(x) - 1:
                         continue
                     l, r = x[a - 1], x[b + 1]

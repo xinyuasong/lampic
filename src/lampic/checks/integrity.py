@@ -9,7 +9,7 @@ import numpy as np
 
 from ..context import Context, is_gripper
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
-from ._util import _corr, _runs, _strip, action_is_delta, orientation_channels, paired_spaces
+from ._util import _corr, _runs, _strip, action_is_delta, marked_missing, orientation_channels, paired_spaces, side_of
 from .gripper import gripper_joints
 
 
@@ -226,6 +226,7 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
     mats = [e.state for e in ds.episodes if e.state is not None and len(e.state)]
     D = max((m.shape[1] for m in mats), default=0)
+    marked = marked_missing(ds, "observation.state")[0]   # zeros for a hand the dataset says it did not find
     ext = [(min(float(np.nanmin(m[:, j])) for m in mats if m.shape[1] > j),
             max(float(np.nanmax(m[:, j])) for m in mats if m.shape[1] > j)) for j in range(D)]
     for ep in ds.episodes:
@@ -248,13 +249,14 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
             if j >= len(sc):
                 continue
             x = S[:, j]
+            gone = marked[ep.index][:, j] if ep.index in marked else np.zeros(len(x), dtype=bool)
             # stuck at exactly 0.0 where 0.0 is not a normal reading for this joint
             margin = 0.05 * max(sc[j].hi_nz - sc[j].lo_nz, 1e-9)
             # a two-state channel with no command to compare (open/closed gripper stored as 0 and 1):
             # 0 is the other state, not a dropout
             binary = j not in cmd_col and sc[j].hi_nz - sc[j].lo_nz <= 1e-6
             if not binary and (sc[j].lo_nz - margin > 0 or sc[j].hi_nz + margin < 0):
-                for a, b in _runs(x == 0.0):
+                for a, b in _runs((x == 0.0) & ~gone):
                     if j in cmd_col and b - a + 1 >= min_run:
                         cmd = A[a: b + 1, cmd_col[j]]
                         if np.nanmedian(np.abs(cmd)) <= margin:
@@ -279,7 +281,7 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                                            f"{sc[j].lo_nz:.3g} to {sc[j].hi_nz:.3g}: dropped encoder recorded as 0.0",
                                            episode=ep.index, frames=(a, b), joint=sn[j], value=float((b - a + 1) / ep.fps)))
                         break
-            still = np.concatenate([[False], np.diff(x) == 0])
+            still = np.concatenate([[False], np.diff(x) == 0]) & ~gone
             for a, b in _runs(still):
                 a = max(a - 1, 0)
                 if b - a + 1 < max(5, min_run // 2):
@@ -375,16 +377,7 @@ def check_duplicate_episodes(ds: Dataset, ctx: Context) -> list[Finding]:
     return out
 
 
-_SIDE = re.compile(r"(?:^|[^a-z])(left|right)(?:[^a-z]|$)|^(l|r)_", re.I)
 _MOUNTED_CAM = re.compile(r"(wrist|hand|gripper|eef|ee_|_ee|end_?effector|tool|finger|palm)", re.I)
-
-
-def _side(name: str) -> str | None:
-    m = _SIDE.search(name)
-    if not m:
-        return None
-    s = (m.group(1) or m.group(2)).lower()
-    return "left" if s.startswith("l") else "right"
 
 
 def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> list[Finding]:
@@ -403,7 +396,7 @@ def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> l
         sn = ep.names["observation.state"]
         sides: dict[str, list[int]] = {}
         for j, n in enumerate(sn[: S.shape[1]]):
-            sd = _side(n)
+            sd = side_of(n)
             if sd:
                 sides.setdefault(sd, []).append(j)
         if set(sides) != {"left", "right"} or min(len(v) for v in sides.values()) < 3:
@@ -421,7 +414,7 @@ def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> l
         twins = len(same[(sd, vec)]) - 1
         cam_seen = None
         for vf in videos.get(ei, []):
-            if _side(vf.camera) == sd and _MOUNTED_CAM.search(vf.camera) and vf.changing is not None:
+            if side_of(vf.camera) == sd and _MOUNTED_CAM.search(vf.camera) and vf.changing is not None:
                 cam_seen = (vf.camera, float(vf.changing))
                 break
         again = (f"; the same values appear frozen in {twins} other episode{'s' if twins != 1 else ''}"
@@ -441,4 +434,22 @@ def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> l
                 f"its readings likely stopped updating. Check its wrist camera: if the arm moves there, the joint data "
                 f"does not match the video",
                 episode=ei))
+    return out
+
+
+def check_marked_missing(ds: Dataset, ctx: Context) -> list[Finding]:
+    """Zeros the dataset itself marks as "hand not found": one line for the whole dataset, because the
+    data follows its own rule and only the training code can get it wrong."""
+    out: list[Finding] = []
+    for feat in ("observation.state", "action"):
+        _, how = marked_missing(ds, feat)
+        if not how:
+            continue
+        keys = sorted({k for _, k, _ in how})
+        what = ", ".join((f"{g} " if g != "all" else "") + f"in {share:.0%} of frames" for g, _, share in how)
+        out.append(Finding("integrity", "integrity.marked_missing", WARN,
+                           f"{feat} holds zeros where nothing was tracked ({what}), and '{', '.join(keys)}' marks them. "
+                           f"That is this dataset's way of saying \"not found\", so no episode is held for it. But a trainer "
+                           f"that ignores the column learns those zeros as real targets, and they count in stats.json. "
+                           f"Mask those frames in the loss", joint=feat, value=max(s for _, _, s in how)))
     return out

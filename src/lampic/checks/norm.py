@@ -19,6 +19,8 @@ Codes (family "flat"):
                          warn   beyond +-10
   flat.quantile_collapse warn   q99 - q01 under 1% of the joint's full range: rare moves get squashed
   flat.zscore_blowup     warn   mean/std normalisation sends some frames past 50 sigma
+  flat.quantiles_too_wide warn  stats.json's q01..q99 is at least twice as wide as the data's: real motion
+                                is squeezed into a small part of -1..1
   flat.norm_stats_stale  error  supplied stats (OpenPI norm_stats.json, a LeRobot stats.json, or the
                                 normaliser saved in a LeRobot policy checkpoint) do not match this data
 """
@@ -32,7 +34,7 @@ import struct
 
 import numpy as np
 
-from ..context import Context
+from ..context import Context, parked_sides
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
 
 FP16_MAX = 65504.0
@@ -166,6 +168,28 @@ def _averaged(eps, feat: str, j: int, q01: float, q99: float, span: float) -> bo
     return abs(float(np.dot(w, lo)) - q01) < tol and abs(float(np.dot(w, hi)) - q99) < tol
 
 
+# How much wider than the data stats.json's q01..q99 may be. LeRobot merges episodes by keeping the lowest
+# q01 and the highest q99 of any single episode, so a little too wide is normal: 7 healthy public sets
+# (Dec 2026) had a widest joint of 1.1 to 1.5 times the real range.
+TOO_WIDE = 2.0
+
+
+def _widest(eps, feat: str, j: int, q01: float, q99: float, width: float) -> bool:
+    """Do stats.json's q01/q99 equal the lowest q01 and the highest q99 of any single episode? That is
+    how LeRobot merges episodes (compute_stats.py aggregate_feature_stats): bounds, not percentiles."""
+    lo, hi = [], []
+    for e in eps:
+        x = np.sort(e.signals[feat][:, j])
+        x = x[np.isfinite(x)]
+        if len(x):
+            # LeRobot reads a histogram: the first sample where the running count reaches q * n
+            a, b = (x[max(int(np.ceil(q * len(x) - 1e-9)) - 1, 0)] for q in (0.01, 0.99))
+            lo.append(a)
+            hi.append(b)
+    tol = 0.02 * width
+    return len(lo) > 1 and abs(min(lo) - q01) < tol and abs(max(hi) - q99) < tol
+
+
 def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> list[Finding]:
     out: list[Finding] = []
     averaged: list[tuple[str, str, float, float]] = []
@@ -175,6 +199,10 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
             continue
         X = np.concatenate([e.signals[feat] for e in eps])
         ext = (norm_stats or {}).get(feat, {})
+        parked = {j for cols in parked_sides(ds, feat).values() for j in cols}
+        with np.errstate(all="ignore"):
+            typical = float(np.nanmedian(np.ptp(np.nanpercentile(X, [1, 99], axis=0), axis=0)))
+        wide: list[tuple[float, str, str, bool]] = []
         # Stats from a subset of episodes differ from full-dataset stats by chance, and OpenPI
         # computes action stats after its own transforms (delta actions in several configs), so
         # those comparisons are notes rather than a failed gate.
@@ -229,6 +257,15 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
                     pass
                 pi01, pi99 = _openpi_quantiles(v)
                 src_pi = "OpenPI's own"
+                width = q99 - q01
+                # Not a fault when the wide range is what keeps a rare move (a gripper that opens once)
+                # inside the scale, or when the joint is parked and its "range" is sensor noise.
+                if (src_lr == "stats.json" and getattr(ctx, "all_loaded", True) and j not in parked
+                        and width > 0.01 * typical and lr99 - lr01 >= TOO_WIDE * width
+                        and max(abs(_lerobot(mx, q01, q99)), abs(_lerobot(mn, q01, q99))) <= 10):
+                    wide.append(((lr99 - lr01) / width, name,
+                                 f"stats {_fmt(lr01)}..{_fmt(lr99)}, data {_fmt(q01)}..{_fmt(q99)}",
+                                 _widest(eps, feat, j, lr01, lr99, width)))
             worst_lr = float(max(abs(_lerobot(mx, lr01, lr99)), abs(_lerobot(mn, lr01, lr99))))
             worst_pi = float(max(abs(_openpi(mx, pi01, pi99)), abs(_openpi(mn, pi01, pi99))))
             worst = max(worst_lr, worst_pi)
@@ -277,6 +314,18 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
                                    f"{feat} '{name}': mean/std normalisation sends some frames to {z:.3g} sigma "
                                    f"(std {sd:.3g}, data {_fmt(mn)}..{_fmt(mx)})",
                                    joint=name, value=z))
+        if wide:
+            wide.sort(key=lambda w: -w[0])
+            why = (" Those bounds are the lowest and highest of each episode's own percentiles, which is how LeRobot merges "
+                   "episodes, so a few unusual episodes set the range for all." if all(m for *_, m in wide) else "")
+            out.append(Finding("flat", "flat.quantiles_too_wide", WARN,
+                               f"stats.json q01..q99 for {feat} is at least {TOO_WIDE:g}x wider than the data on "
+                               f"{len(wide)} of {len(names)} channel(s): "
+                               + "; ".join(f"'{n}' {r:.1f}x ({t})" for r, n, t, _ in wide[:3])
+                               + ("; and more" if len(wide) > 3 else "")
+                               + f". Quantile normalisation then squeezes 98% of the frames of '{wide[0][1]}' into about "
+                               f"{100 / wide[0][0]:.0f}% of the -1..1 range.{why} Recompute q01/q99 over all frames "
+                               f"together (`lampic export` does)", joint=feat, value=wide[0][0]))
     if averaged:
         averaged.sort(key=lambda h: -h[2])
         top = "; ".join(f"{f} '{n}' |y| {y:.3g}, {sh * 100:.1f}% of frames past +-3" for f, n, y, sh in averaged[:4])
@@ -285,6 +334,6 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
                            f"episode's own q01/q99, not the quantiles of all frames together (how older LeRobot "
                            f"releases merged stats; current LeRobot keeps the widest per-episode bounds). Rare moves "
                            f"then fall outside the range: {top}{'; and more' if len(averaged) > 4 else ''}. Recompute "
-                           f"stats.json with current LeRobot or `lampic export`",
+                           f"q01/q99 over all frames together (`lampic export` does)",
                            value=float(len(averaged))))
     return out
