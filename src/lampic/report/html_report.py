@@ -209,12 +209,21 @@ _HOLD_HEADINGS = {
     "integrity.non_monotonic_t": "Data integrity error",
 }
 
+for _code in ("schema.labels_stop_early", "schema.labels_past_end", "schema.labels_order"):
+    _HOLD_HEADINGS[_code] = "Activity labels that don't match the recording"
+
 _CHECK_LABELS = dict(CHECKS)
 
 
-def hold_heading(code: str, check: str = "") -> str:
+# the same checks, named for video recordings from a person's camera (fmt "webdataset")
+_WORN_LABELS = {"schema": "Broken files or mislabelled recordings", "lag": "Camera late vs gyroscope"}
+
+
+def hold_heading(code: str, check: str = "", worn: bool = False) -> str:
     if code in _HOLD_HEADINGS:
         return _HOLD_HEADINGS[code]
+    if worn and check in _WORN_LABELS:
+        return _WORN_LABELS[check]
     if check in _CHECK_LABELS:
         return _CHECK_LABELS[check]
     return code or check or "Other issue"
@@ -223,6 +232,7 @@ def hold_heading(code: str, check: str = "") -> str:
 def group_holds(
     quarantine_ids: list[int],
     findings_by_ep: dict[int, list[dict | Finding]],
+    worn: bool = False,
 ) -> list[tuple[str, list[int]]]:
     """Group quarantined episodes by their primary hold reason heading. An episode's primary reason is a
     wrong-meaning fault when it has one, then a fault with a measured training cost; groups whose reason is a
@@ -243,7 +253,7 @@ def group_holds(
         if errs:
             f0 = min(errs, key=lambda f: order_key(code_of(f)))
             chk = f0["check"] if isinstance(f0, dict) else f0.check
-            heading = hold_heading(code_of(f0), str(chk))
+            heading = hold_heading(code_of(f0), str(chk), worn)
             rank[heading] = min(rank.get(heading, 2), order_key(code_of(f0)))
         else:
             heading = "Could not be read"
@@ -320,11 +330,15 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
     s = doc["summary"]
     passed = s["passed"]
     q, w = result.quarantined, result.warned
+    worn = ds.fmt == "webdataset"
+    checks = [(k, _WORN_LABELS.get(k, v) if worn else v) for k, v in CHECKS]
+    against = "gyroscope" if worn else "joint"
     rows = []
-    for key, label in CHECKS:
+    for key, label in checks:
         c = s["checks"][key]
         if not c["ran"]:
-            rows.append(f"<tr><td>{_e(label)}</td><td colspan=3 class=muted>not run (no video)</td></tr>")
+            why = "no robot data" if worn and key not in ("video", "lag") else "no video"
+            rows.append(f"<tr><td>{_e(label)}</td><td colspan=3 class=muted>not run ({why})</td></tr>")
             continue
         rows.append(f"<tr><td>{_e(label)}</td><td class='{'sev-error' if c['episodes_error'] else ''}'>{c['episodes_error']}</td>"
                     f"<td class='{'sev-warn' if c['episodes_warn'] else ''}'>{c['episodes_warn']}</td><td>{c['dataset_findings']}</td></tr>")
@@ -337,7 +351,7 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
     det_idx = _det_index(detections)
     cards = []
     shown = 0
-    for heading, ep_ids in group_holds(q, per_ep):
+    for heading, ep_ids in group_holds(q, per_ep, worn):
         if shown >= MAX_CARDS:
             break
         ep_list = ", ".join(str(i) for i in sorted(ep_ids))
@@ -356,12 +370,12 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
             shown += 1
     more = len(q) + len(w) - shown
     toc = " ".join(f'<a class="mono" href="#ep{i}">{i}</a>' for i in q[:400])
-    checks_plain_footer = ", ".join(_e(label) for _, label in CHECKS)
+    checks_plain_footer = ", ".join(_e(label) for _, label in checks)
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Episode Autopsy · {_e(doc['source'])}</title>
 <style>{CSS}</style></head><body><main>
 <h1>Episode Autopsy</h1>
-<div class="muted mono">{_e(doc['source'])} · {_e(ds.fmt)} {_e(ds.version)} · {_e(ds.robot_type or '')} · {ds.fps:g} fps · lampic {_e(doc['tool_version'])} · {_e(doc['created_utc'])}</div>
+<div class="muted mono">{_e(doc['source'])} · {_e(ds.fmt)} {_e(ds.version)} ·{' ' + _e(ds.robot_type) + ' ·' if ds.robot_type else ''} {ds.fps:g} fps · lampic {_e(doc['tool_version'])} · {_e(doc['created_utc'])}</div>
 <p><span class="verdict {'pass' if passed else 'fail'}">{'GATE PASSED' if passed else 'GATE FAILED'}</span></p>
 <div class="kpis">
 <div class="kpi"><b>{s['episodes_checked']}</b>episodes checked</div>
@@ -370,14 +384,14 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
 <div class="kpi"><b>{s['seconds']} s</b>run time</div></div>
 <h2>Checks</h2><table><tr><th>Check</th><th>Episodes quarantined</th><th>Episodes warned</th><th>Dataset-level findings</th></tr>{''.join(rows)}</table>
 <h2>Dataset-level findings</h2>{'<ul>' + ds_rows + '</ul>' if ds_rows else '<p class=muted>None.</p>'}
-<h2>Camera-to-joint lag</h2>{_lag_chart(result) or '<p class=muted>No camera with measurable lag.</p>'}
+<h2>Camera-to-{against} lag</h2>{_lag_chart(result) or '<p class=muted>No camera with measurable lag.</p>'}
 <h2>Flagged episodes</h2>
 {'<p class="toc">Quarantined: ' + toc + '</p>' if toc else '<p class=muted>No quarantined episodes.</p>'}
 {''.join(cards)}
 {f'<p class=muted>{more} more flagged episodes are listed in quarantine.json.</p>' if more > 0 else ''}
 <div class="muted" style="margin-top:30px">
 <p>Quarantine = at least one error-level finding. Lag is estimated by cross-correlating
-optical-flow magnitude with joint speed; treat values with low match r as rough. Thresholds are in quarantine.json.</p>
+optical-flow magnitude with {against} speed; treat values with low match r as rough. Thresholds are in quarantine.json.</p>
 <p>Checks in lampic: {checks_plain_footer}.</p>
 </div>
 </main></body></html>"""

@@ -22,7 +22,7 @@ class _LazyVideo:
 
 
 vd = _LazyVideo()
-from .checks import gripper, integrity, kinematics, norm, split, stats, sync
+from .checks import capture, gripper, integrity, kinematics, norm, split, stats, sync
 from .checks import video as video_checks
 from .checks._util import _runs
 from .config import Thresholds
@@ -260,20 +260,27 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
 
     findings += safe("schema", integrity.check_schema, ds, ctx)
     findings += safe("integrity", integrity.check_nan_inf, ds, ctx)
-    findings += safe("integrity", integrity.check_frozen_encoder, ds, ctx)
-    findings += safe("integrity", integrity.check_duplicate_episodes, ds, ctx)
-    findings += safe("flat", stats.check_flat, ds, ctx)
-    findings += safe("flat", norm.check_norm, ds, ctx, norm_stats)
-    findings += safe("idle", stats.check_idle, ds, ctx, deadband=th.idle_deadband, min_tail_s=th.idle_tail_s,
-                     min_tail_frac=th.idle_tail_frac)
-    findings += safe("spikes", kinematics.check_spikes, ds, ctx)
-    findings += safe("spikes", kinematics.check_pose_targets, ds, ctx)
-    findings += safe("sign", kinematics.check_sign, ds, ctx)
-    findings += safe("sign", kinematics.check_command_lag, ds, ctx, th.command_lag_s, th.command_lag_frames)
-    findings += safe("gripper", gripper.check_gripper, ds, ctx, target, grippers, th.gripper_overload_gap,
-                     th.gripper_overload_s)
-    findings += safe("flat", stats.check_stats_file, ds, ctx)
-    checks_run = ["schema", "integrity", "flat", "idle", "spikes", "sign", "gripper"]
+    worn = ds.fmt == "webdataset"    # video from a person's camera: no joints or commands to check
+    if worn:
+        findings += safe("integrity", capture.check_duplicates, ds)
+        findings += safe("integrity", capture.check_small_sensor_flaws, ds)
+        findings += safe("schema", capture.check_labels, ds)
+        checks_run = ["schema", "integrity"]
+    else:
+        findings += safe("integrity", integrity.check_frozen_encoder, ds, ctx)
+        findings += safe("integrity", integrity.check_duplicate_episodes, ds, ctx)
+        findings += safe("flat", stats.check_flat, ds, ctx)
+        findings += safe("flat", norm.check_norm, ds, ctx, norm_stats)
+        findings += safe("idle", stats.check_idle, ds, ctx, deadband=th.idle_deadband, min_tail_s=th.idle_tail_s,
+                         min_tail_frac=th.idle_tail_frac)
+        findings += safe("spikes", kinematics.check_spikes, ds, ctx)
+        findings += safe("spikes", kinematics.check_pose_targets, ds, ctx)
+        findings += safe("sign", kinematics.check_sign, ds, ctx)
+        findings += safe("sign", kinematics.check_command_lag, ds, ctx, th.command_lag_s, th.command_lag_frames)
+        findings += safe("gripper", gripper.check_gripper, ds, ctx, target, grippers, th.gripper_overload_gap,
+                         th.gripper_overload_s)
+        findings += safe("flat", stats.check_stats_file, ds, ctx)
+        checks_run = ["schema", "integrity", "flat", "idle", "spikes", "sign", "gripper"]
 
     videos: dict[int, list[VideoFeatures]] = {}
     lag: list[sync.LagEstimate] = []
@@ -287,12 +294,12 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
             # decoding every frame is most of the run time; an evenly spread sample still measures
             # the dataset's typical camera lag, camera roles and swaps
             pick = sorted({int(round(i)) for i in np.linspace(0, len(vids) - 1, video_episodes)})
-            # also decode episodes where the arm stands still for a long stretch: that is where a
+            # (robot data only) also decode episodes where the arm stands still for a long stretch: that is where a
             # person's hand doing the task (or resetting the scene) shows up on camera
             idle_share = []
             for i, ep in enumerate(vids):
                 m = ctx.motion.get(ep.index)
-                if i not in pick and m is not None and len(m):
+                if ds.fmt != "webdataset" and i not in pick and m is not None and len(m):
                     idle_share.append((float(np.mean(m <= th.moving)), i))
             extra = [i for sh, i in sorted(idle_share, reverse=True) if sh >= 0.5][:video_episodes]
             pick = sorted(set(pick) | set(extra))
@@ -322,12 +329,13 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
             screen_extra = [i for _, i in sorted(hits, reverse=True)][:video_episodes]
             pick = sorted(set(pick) | set(screen_extra))
             screen_hits = {vids[i].index for i in screen_extra}
-            why = "evenly spread, plus those where the arm is mostly still"
+            why = "evenly spread" + ("" if ds.fmt == "webdataset" else ", plus those where the arm is mostly still")
             if screen_extra:
                 why += f", plus {len(screen_extra)} where a quick look found a blank or unchanging picture"
+            other = "file and sensor" if worn else "joint"
             findings.append(Finding("video", "video.sampled", INFO,
                                     f"video decoded for {len(pick)} of {len(vids)} episodes ({why}) "
-                                    f"(episodes {', '.join(str(vids[i].index) for i in pick)}); the joint checks cover "
+                                    f"(episodes {', '.join(str(vids[i].index) for i in pick)}); the {other} checks cover "
                                     f"all {len(ds.episodes)}. Run with --full-video to check every episode's video",
                                     value=float(len(pick))))
             vids = [vids[i] for i in pick]
@@ -361,6 +369,17 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                             progress(done, len(jobs))
             except PermissionError:
                 _run_serial()
+    if jobs and worn:
+        findings += safe("video", video_checks.check_video, ds, ctx, videos, th, {})
+        findings += safe("video", capture.check_frozen_view, ds, videos, th)
+        try:
+            lf, lag = capture.check_gyro_lag(ds, videos, th)
+        except Exception as e:  # noqa: BLE001
+            lf = [Finding("lag", "lag.check_failed", WARN, f"the camera timing check could not run ({e})")]
+        findings += lf
+        roles = {}
+        checks_run += ["video"] + (["lag"] if lag else [])
+    elif jobs:
         # dataset-wide measures (what each camera sees, camera roles, swaps, scene changes, camera lag)
         # come from the sample only: the episodes the quick look sent in are there because they look
         # faulty, and would skew them in a way --full-video does not
@@ -396,6 +415,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                     f"or torn frames and camera lag were not checked. Install it with "
                     f"pip install \"lampic[video]\" and run again", value=float(len(cams))))
     findings += safe("integrity", integrity.check_frozen_arm, ds, ctx, videos)
-    findings += safe("split", split.check_split, ds, ctx, videos, roles, mean_imgs)
-    checks_run.append("split")
+    if not worn:
+        findings += safe("split", split.check_split, ds, ctx, videos, roles, mean_imgs)
+        checks_run.append("split")
     return AuditResult(full, ctx, findings, lag, videos, th, time.time() - t0, checks_run, screen_hits)

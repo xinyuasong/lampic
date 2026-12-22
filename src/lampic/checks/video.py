@@ -116,6 +116,7 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                 roles: dict[str, str] | None = None) -> list[Finding]:
     out: list[Finding] = []
     eps = {e.index: e for e in ds.episodes}
+    capture = ds.fmt == "webdataset"
     for ei, vfs in videos.items():
         ep = eps[ei]
         motion = ctx.motion.get(ei, np.zeros(ep.length))
@@ -193,10 +194,18 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                 else:
                     period = cam_period
                     gaps = np.nonzero(dt > th.video_gap_periods * period)[0]
+                    lost = int(np.sum(np.round(dt[gaps] / period) - 1)) if len(gaps) else 0
+                    sev = ERROR if lost >= 3 else WARN
+                    if capture:
+                        # minutes of a person's day, not one short robot take: a phone skips a frame now
+                        # and then, and nothing is lined up row by row with the pictures
+                        big = float(dt.max())
+                        sev = ERROR if lost >= 0.03 * n or big >= 1.0 else WARN
+                        if lost < 0.01 * n and big < 0.5:
+                            gaps = gaps[:0]
                     if len(gaps):
-                        lost = int(np.sum(np.round(dt[gaps] / period) - 1))
                         i = int(gaps[0])
-                        out.append(Finding("video", "video.dropped_frames", ERROR if lost >= 3 else WARN,
+                        out.append(Finding("video", "video.dropped_frames", sev,
                                            f"{cam}: {len(gaps)} timestamp gaps (~{lost} frames dropped, largest {dt.max() * 1000:.0f} ms)",
                                            episode=ei, camera=cam, frames=(i, i + 1), value=float(lost),
                                            thumbs=_thumbs(vf, [i, i + 1])))
@@ -210,6 +219,8 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                 kind = "black" if black else "blank (uniform colour)"
                 sev = ERROR if (k >= 3 or k >= 0.01 * n) else WARN
                 runs = _runs(uni)
+                if capture and k < 0.01 * n and max(b - a + 1 for a, b in runs) < cam_fps:
+                    sev = WARN
                 ev = [a for a, _ in runs[:3]]
                 out.append(Finding("video", "video.black" if black else "video.uniform", sev,
                                    f"{cam}: {k} {kind} frames ({len(runs)} stretches, first at frame {first})",

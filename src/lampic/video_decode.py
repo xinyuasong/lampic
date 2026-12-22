@@ -19,16 +19,40 @@ SMALL_W, SMALL_H = 80, 60
 _containers: dict[str, object] = {}
 
 
+class Thumbs:
+    """The small pictures of one video. After the first PLAIN of them (about 5 minutes) the rest are
+    kept as JPEG: a 15-minute recording would otherwise need 1 GB per video being checked."""
+
+    PLAIN = 10_000
+
+    def __init__(self):
+        self._items: list = []
+
+    def append(self, rgb: np.ndarray) -> None:
+        self._items.append(rgb if len(self._items) < self.PLAIN else jpeg(rgb, 90))
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, i: int) -> np.ndarray:
+        x = self._items[i]
+        if isinstance(x, bytes):
+            return cv2.cvtColor(cv2.imdecode(np.frombuffer(x, dtype=np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+        return x
+
+
 @dataclass
 class Decoded:
     t: np.ndarray              # seconds on the episode clock
-    thumbs: list[np.ndarray]   # RGB uint8 THUMB_H x THUMB_W
+    thumbs: list[np.ndarray] | Thumbs   # RGB uint8 THUMB_H x THUMB_W
     gray: list[np.ndarray]     # uint8 SMALL_H x SMALL_W
     errors: list[str]
 
 
 def _open(path: str):
     import av
+
+    from .loaders.webdataset_loader import open_media
 
     c = _containers.get(path)
     if c is None:
@@ -37,14 +61,14 @@ def _open(path: str):
                 with contextlib.suppress(Exception):
                     old.close()
             _containers.clear()
-        c = av.open(path)
+        c = av.open(open_media(path))
         c.streams.video[0].codec_context.thread_type = "AUTO"
         _containers[path] = c
     return c
 
 
 def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> Decoded:
-    ts, thumbs, gray, errors = [], [], [], []
+    ts, thumbs, gray, errors = [], Thumbs(), [], []
     try:
         c = _open(path)
         s = c.streams.video[0]

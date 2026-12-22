@@ -85,6 +85,7 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR, target: str | 
         "tool_version": __version__,
         "source": source,
         "format": ds.fmt,
+        **({"partial_source": True} if ds.partial_source else {}),
         "dataset_version": ds.version,
         "robot_type": ds.robot_type,
         "fps": ds.fps,
