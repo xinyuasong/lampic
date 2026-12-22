@@ -759,7 +759,8 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
     out.append(f"\n  {checked}" + ("   CAMERAS NOT CHECKED" if no_cams else ""))
     for n, label in rows:
         out.append(f"  {n:>{nw}}  {label}")
-    if doc.get("format") == "webdataset":
+    worn = doc.get("format") == "webdataset"
+    if worn:
         out.append("  Video recordings with no robot joint data: the joint, gripper and command checks don't apply")
     if hrs.get("total"):
         out.append(f"  {'':>{nw}}  {_hours(hrs['total'])} recorded, {_hours(hrs['usable'])} of it in episodes you can "
@@ -770,7 +771,7 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
     if q:
         from .report.html_report import group_holds
 
-        g = group_holds(q, {i: eps.get(str(i), {}).get("findings", []) for i in q})
+        g = group_holds(q, {i: eps.get(str(i), {}).get("findings", []) for i in q}, worn)
         if g:
             top = g[0]
     elif w:
@@ -786,7 +787,7 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
         if wg:
             # "robot not moving" is the least specific reason (a frozen sensor also looks still)
             k, ids = max(wg.items(), key=lambda kv: len(kv[1]) * (0.5 if kv[0] == "idle" else 1.0))
-            top = (hold_heading(code_of[k], k), ids)
+            top = (hold_heading(code_of[k], k, worn), ids)
     out.append("")
     if top:
         n = len(top[1])
@@ -802,7 +803,7 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
 
         by_ep = {i: eps.get(str(i), {}).get("findings", []) for i in q}
         out.append("\nKeep out of training")
-        for heading, ids in group_holds(q, by_ep):
+        for heading, ids in group_holds(q, by_ep, worn):
             ids_sorted = sorted(ids)
             ex_i = ids_sorted[0]
             fs = by_ep.get(ex_i, [])
@@ -825,10 +826,13 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
                 if i not in groups.setdefault(key, []):
                     groups[key].append(i)
                 example.setdefault(key, (i, f["message"]))
+        from .report.html_report import hold_heading
+
         out.append("\nWorth a look")
         for key, ids in sorted(groups.items(), key=lambda kv: -len(kv[1])):
             n = len(ids)
-            out.append(f"  {labels.get(key, key)}: {n} episode{'s' if n != 1 else ''} ({_ep_list(ids)})")
+            name = hold_heading("", key, worn) if worn else labels.get(key, key)
+            out.append(f"  {name}: {n} episode{'s' if n != 1 else ''} ({_ep_list(ids)})")
             ex_i, ex_msg = example[key]
             prefix = f"    e.g. ep {ex_i}: "
             out.append(prefix + _wrap(ex_msg, width - len(prefix), indent=" " * len(prefix)))

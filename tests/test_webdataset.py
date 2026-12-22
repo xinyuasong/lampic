@@ -475,3 +475,25 @@ def test_export_says_it_cannot_write_these(tmp_path, good):
     assert r.returncode == 2
     assert "clean_episodes" in r.stderr
     assert not (tmp_path / "out/meta").exists()
+
+
+def test_reports_name_the_checks_for_what_these_recordings_have(tmp_path, good):
+    from lampic.report.html_report import hold_heading, render
+    from lampic.report.quarantine import build
+
+    res = _audit(_shard(tmp_path / "s.tar", good))
+    page = render(res, build(res, "x"))
+    assert "not run (no video)" not in page
+    assert "not run (no robot data)" in page
+    assert "Camera late vs gyroscope" in page and "vs joints" not in page and "Camera-to-joint" not in page
+    assert hold_heading("lag.desync", "lag", worn=True) == "Camera late vs gyroscope"
+    assert hold_heading("schema.labels_stop_early", "schema") == "Activity labels that don't match the recording"
+
+
+def test_terminal_summary_names_label_problems_for_what_they_are(tmp_path):
+    s = {"a": _side(_sample(0, 90.0, imu=False), activity_timeline=_tl((0, 15), (15, 20)))}
+    r = subprocess.run([sys.executable, "-m", "lampic.cli", "audit", _shard(tmp_path / "s.tar", s), "--no-video",
+                        "--out", str(tmp_path / "out")], capture_output=True, text=True)
+    text = r.stdout + r.stderr
+    assert "stops at 0:20" in text
+    assert "Broken files or mislabelled recordings" in text and "columns" not in text
