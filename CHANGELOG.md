@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 Added
 - WebDataset: `.tar` shards of video recordings (video + JSON, with or without sensor CSVs), the format large
