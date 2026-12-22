@@ -747,6 +747,8 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
         checked = f"{n_eps} of {total} episodes checked (a subset)"
     else:
         checked = f"{n_eps} episode{'s' if n_eps != 1 else ''} checked"
+        if doc.get("partial_source"):
+            checked += " (only these were fetched, a part of the source)"
     checked += f" in {s['seconds']} s"
     # three buckets that add up to the episodes checked
     rows = [(n_eps - len(q) - len(w), "fine"), (len(w), "worth a look (can still train on)"),
@@ -757,6 +759,8 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
     out.append(f"\n  {checked}" + ("   CAMERAS NOT CHECKED" if no_cams else ""))
     for n, label in rows:
         out.append(f"  {n:>{nw}}  {label}")
+    if doc.get("format") == "webdataset":
+        out.append("  Video recordings with no robot joint data: the joint, gripper and command checks don't apply")
     if hrs.get("total"):
         out.append(f"  {'':>{nw}}  {_hours(hrs['total'])} recorded, {_hours(hrs['usable'])} of it in episodes you can "
                    f"train on")
@@ -878,6 +882,10 @@ def _run_export_cmd(args, log) -> int:
         return 2
     if not ds.episodes:
         print(f"lampic: no episodes loaded from {args.source}: nothing to export", file=sys.stderr)
+        return 2
+    if ds.fmt == "webdataset":
+        print("lampic: export writes robot episodes as LeRobot v3.0, and these recordings have no joint data to "
+              "write. Run `lampic audit` instead and filter on clean_episodes in quarantine.json", file=sys.stderr)
         return 2
     from .engine import _camera_names
 
@@ -1108,7 +1116,7 @@ START_HERE = f"""lampic {__version__}: check robot training data before you trai
 Training OpenVLA? Inside your openvla (or openvla-oft) checkout:
   lampic setup-check lerobot/LIBERO_10-Cosmos3     is the gripper learned the right way round?
 
-Check every episode of a dataset (LeRobot, MCAP, HDF5, RLDS, Zarr; local folder or Hugging Face id):
+Check every episode of a dataset (LeRobot, MCAP, HDF5, RLDS, Zarr, WebDataset video; local folder or Hugging Face id):
   lampic audit lerobot/svla_so100_stacking         which episodes to keep out of training, and why
   lampic export ./my_dataset --out clean           write only the clean episodes
 

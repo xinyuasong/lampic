@@ -68,6 +68,11 @@ class Episode:
     videos: list[VideoRef]
     expected_length: int | None = None   # length claimed by metadata
     load_findings: list[Finding] = field(default_factory=list)
+    # recordings of a person with a camera (WebDataset); a robot episode leaves these empty
+    sidecar: dict[str, Any] = field(default_factory=dict)       # the recording's JSON description
+    seconds: float = 0.0                                        # how long the video lasts
+    turn: tuple[np.ndarray, np.ndarray] | None = None           # (seconds on the video clock, turn rate in rad/s)
+    fingerprint: str | None = None                              # equal for two copies of one video file
 
     @property
     def length(self) -> int:
@@ -85,7 +90,7 @@ class Episode:
 @dataclass
 class Dataset:
     root: str
-    fmt: str                        # "lerobot" | "mcap" | "hdf5"
+    fmt: str                        # "lerobot" | "mcap" | "hdf5" | "rlds" | "zarr" | "webdataset"
     version: str
     fps: float
     episodes: list[Episode]
@@ -95,6 +100,7 @@ class Dataset:
     robot_type: str | None = None
     episode_labels: dict[int, str] = field(default_factory=dict)  # e.g. mcap/hdf5 file names
     total_episodes: int | None = None   # episodes the source says it holds (a subset may be loaded)
+    partial_source: bool = False        # only some episodes were fetched and the source's total is unknown
 
 
 @dataclass

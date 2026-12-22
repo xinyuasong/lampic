@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+Added
+- WebDataset: `.tar` shards of video recordings (video + JSON, with or without sensor CSVs), the format large
+  collections from people wearing cameras are shipped in. Videos are read straight from the tar. On Hugging Face,
+  `ORG/NAME/FOLDER` or one shard with `--max-episodes N` downloads only those samples, and `--no-video` skips the
+  video bytes. New checks: cut-off shards, missing or unreadable files, repeated names and files, JSON that
+  disagrees with the video, activity labels that stop before the recording does, sensor logs with backwards time,
+  holes, early stops or stuck readings, and the delay and drift between the picture and the gyroscope. Robot
+  checks are marked as not run.
+
+Changed
+- Videos over about 5 minutes use far less memory while they are checked.
+
 ## 0.6.4
 
 Added

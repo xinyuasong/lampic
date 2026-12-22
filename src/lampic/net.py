@@ -162,3 +162,26 @@ def download(url: str, dst: str | None = None, expect_size: int | None = None, m
             os.remove(meta_path)
         return None
     return buf.getvalue()
+
+
+def fetch_range(url: str, start: int, n: int, tries: int = 7) -> bytes:
+    """N bytes of URL from START. Waits and tries again when the server is busy or the line drops."""
+    got, last = b"", None
+    for k in range(tries):
+        try:
+            with _open(url, {"Range": f"bytes={start + len(got)}-{start + n - 1}"}) as (code, _, chunks):
+                if code in (429, 500, 502, 503, 504):
+                    raise ConnectionError(f"HTTP {code}")
+                if code != 206:
+                    raise HTTPStatusError(url, code)
+                for b in chunks:
+                    got += b
+            if len(got) >= n:
+                return got[:n]
+            last = ConnectionError(f"got {len(got)} of {n} bytes")
+        except HTTPStatusError:
+            raise
+        except Exception as e:  # noqa: BLE001  cut connection, timeout, busy server
+            last = e
+        time.sleep(min(2 ** k, 30))
+    raise ConnectionError(f"reading {url} kept failing: {last}")

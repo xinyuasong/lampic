@@ -24,7 +24,8 @@ to change. No GPU, no TensorFlow, no training run. Exit codes: `0` OK, `1` misma
 `lampic audit` is a pre-training data-quality gate for robot learning datasets. Point it at a LeRobot dataset
 (local folder or Hugging Face id), a folder of MCAP teleop recordings, HDF5 episodes
 (ALOHA / robomimic style), an RLDS / Open X-Embodiment TFRecord dataset (no TensorFlow needed),
-or a Zarr replay buffer (Diffusion Policy / UMI). It checks every episode, exits non-zero if any episode should not
+a Zarr replay buffer (Diffusion Policy / UMI), or WebDataset `.tar` shards of video recordings from
+people wearing cameras. It checks every episode, exits non-zero if any episode should not
 go into training, and writes:
 
 - `quarantine.json`: a verdict per episode plus a `clean_episodes` list a training script can filter on
@@ -40,6 +41,8 @@ lampic audit ./hdf5_episodes/ --fps 50                        # HDF5, one file p
 lampic audit gs://gresearch/robotics/droid_100/1.0.0 --max-episodes 20   # RLDS, only the shards needed
 lampic audit ./pusht_cchi_v7_replay.zarr --fps 10             # Zarr replay buffer
 lampic audit https://real.stanford.edu/umi/data/zarr_datasets/cup_in_the_wild.zarr.zip --max-episodes 8  # 18 GB zip: fetches only the pose arrays it needs
+lampic audit ./shards/ --max-episodes 50                      # WebDataset: .tar shards of video + JSON (+ sensor CSV)
+lampic audit ORG/NAME/data/shard-00000.tar --no-video         # one shard on Hugging Face: everything but the video bytes
 lampic audit lerobot/svla_so100_stacking --detect            # also name what moved in the picture (person, ...)
 lampic audit ./my_dataset --no-video --json > result.json     # print the quarantine document for CI scripts
 lampic audit lerobot/svla_so101_pickplace ./batch_0412 --out batch/   # several datasets: one folder each + batch/summary.html
@@ -298,6 +301,20 @@ setting changed back to confirm. Exit codes: `0` nothing differs, `1` something 
 15. **Split risks.** Takes that come in near-identical blocks, or last episodes that look unlike the
     rest, so a random or tail validation split overstates how well the policy generalises.
 
+**On video recordings from people wearing cameras** (`lampic audit`: WebDataset). There is no robot in
+them, so the joint, gripper and command checks are marked as not run. Instead:
+
+- **Files.** A shard that is cut off, a recording with no video or an unreadable one, a name used twice,
+  the same video file twice, a JSON whose frame count or length doesn't match the video.
+- **Labels.** An activity timeline that stops over a minute before the recording does, or runs past its
+  end. Clips cut from one long recording are added up: if they are longer than their shared timeline,
+  labels are missing.
+- **Sensors.** Accelerometer or gyroscope logs that run backwards, have holes, stop before the video or
+  repeat one reading, and old readings left over from before the recording.
+- **Video against gyroscope.** How many milliseconds the picture lags the gyroscope, and whether the two
+  drift apart during a recording. Frozen video is only an error while the gyroscope shows the camera turning.
+- **Bad video.** Black, torn and dropped frames. A few dropped frames in minutes of video are not reported.
+
 **Other commands:** `lampic export` writes only the clean episodes as a new LeRobot v3.0 dataset;
 `lampic watch` checks each teleop take as it is recorded and offers keep / re-record / discard.
 
@@ -330,6 +347,10 @@ model trains on it, and the finding gives the formula.
 - Zarr: zarr format 2 only; camera arrays are not decoded yet (video checks are skipped). Only plain
   compressors are decoded (blosc, zstd, lz4, zlib, gzip, bz2, lzma and numeric filters); a store that
   names a codec such as `pickle`, which can run code from the file, is refused.
+- WebDataset: plain `.tar` shards with one video per sample; image and text collections are refused. Exact
+  copies of a video file are found, a re-encoded copy is not. The camera-to-gyroscope check needs the time of
+  the first video frame on the sensor's clock (`video_t_start_s` in the JSON, or a frame-times CSV). On
+  Hugging Face, only the samples asked for are downloaded; over 20 GB you have to say how many.
 - Lance (`.lance` tables) is not read yet.
 - A swap of two fixed cameras in every episode of a dataset cannot be told apart from their names
   being chosen that way; a swap in some episodes is caught when those episodes' video is decoded.
