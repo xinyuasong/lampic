@@ -9,7 +9,17 @@ import numpy as np
 
 from ..context import Context, is_gripper
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
-from ._util import _corr, _runs, _strip, action_is_delta, marked_missing, orientation_channels, paired_spaces, side_of
+from ._util import (
+    _corr,
+    _runs,
+    _strip,
+    action_is_delta,
+    marked_missing,
+    model_input,
+    orientation_channels,
+    paired_spaces,
+    side_of,
+)
 from .gripper import gripper_joints
 
 
@@ -259,8 +269,17 @@ def check_nan_inf(ds: Dataset, ctx: Context) -> list[Finding]:
     for ep in ds.episodes:
         for feat, x in ep.signals.items():
             limits[feat] = np.isinf(x).all(axis=0) & limits.get(feat, True)
+    # a label or log column that no model reads, without one value in the whole dataset
+    empty = {f for f in limits if not model_input(ds, f)
+             and all(np.isnan(e.signals[f]).all() for e in ds.episodes if f in e.signals)}
+    if empty:
+        out.append(Finding("integrity", "integrity.nan_inf", WARN,
+                           f"{', '.join(sorted(empty))}: NaN in every frame of every episode, so nothing was recorded there. "
+                           "Fill the column or drop it", value=float(len(empty))))
     for ep in ds.episodes:
         for feat, x in ep.signals.items():
+            if feat in empty:
+                continue
             bad = ~np.isfinite(x) & ~limits[feat]
             if bad.any():
                 rows = np.nonzero(bad.any(axis=1))[0]
@@ -271,7 +290,7 @@ def check_nan_inf(ds: Dataset, ctx: Context) -> list[Finding]:
                     kinds.append("NaN")
                 if np.isinf(x[bad]).any():
                     kinds.append("Inf")
-                out.append(Finding("integrity", "integrity.nan_inf", ERROR,
+                out.append(Finding("integrity", "integrity.nan_inf", ERROR if model_input(ds, feat) else WARN,
                                    f"{'/'.join(kinds)} in {feat} ({int(bad.sum())} values over {len(rows)} frames; joints {', '.join(names)})",
                                    episode=ep.index, frames=(int(rows[0]), int(rows[-1])), joint=names[0],
                                    value=float(bad.sum())))
@@ -287,6 +306,33 @@ def check_nan_inf(ds: Dataset, ctx: Context) -> list[Finding]:
     return out
 
 
+def _stops_on_things(ds: Dataset, j: int, span: float) -> float | None:
+    """Where joint J stops when it closes on something: a gripper that nobody named one. In 3 episodes or more it stands
+    still at that same place while its command pushes on, always to one side, and it goes on gently when the command comes
+    back. The reading of a dead sensor stands still anywhere, and jumps when it returns."""
+    stops, others = {}, 0
+    for ep in ds.episodes:
+        S, A = ep.state, ep.action
+        if S is None or A is None or S.shape != A.shape:
+            continue
+        x, cmd = S[:, j], A[:, j]
+        for a, b in _runs(np.concatenate([[False], np.diff(x) == 0])):
+            a = max(a - 1, 0)
+            push = (cmd[a: b + 1] - x[a]) / span
+            if b - a + 1 < max(5, round(ep.fps / 2)) or not np.isfinite(push).all() or np.abs(push).max() <= 0.05:
+                continue
+            up, down = max(push.max(), 0.0), max(-push.min(), 0.0)
+            gentle = b + 1 >= len(x) or abs(x[b + 1] - x[a]) <= 0.03 * span
+            if gentle and min(up, down) <= 0.1 and min(up, down) <= max(up, down) / 2:
+                stops[ep.index] = (float(x[a]), up > down)
+            else:
+                others += 1
+    if len(stops) < 3 or others > len(stops) / 5 or len({side for _, side in stops.values()}) > 1:
+        return None
+    at = np.array([p for p, _ in stops.values()])
+    return float(np.median(at)) if np.ptp(at) <= 0.1 * span else None
+
+
 def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
     """A joint reads exactly the same value for >= 1 s while its command moves."""
     out = []
@@ -299,12 +345,26 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                                                                               first.names["action"])
     ext = [(min(float(np.nanmin(m[:, j])) for m in mats if m.shape[1] > j),
             max(float(np.nanmax(m[:, j])) for m in mats if m.shape[1] > j)) for j in range(D)]
+    unnamed: dict[int, float] = {}
+    if follows:
+        known, sc = set(gripper_joints(ds, first.names["observation.state"])), ctx.scales.get("observation.state", [])
+        for j, name in enumerate(first.names["observation.state"][:len(sc)]):
+            if j not in known and not is_gripper(name) and sc[j].range > 0:
+                at = _stops_on_things(ds, j, sc[j].range)
+                if at is not None:
+                    unnamed[j] = at
+        for j, at in unnamed.items():
+            name = first.names["observation.state"][j]
+            out.append(Finding("integrity", "integrity.acts_like_gripper", INFO,
+                               f"'{name}' acts like a gripper: in several episodes it stops at about {at:.3g} while its command "
+                               f"goes on, as if it holds something. Pass --gripper {name} to check its direction too",
+                               joint=name, value=at))
     for ep in ds.episodes:
         S, A = ep.state, ep.action
         if S is None:
             continue
         sn = ep.names["observation.state"]
-        grip = set(gripper_joints(ds, sn))
+        grip = {*gripper_joints(ds, sn), *unnamed}
         min_run = max(10, int(round(1.0 * ep.fps)))
         # the command for state joint j: same column when the two match, else the action with the same name
         # (RoboCOIN Kuavo: 52 state channels, 40 actions, hand joints named alike in both)

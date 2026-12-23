@@ -116,6 +116,7 @@ class Dataset:
     episode_labels: dict[int, str] = field(default_factory=dict)  # e.g. mcap/hdf5 file names
     total_episodes: int | None = None   # episodes the source says it holds (a subset may be loaded)
     partial_source: bool = False        # only some episodes were fetched and the source's total is unknown
+    grippers: list[str] | None = None   # the joints that --gripper names
 
 
 @dataclass

@@ -337,6 +337,8 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
 
     checks.run("schema", integrity.check_schema, ds, ctx)
     ds = integrity.with_filled_clocks(ds)
+    if grippers:
+        ds = dataclasses.replace(ds, grippers=grippers)
     checks.run("integrity", integrity.check_nan_inf, ds, ctx)
     worn = ds.fmt == "webdataset"    # video from a person's camera: no joints or commands to check
     if worn:

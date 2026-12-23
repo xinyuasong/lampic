@@ -29,6 +29,10 @@
 - Four faults that 0.7.3 and 0.7.4 missed are found again: an arm that never moves, in a dataset where a joint that is
   never used flickers a little; a frozen encoder when the arm follows its commands 0.2 seconds late or more, or when
   the commands have names of their own such as `elbow.cmd`; and a gripper that rests on another scale in one episode.
+- A gripper with a name like `left_joint_6` that closes on an object is no longer called a frozen sensor. Lampic now
+  tells such a joint by what it does, stopping at the same width in several episodes while its command goes on, and
+  `--gripper NAME` counts for this check too. A gripper that rests closed is not called another scale any more.
+- A label or log column without values, such as `complementary_info.progress`, is a warning. It used to fail every episode.
 - A few black pictures at the start or end of an episode, less than a second, are a warning that says how much to cut.
   They used to fail the episode, and `watch` called the take bad while the camera was still waking up.
 - A joint stream faster than 50 Hz that is a few hundredths of a second late now and then gets a warning. It used to fail.
