@@ -12,13 +12,14 @@ Heavy optical-flow desync stays an after-the-episode check in LiveSupervisor.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
 from ..config import Thresholds
-from ..context import is_gripper
+from ..context import is_gripper, position_columns
 from ..schema import ERROR, WARN, Finding
 
 
@@ -87,6 +88,13 @@ class StreamingMonitor:
         self._frozen_emitted: np.ndarray | None = None
         self._spike_emitted: set[int] = set()
 
+        # The last 0.2 s of readings, and how far each joint has been in this take
+        self._recent: deque[np.ndarray] = deque(maxlen=max(1, int(round(0.2 * self.fps))) + 1)
+        self._lo: np.ndarray | None = None
+        self._hi: np.ndarray | None = None
+        self._up: np.ndarray | None = None      # per joint: frames in a row it has been moving up (down)
+        self._down: np.ndarray | None = None
+
         # Idle tracking
         self._idle_start_idx: int | None = None
         self._idle_start_t: float = 0.0
@@ -153,6 +161,29 @@ class StreamingMonitor:
         self.findings.extend(new_findings)
         return new_findings
 
+    def _one_joint_moves(self, s: np.ndarray) -> bool:
+        """At least one joint has been moving one way for 0.3 s, at 6 x the deadband (0.3) of its typical step
+        or faster. The motion estimate is a mean over all joints, so on a robot with many of them one joint
+        moving on its own would read as idle. A joint that has gone nowhere yet (under 5 steps) only shows
+        sensor noise. The same rule as an audit's (context.lone_motion)."""
+        assert self._joint_scale is not None
+        if self._lo is None or self._hi is None or len(self._lo) != len(s):
+            self._recent.clear()
+            self._lo, self._hi = s.copy(), s.copy()
+            self._up, self._down = np.zeros(len(s), dtype=np.int64), np.zeros(len(s), dtype=np.int64)
+        assert self._up is not None and self._down is not None
+        self._recent.append(s.copy())
+        self._lo, self._hi = np.minimum(self._lo, s), np.maximum(self._hi, s)
+        if len(self._recent) < (self._recent.maxlen or 0):
+            return False
+        step = np.maximum(self._joint_scale, 1e-6)
+        gone = (s - self._recent[0]) / step
+        bar = 6 * self.th.idle_deadband * (len(self._recent) - 1)
+        ok = position_columns(self.joint_names, len(s)) & (self._hi - self._lo >= 5 * step)
+        self._up = np.where(ok & (gone >= bar), self._up + 1, 0)
+        self._down = np.where(ok & (gone <= -bar), self._down + 1, 0)
+        return bool(max(self._up.max(), self._down.max()) >= 0.3 * self.fps)
+
     def _check_joints(
         self, idx: int, rel_t: float, s: np.ndarray, a: np.ndarray | None
     ) -> list[Finding]:
@@ -175,6 +206,7 @@ class StreamingMonitor:
         assert self._joint_scale is not None
 
         self._nonzero_seen |= (np.abs(s) > 1e-9)
+        one_moves = self._one_joint_moves(s)
 
         if self._prev_state is not None:
             step = np.abs(s - self._prev_state)
@@ -192,7 +224,7 @@ class StreamingMonitor:
             self._last_motion = motion
 
             # Idle stretch over N seconds
-            if motion < self.th.idle_deadband:
+            if motion < self.th.idle_deadband and not one_moves:
                 if self._idle_start_idx is None:
                     self._idle_start_idx = idx
                     self._idle_start_t = rel_t

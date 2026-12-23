@@ -278,7 +278,8 @@ not compare, or nothing differs but half or more of the settings could not be co
    match. Also torn frames: the whole picture jumps away for one to a few frames and straight back.
 8. **Robot not moving.** Whole episodes where nothing was demonstrated, long still stretches at the
    start or end, and a dataset that is mostly still. A long episode that mostly waits between short
-   moves (a policy thinking, an operator pausing) is flagged for trimming, not thrown out.
+   moves (a policy thinking, an operator pausing) is flagged for trimming, not thrown out. One joint
+   that moves on its own (a lift, a neck) or a base that drives counts as moving.
 9. **Stuck sensor.** A joint reading that stays on one value for 1 s or more while its command moves.
 10. **Glitches.** One-to-three-frame spikes, exact-zero dropouts, all-zero frames, NaN or Inf values.
     In hand-tracking data, zeros that a 0/1 column (such as `observation.hands.valid`) marks as "hand

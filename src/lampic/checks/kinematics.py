@@ -7,7 +7,7 @@ import re
 
 import numpy as np
 
-from ..context import RATE_LIKE, Context, is_gripper
+from ..context import Context, is_gripper, is_rate
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
 from ._util import (
     DELTA_NAME,
@@ -235,7 +235,7 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 # a normal step is judged while the robot moves: a robot that waits between moves
                 # (a policy thinking, an operator pausing) would otherwise make every move look like a spike
                 p99 = max(s.dabs_p99, float(mp99[j])) if mp99 is not None and j < len(mp99) else s.dabs_p99
-                rate_like = bool(RATE_LIKE.search(str(nm[j]))) if j < len(nm) else False
+                rate_like = is_rate(str(nm[j])) if j < len(nm) else False
                 d = np.diff(x)
                 missing = gone[:, j] if gone is not None else np.zeros(len(x), dtype=bool)
                 d[missing[1:] | missing[:-1]] = 0.0   # onto or off a "not found" zero: nothing moved
@@ -531,7 +531,7 @@ def check_command_lag(ds: Dataset, ctx: Context, lag_s: float = 0.15, min_frames
         lmax = max(min_frames * 3, int(round(0.6 * e.fps)))
         ks = []
         for j in range(min(e.state.shape[1], len(sc))):
-            if is_gripper(sn[j]) or RATE_LIKE.search(str(sn[j])):
+            if is_gripper(sn[j]) or is_rate(str(sn[j])):
                 continue
             a, x = e.action[:, j], e.state[:, j]
             if np.nanstd(x) < 0.05 * sc[j].range or np.nanstd(a) < 0.05 * sc[j].range:
