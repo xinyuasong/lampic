@@ -17,6 +17,23 @@ def inside(child: str, parent: str) -> bool:
         return False
 
 
+def below(path: str, folder: str) -> str | None:
+    """PATH as seen from FOLDER, or None when it is not below it. By identity too: `C:\\Data` and `c:\\data`, a junction
+    and a short name can all be the same folder."""
+    if inside(path, folder):
+        return path
+    top, tail = _id(folder), [os.path.basename(path)]
+    at = os.path.dirname(path)
+    while top is not None:
+        if _id(at) == top:
+            return os.path.join(folder, *reversed(tail))
+        if os.path.dirname(at) == at:
+            break
+        tail.append(os.path.basename(at))
+        at = os.path.dirname(at)
+    return None
+
+
 def stays_below(rel: str) -> bool:
     """REL, written by a stranger, names something below the folder it is joined to on every system: no `..`, no
     absolute path, no drive (`D:x`) and no network share (`\\\\host\\share`, which makes Windows contact that host).

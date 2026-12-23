@@ -222,7 +222,13 @@ def _keeps_av1(ds: Dataset, video_key: str) -> bool:
         av.codec.Codec(_ENCODERS["av1"][0], "w")
     except ValueError:       # av.codec.UnknownCodecError: this build of PyAV can't write it
         return False
-    os.environ.setdefault("SVT_LOG", "1")      # errors only: it prints its settings for every file
+    if "SVT_LOG" not in os.environ:            # errors only: it prints its settings for every file
+        os.environ["SVT_LOG"] = "1"
+        if os.name == "nt":                    # there it reads the settings of an older C library, which Python doesn't fill
+            import ctypes
+
+            with contextlib.suppress(OSError, AttributeError):
+                ctypes.CDLL("msvcrt")._putenv(b"SVT_LOG=1")
     return True
 
 

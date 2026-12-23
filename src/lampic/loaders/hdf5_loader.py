@@ -24,7 +24,7 @@ from typing import Any
 
 import numpy as np
 
-from .._paths import episode_numbers, inside
+from .._paths import below, episode_numbers
 from ..schema import ERROR, WARN, Dataset, Episode, Finding, VideoRef, tasks_per_row
 
 _NAT_RE = re.compile(r"(\d+)")
@@ -205,6 +205,14 @@ def _is_image_dataset(name: str, ds) -> bool:
     return bool(ds.ndim == 2 and ds.dtype == np.uint8 and (_IMG_NAME_HINT.search(name) or ds.shape[1] >= 256))
 
 
+def _is_low_dim(name: str, obj) -> bool:
+    """Numbers per row, such as joint positions, and not pictures."""
+    import h5py
+
+    return isinstance(obj, h5py.Dataset) and obj.dtype.kind in "iuf" and obj.ndim in (1, 2) \
+        and not _DEPTH_HINT.search(name) and not _is_image_dataset(name, obj)
+
+
 def _to_2d_float(arr: np.ndarray) -> np.ndarray:
     a = np.asarray(arr, dtype=np.float64)
     if a.ndim == 1:
@@ -216,10 +224,12 @@ def _to_2d_float(arr: np.ndarray) -> np.ndarray:
 
 def _clock_unit(first: float, step: float, expected_fps: float) -> float:
     """How many of the clock's units make a second: 1, 1e3 (ms), 1e6 (us) or 1e9 (ns)."""
-    for unit in (1.0, 1e3, 1e6, 1e9):
-        if 1e9 <= first / unit <= 4e9:      # seconds since 1970: a date between 2001 and 2096
-            return unit
     fits = [u for u in (1.0, 1e3, 1e6, 1e9) if _MIN_HZ <= u / step <= _MAX_HZ]
+    # seconds since 1970: a date between 2001 and 2096. A clock that counts from when the computer was switched on
+    # can look like one in the wrong unit, but then its rate is no robot's
+    dates = [u for u in (1.0, 1e3, 1e6, 1e9) if 1e9 <= first / u <= 4e9]
+    if dates and (dates[0] in fits or not fits):
+        return dates[0]
     # a step of 1000 us is 1 kHz or 1 Hz: robots record at the first, not at the second
     return min(fits, key=lambda u: abs(np.log(u / step / max(expected_fps, 40.0)))) if fits else 1.0
 
@@ -371,15 +381,8 @@ def _load_episode_group(
             lowdim: dict[str, np.ndarray] = {}
             for k in sorted(obs_group.keys()):
                 obj = obs_group[k]
-                if not isinstance(obj, h5py.Dataset):
-                    continue
-                if _is_image_dataset(k, obj) or _DEPTH_HINT.search(k):
-                    continue
-                if not (np.issubdtype(obj.dtype, np.floating) or np.issubdtype(obj.dtype, np.integer)):
-                    continue
-                if obj.ndim not in (1, 2):
-                    continue
-                lowdim[k] = _to_2d_float(obj[()])
+                if _is_low_dim(k, obj):
+                    lowdim[k] = _to_2d_float(obj[()])
 
             # Prefer joint_pos + gripper_qpos if present, then robot* keys, else all non-object keys
             joint_keys = [k for k in lowdim if ("joint_pos" in k or "gripper" in k) and "vel" not in k]
@@ -449,58 +452,117 @@ def _load_episode_group(
     )
 
 
-def _linked_file(name: str, linker: str, root: str) -> str:
+# What a link in an HDF5 file is good for, by where it sits
+_SIDE, _READ, _ROWS = 0, 1, 2       # nothing Lampic reads; pictures, clock or text; joints, commands or a whole episode
+_READ_NAMES = {c.split("/")[0] for c in (*_STATE_CANDIDATES, *_ACTION_CANDIDATES, *_TS_CANDIDATES)} | {"images", *_TASK_KEYS}
+
+
+def _link_use(where: str) -> int:
+    """_SIDE, _READ or _ROWS for a link at the path WHERE ('observations/qpos', 'data/demo_0/actions')."""
+    parts = where.strip("/").split("/")
+    if parts[0] == "data":
+        parts = parts[2:]
+    path = "/".join(parts)
+    if not path or any(f"{c}/".startswith(f"{path}/") for c in (*_STATE_CANDIDATES, *_ACTION_CANDIDATES)):
+        return _ROWS
+    if parts[0] in ("obs", "observations") and len(parts) == 2 and not _IMG_NAME_HINT.search(parts[1]) \
+            and path not in _TS_CANDIDATES:
+        return _ROWS        # robomimic: the state is put together from what is in obs/
+    return _READ if parts[0] in _READ_NAMES else _SIDE
+
+
+def _linked_file(name: str, linker: str, root: str, needed: bool = True) -> str | None:
     """The file that HDF5 opens for a link to NAME in the file LINKER. Raises when it isn't in the dataset's own
-    folder ROOT: a link can name any file on this computer, and `lampic export` would copy what it holds."""
-    if name.startswith(("//", "\\\\")):
+    folder ROOT: a link can name any file on this computer, and `lampic export` would copy what it holds.
+    None: the file is nowhere, and it isn't NEEDED."""
+    if re.match(r"[\\/]([\\/]|\?\?)", name):      # Windows takes /\host for \\host, and asking for it signs in there
         raise ValueError(f"it links to {name!r}, on another computer")
+    if re.match(r"[A-Za-z]:(?![\\/])", name):       # C:x.h5 is x.h5 in whatever folder Lampic was started from
+        raise ValueError(f"it links to {name!r}, outside the dataset's folder, and Lampic does not follow such links")
     folder = os.path.dirname(os.path.abspath(linker))
     # like HDF5: as written, else a file of that name next to the linking file (a folder merged elsewhere)
-    paths = [os.path.normpath(os.path.join(folder, p)) for p in (name, os.path.basename(name))]
-    target = next((p for p in paths if os.path.isfile(p)), None)
+    names = (name, os.path.basename(name))
+    target = next((p for p in (os.path.normpath(os.path.join(folder, n)) for n in names) if os.path.isfile(p)), None)
     if target is None:
-        raise ValueError(f"it links to {name!r}, which is not there")
-    if not inside(target, os.path.abspath(root)):
+        # HDF5 also looks in the folder that Lampic was started from
+        if needed or any(os.path.isfile(n) for n in names):
+            raise ValueError(f"it links to {name!r}, which is not there")
+        return None
+    found = below(target, os.path.abspath(root))
+    if found is None:
         raise ValueError(f"it links to {name!r}, outside the dataset's folder, and Lampic does not follow such links")
-    return target
+    return found
 
 
-def _linked_files(path: str, root: str) -> set[str]:
-    """The files that this HDF5 file takes data from, itself included. Raises if any of it is outside the folder ROOT."""
+def _links(f) -> list[tuple[str, str, bool]]:
+    """Every link from the open HDF5 file F to another file: (its path in F, the file's name, is it a virtual dataset)."""
     import h5py
 
-    todo, files = [os.path.abspath(path)], set()
+    out: list[tuple[str, str, bool]] = []
+    groups, seen, aliases = [("", f["/"])], set(), False
+    while groups:
+        at, grp = groups.pop()
+        for name in grp:
+            where = f"{at}/{name}"
+            link = grp.get(name, getlink=True)
+            if isinstance(link, h5py.ExternalLink):
+                out.append((where, link.filename, False))
+            if not isinstance(link, h5py.HardLink):
+                aliases |= isinstance(link, h5py.SoftLink)
+                continue  # a soft link's target in this file is visited by its own hard link
+            obj = grp[name]
+            if isinstance(obj, h5py.Group):
+                info = h5py.h5o.get_info(obj.id)
+                aliases |= info.rc > 1
+                if info.addr not in seen:
+                    seen.add(info.addr)
+                    groups.append((where, obj))
+            elif isinstance(obj, h5py.Dataset) and obj.external:
+                raise ValueError(f"{obj.name} keeps its data in a raw file, and Lampic does not read those")
+            elif isinstance(obj, h5py.Dataset) and obj.is_virtual:
+                for src in obj.virtual_sources():
+                    if "%" in src.file_name:
+                        raise ValueError(f"{obj.name} links to files by a pattern ({src.file_name!r}), and "
+                                         "Lampic does not follow those")
+                    if src.file_name != ".":
+                        out.append((where, src.file_name, True))
+    # something has two names in here, so a link may be reached by a path that isn't the one found
+    return [("", name, virtual) for _, name, virtual in out] if aliases else out
+
+
+def _linked_files(path: str, root: str) -> dict[str, int]:
+    """The other files that this HDF5 file takes data from, and what for. Raises if any of it is outside the folder ROOT."""
+    import h5py
+
+    first = os.path.abspath(path)
+    todo, files = [(first, -1)], {}
     while todo:
-        fp = todo.pop()
-        if fp in files:
+        fp, use = todo.pop()
+        if files.get(fp, -2) >= use:
             continue
-        files.add(fp)
+        files[fp] = use
         with h5py.File(fp, "r") as f:
-            groups, seen = [f["/"]], set()
-            while groups:
-                grp = groups.pop()
-                for name in grp:
-                    link = grp.get(name, getlink=True)
-                    if isinstance(link, h5py.ExternalLink):
-                        todo.append(_linked_file(link.filename, fp, root))
-                    if not isinstance(link, h5py.HardLink):
-                        continue  # a soft link's target in this file is visited by its own hard link
-                    obj = grp[name]
-                    if isinstance(obj, h5py.Group):
-                        addr = h5py.h5o.get_info(obj.id).addr
-                        if addr not in seen:
-                            seen.add(addr)
-                            groups.append(obj)
-                    elif isinstance(obj, h5py.Dataset) and obj.external:
-                        raise ValueError(f"{obj.name} keeps its data in a raw file, and Lampic does not read those")
-                    elif isinstance(obj, h5py.Dataset) and obj.is_virtual:
-                        for src in obj.virtual_sources():
-                            if "%" in src.file_name:
-                                raise ValueError(f"{obj.name} links to files by a pattern ({src.file_name!r}), and "
-                                                 "Lampic does not follow those")
-                            if src.file_name != ".":
-                                todo.append(_linked_file(src.file_name, fp, root))
+            for where, name, virtual in _links(f):
+                here = _link_use(where) if fp == first else use
+                target = _linked_file(name, fp, root, needed=virtual or fp != first or here != _SIDE)
+                if target is not None:
+                    todo.append((target, here))
+    del files[first]
     return files
+
+
+def _has_rows(f) -> bool:
+    """Does the open file F have joints or commands at its top, as a file with one episode does?"""
+    import h5py
+
+    if any(isinstance(f.get(c), h5py.Dataset) for c in (*_STATE_CANDIDATES, *_ACTION_CANDIDATES)):
+        return True
+    obs = next((f[g] for g in ("obs", "observations") if isinstance(f.get(g), h5py.Group)), {})
+    return any(_is_low_dim(k, obs.get(k)) for k in obs)
+
+
+def _key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
 
 
 def _is_robomimic_file(f) -> bool:
@@ -529,20 +591,23 @@ def load_hdf5(
     robot_type: str | None = None
     kinds_seen: set[str] = set()
     unreadable: dict[str, str] = {}
-    parts: set[str] = set()     # files that only hold data for another file here: not episodes of their own
+    links: dict[str, dict[str, int]] = {}      # the other files each file takes data from
+    full: set[str] = set()                     # files with an episode of their own
     ds_findings: list[Finding] = []
 
     for fp in files:
         rel = os.path.relpath(fp, root_dir)
         try:
-            parts |= _linked_files(fp, root_dir) - {os.path.abspath(fp)}
+            links[_key(fp)] = {_key(t): use for t, use in _linked_files(fp, root_dir).items()}
             with h5py.File(fp, "r") as f:
                 if robot_type is None:
                     robot_type = _attr_robot_type(f)
                 if "data" in f and isinstance(f["data"], h5py.Group) and len(f["data"].keys()) == 0 \
-                        and not any(isinstance(f[k], h5py.Dataset) for k in f):
+                        and not any(isinstance(f.get(k), h5py.Dataset) for k in f):
                     raise ValueError("the /data group holds no demos (an empty file: every demo was filtered "
                                      "out or the conversion failed)")
+                if _is_robomimic_file(f) or _has_rows(f):
+                    full.add(_key(fp))
                 if _is_robomimic_file(f):
                     kinds_seen.add("robomimic")
                     demos = sorted(
@@ -560,7 +625,11 @@ def load_hdf5(
             entries.append((fp, None, rel, "unreadable"))
             unreadable[fp] = str(e)
 
-    entries = [e for e in entries if os.path.abspath(e[0]) not in parts]
+    # not episodes: a file whose joints or commands are in another file's episode, a file that others link to and that has
+    # none, and an index, which has none and links to the files that do
+    left_out = {t for fp, to in links.items() for t, use in to.items() if t not in full or (use == _ROWS and fp in full)}
+    left_out |= {fp for fp, to in links.items() if fp not in full and full & set(to)}
+    entries = [e for e in entries if _key(e[0]) not in left_out]
     numbers = episode_numbers(root_dir, [e[0] if e[1] is None else None for e in entries])
     indexed_entries = sorted(zip(numbers, entries, strict=True), key=lambda x: x[0])
     if episodes is not None:

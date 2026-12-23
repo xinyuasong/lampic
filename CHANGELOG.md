@@ -19,6 +19,10 @@
   `quarantine.previous.json`, so that `lampic report` no longer accepts episodes because of them.
 - `report` on a batch reads no file outside the audit folder.
 - HDF5: one task text per row is kept. It used to become "default".
+- HDF5: a clock that counts from when the computer or camera was switched on could be read 1000 times too slow or more,
+  and good takes were then called "not moving". A folder can be typed in any capitals, or reached through a link, when
+  its files link to each other by full path. An index file, an episode that others link to, or a dead link that
+  Lampic doesn't need no longer costs episodes. Two more spellings of a link to a file elsewhere are refused.
 - MCAP: a take whose commands are missing for more than half of its length fails. Commands or joint readings that stop
   while the robot moves on are named, and when one arm stops reporting, what the other arm did is kept. Two arms
   called `arm_l` and `arm_r` get their own joint names.
