@@ -205,12 +205,35 @@ class _PixelStats:
         return {**{k: [[[float(v)]] for v in vals] for k, vals in out.items()}, "count": [self.pictures]}
 
 
+# AV1 with the settings of LeRobot's own recorder
+_ENCODERS = {"h264": ("libx264", {"crf": "23", "g": "2"}), "av1": ("libsvtav1", {"crf": "30", "g": "2", "preset": "12"})}
+
+
+def _keeps_av1(ds: Dataset, video_key: str) -> bool:
+    """Is this camera's video AV1 in the LeRobot dataset DS? Then the export stays AV1, because LeRobot merges only
+    datasets whose videos have the same codec. All others become H.264, which every player reads."""
+    info = (ds.features or {}).get(video_key)
+    said = {**(info.get("info") or {}), **(info.get("video_info") or {})} if isinstance(info, dict) else {}
+    if ds.fmt != "lerobot" or str(said.get("video.codec")).lower() != "av1":
+        return False
+    import av
+
+    try:
+        av.codec.Codec(_ENCODERS["av1"][0], "w")
+    except ValueError:       # av.codec.UnknownCodecError: this build of PyAV can't write it
+        return False
+    os.environ.setdefault("SVT_LOG", "1")      # errors only: it prints its settings for every file
+    return True
+
+
 class _VideoPacker:
     """Packs multiple episodes' frames for one camera into chunked LeRobot v3 MP4 files."""
 
-    def __init__(self, out_dir: str, video_key: str, fps: float, chunk_size: int, max_frames_per_file: int):
+    def __init__(self, out_dir: str, video_key: str, fps: float, chunk_size: int, max_frames_per_file: int,
+                 av1: bool = False):
         self.out_dir = out_dir
         self.video_key = video_key
+        self.codec = "av1" if av1 else "h264"
         self.fps = fps
         self.whole_fps = float(fps).is_integer()
         self.tick = Fraction(1, int(fps)) if self.whole_fps else Fraction(1, 90000)
@@ -236,12 +259,15 @@ class _VideoPacker:
         if not inside(os.path.realpath(path), os.path.realpath(self.out_dir)):
             raise ValueError(f"camera name {self.video_key!r} points outside the export folder")
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        if min(self.width, self.height) < 64:      # the AV1 encoder takes no smaller picture
+            self.codec = "h264"
+        encoder, options = _ENCODERS[self.codec]
         self.container = av.open(path, "w")
         self.stream = s = self.container.add_stream(
-            "libx264", rate=int(self.fps) if self.whole_fps else Fraction(self.fps).limit_denominator(10000))
+            encoder, rate=int(self.fps) if self.whole_fps else Fraction(self.fps).limit_denominator(10000))
         s.time_base = self.tick
         s.width, s.height, s.pix_fmt = self.width, self.height, "yuv420p"
-        s.options = {"crf": "23", "g": "2"}
+        s.options = dict(options)
         self.frame_offset = 0
 
     def append_episode(self, frames: Iterator[np.ndarray], n: int) -> dict[str, Any]:
@@ -552,7 +578,7 @@ def _write_v3(ds: Dataset, kept: list[Episode], out_dir: str, *, source: str, ch
 
     os.makedirs(os.path.join(out_dir, "meta", "episodes", "chunk-000"), exist_ok=True)
     _write_json(os.path.join(out_dir, "meta", MANIFEST), {"finished": False})    # should it stop now, it can be replaced
-    packers = {vk: _VideoPacker(out_dir, vk, fps, chunk_size, max_frames_per_video) for vk in cams}
+    packers = {vk: _VideoPacker(out_dir, vk, fps, chunk_size, max_frames_per_video, _keeps_av1(ds, vk)) for vk in cams}
     video_fixes: list[dict[str, Any]] = []
     ep_rows: list[dict[str, Any]] = []
     tables: list[pa.Table] = []
@@ -673,7 +699,7 @@ def _features(ep: Episode, signals: list[str], packers: dict[str, _VideoPacker],
                 "video.height": pk.height,
                 "video.width": pk.width,
                 "video.channels": 3,
-                "video.codec": "h264",
+                "video.codec": pk.codec,
                 "video.pix_fmt": "yuv420p",
                 "has_audio": False,
             },

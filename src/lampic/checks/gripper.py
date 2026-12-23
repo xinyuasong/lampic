@@ -396,8 +396,15 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
         typical = float(np.median([w for k, w in widths.items() if w > 0 and not _cmd_still(g, k)]
                                   or [w for w in widths.values() if w > 0] or [0.0]))
         mags = {k: max(abs(lo), abs(hi)) for k, (lo, hi) in g["spans"].items()}
+        used = [mags[k] for k in widths if not _cmd_still(g, k)]
         if typical > 0 and len(widths) >= 4:
             for k, w in widths.items():
+                if len(used) >= 2 and _cmd_still(g, k) and mags[k] > 10 * float(np.median(used)):
+                    out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
+                                       f"gripper '{label_name}' rests at {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here, "
+                                       f"while it stays under {max(used):.3g} in the episodes that use it: this episode uses a "
+                                       "different scale", episode=k, joint=name, value=mags[k] / float(np.median(used))))
+                    continue
                 # unit mix-ups are 57x (rad/deg) to 100x (0..1/0..100), in the values as well as in the span
                 if w > 0 and w / typical > 10 and mags[k] > 10 * float(np.median([m for i, m in mags.items() if i != k])):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,

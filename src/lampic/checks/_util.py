@@ -52,9 +52,14 @@ def paired_spaces(state_names, action_names) -> bool:
         # one side unnamed: paired unless the named side says it is a delta / velocity / end-effector command
         named = action_names if generic(s) else state_names
         return not any(DELTA_NAME.search(x) or "terminate" in x.lower() for x in named)
-    return len(set(s) & set(a)) >= len(a) / 2
+    if len(set(s) & set(a)) >= len(a) / 2:
+        return True
+    # 'elbow.pos' and 'elbow.cmd' (or 'elbow_goal') in the same order: the reading and the command of one joint
+    joints = [_ROLE.sub("", x) for x in s]
+    return all(joints) and joints == [_ROLE.sub("", x) for x in a]
 
 
+_ROLE = re.compile(r"([._\s-](pos|position|state|meas|measured|actual|cmd|command|commanded|goal|target|des|desired|ref))+$")
 DELTA_NAME = re.compile(r"(delta|vel|velocity|twist|world_vector|rel_)", re.I)
 # orientation channels: quaternion parts flip sign as a whole (q and -q are the same rotation) and
 # rotation-matrix / axis-angle parts are coupled by geometry, so jumps and cross-correlations there
@@ -82,6 +87,23 @@ def discrete_channel(x: np.ndarray, max_levels: int = 3) -> bool:
     return top >= 0.98 * len(fx)
 
 
+def _reached_later(ds, within_s: float = 0.6, close: float = 0.25) -> bool:
+    """Do the readings arrive where the command pointed, up to WITHIN_S later? A target position that a slow arm
+    follows also fits the change of the reading better than the reading itself, like a speed, but it has the size
+    of the reading and leaves almost nothing over (under CLOSE of the joint's spread) at the right delay."""
+    left = []
+    for e in ds.episodes[:: max(1, len(ds.episodes) // 50)]:
+        S, A = e.state, e.action
+        if S is None or A is None or S.shape[1] != A.shape[1] or e.length < 30:
+            continue
+        spread = np.nanstd(S, axis=0)
+        ok = spread > 1e-9
+        delays = range(0, min(int(within_s * e.fps) + 1, e.length // 3))
+        off = np.min([np.nanstd(S[k:] - A[:len(A) - k], axis=0) for k in delays], axis=0)
+        left += (off[ok] / spread[ok]).tolist()
+    return bool(left) and float(np.median(left)) < close
+
+
 def action_is_delta(ds) -> bool:
     """True when the action is a velocity or step command rather than a target position: across
     the dataset, action[j] follows the change of state[j] much better than state[j] itself.
@@ -105,7 +127,8 @@ def action_is_delta(ds) -> bool:
             if np.isfinite(cp) and np.isfinite(cv):
                 pos.append(cp)
                 vel.append(cv)
-    out = bool(vel) and float(np.median(vel)) > 0.5 and float(np.median(vel)) > float(np.median(pos)) + 0.2
+    out = bool(vel) and float(np.median(vel)) > 0.5 and float(np.median(vel)) > float(np.median(pos)) + 0.2 \
+        and not _reached_later(ds)
     with contextlib.suppress(AttributeError):
         ds._action_is_delta = out
     return out

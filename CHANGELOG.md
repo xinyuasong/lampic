@@ -12,6 +12,8 @@
 - `export`: an episode whose timestamps don't start at 0, with a video that has one picture more or less than rows, got
   its last picture in every row. An export that was stopped half way can be replaced with `--overwrite` again, and the
   next export names the folder that a stopped `--overwrite` left behind.
+- `export` keeps AV1 video as AV1. It used to write H.264, and LeRobot then refused to merge the export with a new
+  recording of the same robot. Other videos are still written as H.264.
 - `export --quarantine` refuses verdicts of another dataset from audits before 0.7.3 too, by the name of the dataset.
 - `audit`: when nothing could be read, verdicts of an earlier audit in the same folder are renamed to
   `quarantine.previous.json`, so that `lampic report` no longer accepts episodes because of them.
@@ -20,6 +22,9 @@
 - MCAP: a take whose commands are missing for more than half of its length fails. Commands or joint readings that stop
   while the robot moves on are named, and when one arm stops reporting, what the other arm did is kept. Two arms
   called `arm_l` and `arm_r` get their own joint names.
+- Four faults that 0.7.3 and 0.7.4 missed are found again: an arm that never moves, in a dataset where a joint that is
+  never used flickers a little; a frozen encoder when the arm follows its commands 0.2 seconds late or more, or when
+  the commands have names of their own such as `elbow.cmd`; and a gripper that rests on another scale in one episode.
 - A few black pictures at the start or end of an episode, less than a second, are a warning that says how much to cut.
   They used to fail the episode, and `watch` called the take bad while the camera was still waking up.
 - A joint stream faster than 50 Hz that is a few hundredths of a second late now and then gets a warning. It used to fail.

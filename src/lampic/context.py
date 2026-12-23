@@ -329,6 +329,8 @@ def build_context(ds: Dataset) -> Context:
         D = max(m.shape[1] for m in mats)
         ctx.scales[f] = [_scale([m[:, j] for m in mats if m.shape[1] > j]) for j in range(D)]
     parked = [j for v in parked_sides(ds).values() for j in v]
+    if "observation.state" in ctx.scales:     # a joint this dataset never uses only flickers, by all of its range
+        parked += np.nonzero(~travelling(ds, ctx, "observation.state"))[0].tolist()
     for ep in ds.episodes:
         ctx.motion[ep.index] = motion_signal(ep, ctx)
         ctx.motion_peak[ep.index] = motion_signal(ep, ctx, peak=True)
