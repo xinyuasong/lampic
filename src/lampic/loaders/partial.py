@@ -15,7 +15,7 @@ import glob
 import json
 import os
 
-from .._paths import EPISODE_MAP_MARK, fill, repo_name
+from .._paths import EPISODE_MAP_MARK, fill, repo_name, repo_revision
 
 MCAP_EXT = (".mcap",)
 HDF5_EXT = (".hdf5", ".h5")
@@ -156,6 +156,7 @@ def audit_sources(source: str, revision: str | None) -> list[str]:
     # One metadata request. list_repo_files paginates through all shards on large repos.
     from huggingface_hub.errors import OfflineModeIsEnabled
 
+    revision = repo_revision(revision)
     try:
         info = HfApi().dataset_info(repo, revision=revision)
     except OfflineModeIsEnabled:

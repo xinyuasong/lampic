@@ -290,12 +290,14 @@ def test_an_hdf5_link_is_not_followed_to_the_folder_lampic_was_started_from(tmp_
 # ---- names that a policy or an online repo picks
 
 SHARES = [r"\\pc\share\x", "//pc/share/x", r"/\pc\share\x", r"\/pc/share/x", r"\??\UNC\pc\share\x"]
+# harmless at the start, but joined to a folder part by part the last one is a place of its own on Windows
+LATER = [r"a/\folder\x", r"a/\\pc\share\x", r"a/\??\UNC\pc\share\x", r"a\b/\x", r"a/b/\\pc\share\x", r"a/\/x", "a/D:x", "a/.. /../x"]
 
 
 @pytest.fixture()
 def policy(tmp_path):
     """A policy folder whose training set has the given name."""
-    def make(data, trained_on):
+    def make(data, trained_on, revision=None):
         p = tmp_path / "policy"
         p.mkdir(exist_ok=True)
         with open(os.path.join(data, "meta", "info.json"), encoding="utf-8") as f:
@@ -303,7 +305,7 @@ def policy(tmp_path):
         inputs = {k: {"type": "VISUAL" if v["dtype"] == "video" else "STATE", "shape": v["shape"]}
                   for k, v in features.items() if k.startswith("observation.")}
         (p / "config.json").write_text(json.dumps({"type": "act", "input_features": inputs, "output_features": {}}))
-        (p / "train_config.json").write_text(json.dumps({"dataset": {"repo_id": trained_on}}))
+        (p / "train_config.json").write_text(json.dumps({"dataset": {"repo_id": trained_on, "revision": revision}}))
         return p
     return make
 
@@ -384,16 +386,131 @@ def test_diff_runs_says_why_the_training_tasks_were_not_read(policy, two_cameras
     assert name in lerobot._train_dataset_row(run, run).good
 
 
+VERSIONS = [*SHARES, *LATER, "../../x", "D:x", "/etc/x", r"refs\x", "a//pc/share", "a/", "a\0b"]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_policy_can_not_name_a_version_of_its_training_set_on_another_computer(policy, two_cameras, monkeypatch, version):
+    """Hugging Face's library looks in its cache for a file with the version's name, when nobody answers online."""
+    import huggingface_hub
+
+    from lampic.diff_runs import lerobot
+    from lampic.diff_runs.runfile import RunFile
+    from lampic.setupcheck.lerobot import check_lerobot
+
+    asked = []
+    for f in ("hf_hub_download", "try_to_load_from_cache", "snapshot_download"):
+        monkeypatch.setattr(huggingface_hub, f, lambda *a, _f=f, **k: asked.append((_f, a, k)))
+    p = str(policy(two_cameras, "org/its-training-set", version))
+    for more in ({"eval_prompt": "pick the cube"}, {"eval_dataset": two_cameras}):
+        r = check_lerobot(two_cameras, p, **more)
+        assert r.status == "unknown" and r.lines[-1].startswith("verdict    CANNOT TELL")
+        assert sum("was not opened" in line for line in r.lines) >= 2
+    run = lerobot.resolve(RunFile("a.json", "lerobot", {"policy": p, "dataset": two_cameras, "eval_prompt": "pick the cube"}))
+    assert run.task.training is None and "was not opened" in lerobot._task_row(run, run).good
+    assert asked == []
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_no_version_that_is_a_place_reaches_hugging_face(monkeypatch, tmp_path, version):
+    """Wherever it comes from: a run file and a script can hold one too."""
+    import huggingface_hub
+
+    from lampic._paths import repo_revision
+    from lampic.cli import _check_hf_exists
+    from lampic.loaders import resolve
+    from lampic.loaders.partial import audit_sources
+    from lampic.net import hub_file
+
+    for f in ("hf_hub_download", "try_to_load_from_cache", "snapshot_download"):
+        monkeypatch.setattr(huggingface_hub, f, lambda *a, **k: pytest.fail("asked"))
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda *a, **k: pytest.fail("asked"))
+    for ask in (lambda: resolve("a/b", cache_dir=str(tmp_path), revision=version), lambda: hub_file("a/b", "x", "dataset", version),
+                lambda: resolve("a/b/c", cache_dir=str(tmp_path), revision=version), lambda: audit_sources("a/b", version),
+                lambda: _check_hf_exists("a/b", version)):
+        with pytest.raises(ValueError, match="not the name of a version"):
+            ask()
+    for good in (None, "main", "v2.1", "refs/pr/12", "refs/convert/parquet", "feature/new-grip_2", "a" * 40):
+        assert repo_revision(good) == good
+
+
+@pytest.mark.parametrize("name", [*SHARES, *LATER, "../x"])
+def test_no_file_name_that_is_a_place_reaches_hugging_face(monkeypatch, name):
+    """An online policy names files too, and huggingface_hub refuses such names only since 1.26."""
+    import huggingface_hub
+
+    from lampic.net import hub_file
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *a, **k: pytest.fail("asked"))
+    with pytest.raises(ValueError, match="unsafe name"):
+        hub_file("a/b", name, "model")
+
+
+def test_a_policy_with_an_ordinary_version_is_still_read(policy, two_cameras, monkeypatch):
+    from lampic.setupcheck.lerobot import open_lerobot_policy
+
+    opened = open_lerobot_policy(str(policy(two_cameras, "org/its-training-set", "v2.1")))
+    assert opened.training_set(two_cameras, None) == ("org/its-training-set", "v2.1")
+
+
 def test_a_policy_can_not_name_its_stats_file_on_another_computer(tmp_path):
     from lampic.diff_runs.lerobot import _processors
 
-    names = [f"{s}_normalizer.safetensors" for s in SHARES] + ["../normalizer.safetensors", "C:normalizer.safetensors"]
+    names = [f"{s}_normalizer.safetensors" for s in (*SHARES, *LATER)] + ["../normalizer.safetensors", "C:normalizer.safetensors"]
     steps = [{"registry_name": "normalizer_processor", "state_file": n} for n in [*names, "step_1_normalizer.safetensors"]]
     (tmp_path / "policy_preprocessor.json").write_text(json.dumps({"steps": steps}))
     assert _processors(str(tmp_path), None)[2] == {"pre": ["step_1_normalizer.safetensors"]}
 
 
-@pytest.mark.parametrize("name", [*SHARES, "../x", r"a\..\..\x", "/etc/x", "D:x", r"a/D:\x", ""])
+@pytest.mark.parametrize("name", [*SHARES, *LATER, "../x", r"a\..\..\x", "/etc/x", "D:x", r"a/D:\x", "a/../../x", "a\0b", ""])
+def test_a_name_from_outside_never_leaves_its_folder_however_it_is_joined(name):
+    """Checked with the rules of Windows and of Linux, whichever this test runs on."""
+    import ntpath
+    import posixpath
+
+    from lampic._paths import repo_name, stays_below
+
+    assert not stays_below(name)
+    with pytest.raises(ValueError, match="unsafe name"):
+        repo_name(name)
+    for good in ("data/2026-12-23/x..y.tar", "a.b/-c/d e.tar", "x", "train/ünï/000.tar", "a/..b/c..", "a/...x", "videos//front/0.mp4"):
+        assert stays_below(good) and repo_name(good)
+        for system, top in ((posixpath, "/top"), (ntpath, "C:\\top")):
+            assert system.normpath(system.join(top, *good.split("/"))).startswith(top + system.sep)
+
+
+@pytest.mark.parametrize("name", [*SHARES, *LATER])
+def test_a_camera_named_like_a_network_share_is_not_looked_up(tmp_path, monkeypatch, name):
+    pytest.importorskip("av")
+    from lampic import export
+
+    asked = []
+    real = os.path.realpath
+    monkeypatch.setattr(export.os.path, "realpath", lambda p, **k: asked.append(str(p)) or real(p, **k))
+    w = export._VideoPacker.__new__(export._VideoPacker)
+    w.out_dir, w.video_key, w.chunk_index, w.file_index = str(tmp_path), name, 0, 0
+    with pytest.raises(ValueError, match="outside the export folder"):
+        w._open_new(64, 64)
+    assert not asked
+
+
+def test_a_list_of_data_files_that_names_another_computer_is_left_out(tmp_path):
+    """A stranger's folder can hold the list that a partial download writes."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from lampic.loaders.lerobot import _orphan_data_files
+
+    os.makedirs(tmp_path / "meta" / "episodes" / "chunk-000")
+    pq.write_table(pa.table({"data/chunk_index": [0], "data/file_index": [0]}),
+                   tmp_path / "meta" / "episodes" / "chunk-000" / "file-000.parquet")
+    names = [*SHARES, *LATER, "../../x", "data/chunk-000/file-000.parquet", "data/chunk-000/file-077.parquet"]
+    (tmp_path / "meta" / ".lampic_data_files.json").write_text(json.dumps({"files": [*([n, 5] for n in names), 3, [None, 1]]}))
+    found = _orphan_data_files(str(tmp_path), {})
+    assert len(found) == 1 and found[0].message.startswith("1 of 2 data files") and "file-077" in found[0].message
+
+
+@pytest.mark.parametrize("name", [*SHARES, *LATER, "../x", r"a\..\..\x", "/etc/x", "D:x", r"a/D:\x", ""])
 def test_a_file_of_an_online_repo_stays_in_the_download_folder(tmp_path, monkeypatch, name):
     hub = pytest.importorskip("huggingface_hub")
     from lampic._paths import repo_name

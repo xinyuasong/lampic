@@ -202,6 +202,9 @@ def _check_hf_exists(source: str, revision: str | None = None) -> None:
     if len(parts) < 2:
         return
     repo_id = "/".join(parts[:2])
+    from ._paths import repo_revision
+
+    revision = repo_revision(revision)
     try:
         from huggingface_hub import HfApi
         from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError

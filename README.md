@@ -1,6 +1,6 @@
 # lampic
 
-Will this robot dataset train correctly with your exact training setup? Run this inside your
+Does the gripper in this robot dataset fit your training code? Run this inside your
 OpenVLA or OpenVLA-OFT checkout:
 
 ```bash
@@ -9,8 +9,8 @@ lampic setup-check lerobot/LIBERO_10-Cosmos3
 ```
 
 It finds your training code, the dataset key and the eval script on its own and prints what it
-found. Then it replays your code's gripper handling on the recording and says OK, or names the line
-to change. No GPU, no TensorFlow, no training run. Exit codes: `0` OK, `1` mismatch, `2` could not tell.
+found. Then it replays the gripper lines it finds in your code on the recording and says OK, or names the line
+to change ([what it doesn't see](#what-an-ok-does-not-cover)). No GPU, no TensorFlow, no training run. Exit codes: `0` OK, `1` mismatch, `2` could not tell.
 
 ## Try it without installing
 
@@ -90,8 +90,8 @@ before exporting a clean set).
 ## Check a recording against your own training code (`lampic setup-check`)
 
 A gripper convention is not right or wrong on its own: what matters is whether your loader and your
-eval code convert it. `setup-check` reads your checkout of the training code, replays its gripper
-handling on the recording, and says whether the model is taught the gripper the right way round and
+eval code convert it. `setup-check` reads your checkout of the training code, replays the gripper
+lines it finds there on the recording, and says whether the model is taught the gripper the right way round and
 whether the robot gets the right command at deploy time. When something is off, it names the file
 and line to change. No training run, no GPU, no TensorFlow.
 
@@ -149,8 +149,23 @@ stop on the object while the command keeps squeezing.
   code's open/close threshold sits far from the middle of what the model was taught. `--strict` turns
   warnings into exit 1.
 - It replays only plain array code (clip, concat, where, sign, arithmetic and helper functions made of
-  those), and never imports or runs your repository. Anything else, for example `tf.py_function`, stops
-  with "could not replay", the file and line, and exit code 2 rather than guessing.
+  those), and never imports or runs your repository. In a line it does replay, anything else, for example
+  `tf.py_function`, stops with "could not replay", the file and line, and exit code 2.
+
+#### What an OK does not cover
+
+An OK is about the lines it prints under `train` and `deploy`. Please compare them with your code. If you changed
+the code in one of these places, `setup-check` can miss it, so check that place by hand:
+
+- **OpenVLA, training:** a transform that returns a new dictionary instead of changing the one it got. Here a
+  "GRIPPER FLIPPED" can be wrong too. An edited `binarize_gripper_actions` or `rel2abs_gripper_actions` is also not
+  read, because Lampic uses its own copy of the original.
+- **OpenVLA, eval:** a gripper change inside or around the function that gets the action from the model, or behind an
+  `if` that depends on a setting.
+- **OpenPI, ALOHA:** changes in `AlohaInputs` itself. Only its helper functions are replayed.
+- **GR00T:** a gripper change in or above the `np.concatenate` line of the eval wrapper.
+- **LeRobot:** a checkpoint without `train_config.json` doesn't say what it was trained on. Task text and cameras are
+  then compared with the dataset you gave, so give the one it was trained on.
 
 ### LeRobot policies: task text and cameras
 
@@ -248,7 +263,7 @@ not compare, or nothing differs but half or more of the settings could not be co
 
 - **Gripper backwards for your setup.** Replays your dataset transform and your eval script on the
   recording. Catches a model taught to close when it should open, and a robot sent the wrong command
-  at deploy time. Prints the file and line, and an edit to paste. Says "could not tell" rather than guess.
+  at deploy time. Prints the file and line, and an edit to paste. [What it doesn't see](#what-an-ok-does-not-cover).
 - **Eval sends what training never saw** (`--stack lerobot`). Task text that matches no training task,
   cameras swapped between input slots, inputs missing after renaming.
 

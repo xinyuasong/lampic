@@ -21,6 +21,8 @@ import time
 import urllib.error
 import urllib.request
 
+from ._paths import repo_name, repo_revision
+
 CHUNK = 1 << 20
 
 
@@ -224,6 +226,7 @@ def hub_file(repo: str, filename: str, kind: str, revision: str | None = None) -
         RepositoryNotFoundError,
     )
 
+    filename, revision = repo_name(filename), repo_revision(revision)
     try:
         return hf_hub_download(repo_id=repo, filename=filename, repo_type=kind, revision=revision)
     except (LocalEntryNotFoundError, OfflineModeIsEnabled) as e:
