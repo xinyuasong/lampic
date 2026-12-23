@@ -388,8 +388,8 @@ It runs in two modes:
   metadata until it is finalized. Audits take about 0.2 s for a 6 s, 50 fps take on a laptop CPU.
 - **Folder mode**: watches a LeRobot dataset directory or a folder of `.mcap` files and audits
   each episode once it is on disk. It suits v2.x datasets and MCAP files. A LeRobot v3 dataset
-  that `lerobot-record` is still writing shows no episodes until its metadata is flushed
-  (every 10 episodes, and at the end), and folder mode cannot ask for a re-record.
+  that `lerobot-record` is still writing can't be read until the recording ends, so its takes
+  are checked after that, and folder mode cannot ask for a re-record.
 
 After each take, a terminal panel prints `PASS`, `WARN`, or `FAIL` with a one-line reason
 (for example `top cam froze 2.0 s at 00:02; joint_6.pos command/state sign inverted`),
