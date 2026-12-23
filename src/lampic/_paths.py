@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import ntpath
 import os
+import posixpath
 import re
 import tempfile
 
@@ -34,12 +35,33 @@ def below(path: str, folder: str) -> str | None:
     return None
 
 
+def _leaves(name: str) -> bool:
+    """NAME, written by a stranger, ends up outside the folder it is joined to, by the rules of Windows, Mac or Linux
+    and however it is joined: whole, or part by part (`a/\\\\host\\share` is harmless whole, and a network share when its
+    second part is joined by itself)."""
+    parts = re.split(r"[\\/]", name)
+    if not parts[0] or "\0" in name or any(ntpath.splitdrive(p)[0] or p.rstrip(" ") == ".." for p in parts):
+        return True         # nothing, a full path, a drive (`D:x`), or a way up
+    for system, top in ((posixpath, "/top"), (ntpath, "C:\\top")):
+        for way in ([name], name.split("/"), name.split("\\"), parts):
+            if not system.normpath(system.join(top, *way)).startswith(top + system.sep):
+                return True
+    return False
+
+
 def stays_below(rel: str) -> bool:
     """REL, written by a stranger, names something below the folder it is joined to on every system: no `..`, no
     absolute path, no drive (`D:x`) and no network share (`\\\\host\\share`, which makes Windows contact that host).
     Links on the way are fine: Hugging Face's own cache is made of links."""
-    return bool(rel) and not rel.startswith(("/", "\\")) and ":" not in rel and "\0" not in rel \
-        and not ntpath.splitdrive(rel)[0] and ".." not in re.split(r"[\\/]", rel)
+    return ":" not in rel and not _leaves(rel)
+
+
+def join_below(folder: str, name: str) -> str:
+    """The path of NAME, a file in somebody's online repo, in FOLDER. Raises when it would be somewhere else."""
+    path, top = os.path.abspath(os.path.join(folder, repo_name(name))), os.path.abspath(folder)
+    if path == top or not inside(path, top):
+        raise ValueError(f"refusing a remote file with an unsafe name: {name!r}")
+    return path
 
 
 def on_another_computer(name: str) -> bool:
@@ -52,9 +74,19 @@ def on_another_computer(name: str) -> bool:
 def repo_name(name: str) -> str:
     """NAME, a file in somebody's online repo, when it stays inside the folder it gets downloaded to. The newest
     huggingface_hub refuses the others as well, and older ones don't."""
-    parts = re.split(r"[\\/]", name)
-    if not parts[0] or ".." in parts or "\0" in name or any(ntpath.splitdrive(p)[0] for p in parts):
+    if _leaves(name):
         raise ValueError(f"refusing a remote file with an unsafe name: {name!r}")
+    return name
+
+
+def repo_revision(name: str | None) -> str | None:
+    """NAME, the version of an online repo to read (a branch, a tag or a commit), when git allows such a name. The
+    Hugging Face library also looks for a file with that name in its cache, so on Windows `\\\\host\\share\\x` would
+    make it contact that host. A policy names the version of its training set, and anyone can write a policy."""
+    if not name:
+        return None
+    if not stays_below(name) or re.search(r"[\\\x00-\x1f]|//|/$", name):
+        raise ValueError(f"{name!r} is not the name of a version on Hugging Face, so it was not opened")
     return name
 
 

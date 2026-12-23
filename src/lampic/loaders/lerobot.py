@@ -415,7 +415,8 @@ def _orphan_data_files(root: str, info: dict) -> list[Finding]:
     Tools that read every data file get rows from episodes that are not in the metadata."""
     listing = os.path.join(root, "meta", ".lampic_data_files.json")
     if os.path.isfile(listing):  # partial download: the repo's own list of data files
-        remote = _read_json(listing).get("files", [])
+        remote = [(p, n) for p, n in (r for r in _read_json(listing).get("files", []) if isinstance(r, list) and len(r) == 2)
+                  if isinstance(p, str) and isinstance(n, int) and stays_below(p)]     # a stranger can write this list too
         files = [os.path.join(root, p) for p, _ in remote]
         sizes = {os.path.normpath(os.path.join(root, p)): n for p, n in remote}
     else:

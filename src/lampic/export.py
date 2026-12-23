@@ -31,7 +31,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from . import __version__
-from ._paths import inside, same_or_nested
+from ._paths import inside, same_or_nested, stays_below
 from .schema import Dataset, Episode, VideoRef
 
 _SAFE_CAM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -260,6 +260,8 @@ class _VideoPacker:
         import av
 
         self.width, self.height = max(2, width - width % 2), max(2, height - height % 2)
+        if not stays_below(self.video_key):         # before anything asks the disk for it
+            raise ValueError(f"camera name {self.video_key!r} points outside the export folder")
         path = os.path.join(self.out_dir, "videos", self.video_key,
                             f"chunk-{self.chunk_index:03d}", f"file-{self.file_index:03d}.mp4")
         if not inside(os.path.realpath(path), os.path.realpath(self.out_dir)):

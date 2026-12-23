@@ -16,6 +16,7 @@ Supported layouts:
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import json
 import os
@@ -25,7 +26,7 @@ from typing import Any
 
 import numpy as np
 
-from .._paths import below, episode_numbers
+from .._paths import _id, below, episode_numbers
 from ..schema import ERROR, WARN, Dataset, Episode, Finding, VideoRef, tasks_per_row
 
 _NAT_RE = re.compile(r"(\d+)")
@@ -591,6 +592,104 @@ def _key(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
+def _which(obj) -> tuple:
+    """The same for one group or dataset under all its names, also when it is reached by a link from another file."""
+    import h5py
+
+    path = obj.file.filename
+    return _id(path) or _key(path), h5py.h5o.get_info(obj.id).addr
+
+
+def _kept_in(ds, root: str, depth: int = 0) -> dict[tuple, float]:
+    """Where the numbers of the dataset DS are: {dataset: how much of it DS uses, 1.0 for all}. A virtual dataset holds
+    none itself. Only for files whose links have been checked by _linked_files()."""
+    import h5py
+
+    if not ds.is_virtual:
+        return {_which(ds): 1.0}
+    if depth > 8:
+        raise ValueError(f"{ds.name} links in a circle")
+    out: dict[tuple, float] = {}
+    for src in ds.virtual_sources():
+        with contextlib.ExitStack() as files:
+            f = ds.file if src.file_name == "." else files.enter_context(
+                h5py.File(_linked_file(src.file_name, ds.file.filename, root), "r"))
+            held, picked = f[src.dset_name], src.src_space
+            part = 1.0 if picked.get_select_type() == h5py.h5s.SEL_ALL else picked.get_select_npoints() / max(held.size, 1)
+            for k, v in _kept_in(held, root, depth + 1).items():
+                out[k] = out.get(k, 0.0) + part * v
+    return out
+
+
+def _rows_of(grp, root: str) -> dict[tuple, float]:
+    """The same for the joints and commands of the episode in the group GRP."""
+    import h5py
+
+    def first(names):
+        return [grp[n] for n in names if isinstance(grp.get(n), h5py.Dataset)][:1]
+
+    state = first(_STATE_CANDIDATES)
+    if not state:       # robomimic: the state is put together from what is in obs/
+        obs = next((grp[g] for g in ("obs", "observations") if isinstance(grp.get(g), h5py.Group)), {})
+        state = [obs[k] for k in obs if _is_low_dim(k, obs.get(k))]
+    out: dict[tuple, float] = {}
+    for ds in (*first(_ACTION_CANDIDATES), *state):
+        for k, v in _kept_in(ds, root).items():
+            out[k] = max(out.get(k, 0.0), v)
+    return out
+
+
+def _lists_episodes(f, rows: set[tuple]) -> bool:
+    """Does the open file F, which has no episode of its own, link to other files' episodes, or to their joints or
+    commands (ROWS)? Then it is a list of them. One that only shares a calibration is an episode without joints."""
+    import h5py
+
+    todo = [(f, 0)]
+    while todo:
+        grp, deep = todo.pop()
+        for name in grp:
+            link = grp.get(name, getlink=True)
+            obj = None if isinstance(link, h5py.SoftLink) else grp.get(name)
+            if isinstance(link, h5py.ExternalLink):
+                if isinstance(obj, h5py.Dataset) and _which(obj) in rows:
+                    return True
+                if isinstance(obj, h5py.Group) and (_has_rows(obj) or _is_robomimic_file(obj) or any(
+                        isinstance(obj.get(k), h5py.Group) and _has_rows(obj[k]) for k in obj)):
+                    return True
+            elif isinstance(obj, h5py.Group) and deep < 8:
+                todo.append((obj, deep + 1))
+    return False
+
+
+def _seen_elsewhere(entries: list[tuple[str, str | None, str, str]], root: str) -> tuple[set[int], set[tuple]]:
+    """Files of one folder can link to each other's episodes (a train and a test list, commands in a file of their own).
+    The places in ENTRIES of the ones whose joints and commands all get checked in another file's episode, so that each
+    is checked once and none is lost, and where all joints and commands are kept."""
+    import h5py
+
+    rows: dict[int, dict[tuple, float]] = {}
+    at_home: set[int] = set()       # the ones that keep all of it in their own file
+    for i, (fp, at, _, kind) in enumerate(entries):
+        if kind != "unreadable":
+            with contextlib.suppress(Exception), h5py.File(fp, "r") as f:       # can't tell: it stays, and gets its message
+                rows[i] = _rows_of(f[at] if at else f, root)
+                if all(k[0] == _which(f["/"])[0] for k in rows[i]):
+                    at_home.add(i)
+    users: dict[tuple, set[int]] = {}
+    for i, r in rows.items():
+        for k in r:
+            users.setdefault(k, set()).add(i)
+    out: set[int] = set()
+    for i in sorted(rows, key=lambda i: (i in at_home, i)):     # of two that are the same, the original stays
+        r = rows[i]
+        others = set.intersection(*(users[k] for k in r)) - out if r else set()
+        others = {j for j in others if entries[j][0] != entries[i][0]}
+        # a piece of a longer recording is not that recording, and the long one is done when all of it is in pieces
+        if others and min(r.values()) >= 1 and all(sum(rows[j][k] for j in others) >= 1 for k in r):
+            out.add(i)
+    return out, set(users)
+
+
 def _is_robomimic_file(f) -> bool:
     import h5py
 
@@ -651,11 +750,17 @@ def load_hdf5(
             entries.append((fp, None, rel, "unreadable"))
             unreadable[fp] = str(e)
 
-    # not episodes: a file whose joints or commands are in another file's episode, a file that others link to and that has
-    # none, and an index, which has none and links to the files that do
-    left_out = {t for fp, to in links.items() for t, use in to.items() if t not in full or (use == _ROWS and fp in full)}
-    left_out |= {fp for fp, to in links.items() if fp not in full and full & set(to)}
-    entries = [e for e in entries if _key(e[0]) not in left_out]
+    if any(links.values()):
+        # not episodes: one whose joints and commands are all in another file's episode, a file that others link to and
+        # that has none, and a list, which has none and links to the files that do
+        twice, rows = _seen_elsewhere(entries, root_dir)
+        no_episode = {t for to in links.values() for t in to if t not in full}
+        for fp in files:
+            if fp not in unreadable and _key(fp) not in full and full & set(links[_key(fp)]):
+                with h5py.File(fp, "r") as f:
+                    if _lists_episodes(f, rows):
+                        no_episode.add(_key(fp))
+        entries = [e for i, e in enumerate(entries) if i not in twice and _key(e[0]) not in no_episode]
     numbers = episode_numbers(root_dir, [e[0] if e[1] is None else None for e in entries])
     indexed_entries = sorted(zip(numbers, entries, strict=True), key=lambda x: x[0])
     if episodes is not None:

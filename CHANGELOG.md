@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.7
+
+A second security release, from our own tests of 0.7.6. Please update if you check data or policies that somebody else
+made, above all on Windows.
+
+- Checking an online dataset by its name: a file with a made-up name could be saved outside the download folder on
+  Windows, or make Windows contact another computer and offer it your sign-in. This was possible for the `.tar` files of
+  a WebDataset, and with an older `huggingface_hub` for other files too. Every name from outside now goes through one
+  check that follows the rules of Windows, Mac and Linux, however the name is joined to a folder.
+- `setup-check` and `diff-runs`: a LeRobot policy could do the same with the version (`revision`) of its training set,
+  and with an older `huggingface_hub` with the name of its stats file. A version that git would not allow as a name is
+  refused now wherever it comes from, `--revision` too, and `setup-check` says CANNOT TELL for what it needs that data
+  for.
+- HDF5: when one file linked to some recordings of another file in the same folder (a `val.hdf5` that points into
+  `train.hdf5`), the other recordings of that file were left out without a word, since 0.7.4. Each recording is now
+  checked once. If your folder has such files, please run the audit again. A recording without joints that shares, say, a
+  calibration with another file is now reported too, where it used to be left out.
+- Lampic now asks for `huggingface_hub` 0.25 or newer. With 0.23 and 0.24 it could not read online files.
+- README: what an OK from `setup-check` does not cover.
+
 ## 0.7.6
 
 A security release. Please update if you check data or policies that somebody else made.

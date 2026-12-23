@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .._paths import repo_name
+from .._paths import join_below
 from ..schema import ERROR, WARN, Dataset, Episode, Finding, VideoRef
 
 VIDEO_EXT = ("mp4", "mov", "mkv", "webm", "avi", "m4v")
@@ -467,7 +467,7 @@ def fetch_samples(remote_shards: list[tuple[str, int]], local: str, read, episod
         if taken >= limit or i > last:
             break
         src = _Remote(read, name, size)
-        dst = os.path.join(local, *repo_name(name).split("/"))
+        dst = join_below(local, name)
         picked: list[Sample] = []
         with contextlib.suppress(tarfile.TarError):     # a cut-off shard still gives its complete samples
             for s in iter_samples(src, name):

@@ -6,7 +6,7 @@ import hashlib
 import os
 import re
 
-from .._paths import repo_name
+from .._paths import repo_name, repo_revision
 from ..schema import Dataset
 from .hdf5_loader import is_hdf5, load_hdf5
 from .lerobot import is_lerobot, load_lerobot
@@ -31,6 +31,7 @@ def resolve(source: str, cache_dir: str | None = None, revision: str | None = No
     live in are downloaded, not the whole repository."""
     if os.path.exists(source) or (source.startswith(("http://", "https://")) and source.lower().endswith(".zip")):
         return source
+    revision = repo_revision(revision)
     if source.startswith("gs://"):
         from .partial import gcs_download
 

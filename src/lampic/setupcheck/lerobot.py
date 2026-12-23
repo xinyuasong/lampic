@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .._paths import on_another_computer
+from .._paths import on_another_computer, repo_revision
 from ..net import hub_file
 from .check import SetupResult
 
@@ -43,7 +43,7 @@ class LeRobotPolicy:
         if on_another_computer(name) and name != typed:
             raise ValueError(f"the checkpoint says it was trained on {name!r}, which is on another computer, so it was "
                              f"not opened")
-        return name, self.train_dataset_revision
+        return name, repo_revision(self.train_dataset_revision)
 
 
 def _is_local(path: str) -> bool:
