@@ -33,7 +33,8 @@
   They used to fail the episode, and `watch` called the take bad while the camera was still waking up.
 - A joint stream faster than 50 Hz that is a few hundredths of a second late now and then gets a warning. It used to fail.
 - RLDS: episodes that a shard lacks are named, by the counts in `dataset_info.json`.
-- Zarr: a store that leaves out its all-zero chunks, as zarr 3 does, is no longer called incomplete.
+- Zarr: a store that leaves out its all-zero chunks, as zarr 3 does, is no longer called incomplete. A missing chunk is
+  still an error when the rows right next to it are not zeros.
 - A cut-off `.mkv` or `.webm` video is an error, like a cut-off `.mp4`.
 - Windows: an export waits up to 2 seconds when another program, such as a virus scanner, holds one of its files, and
   `watch` lets go of a take's video once the take is checked, so the take can be deleted right away.

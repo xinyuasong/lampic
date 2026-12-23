@@ -202,15 +202,19 @@ def _stops_early(topic: str, times: np.ndarray, t_ns: np.ndarray, state: np.ndar
     paused in the middle may only send changes, so its last message still holds."""
     gaps = np.diff(times)
     quiet = int(t_ns[-1] - times[-1])
-    if len(gaps) < 10 or quiet <= max(1e9, 5 * np.median(gaps), 2 * gaps.max()):
+    if len(gaps) < 3 or quiet <= max(1e9, 5 * np.median(gaps), 2 * gaps.max()):
         return None
+    if len(gaps) < 10 and not (5e6 <= np.median(gaps) <= 2e8 and gaps.max() < 2 * np.median(gaps)):
+        return None          # a few messages: a stream that died at once, or goals sent one by one?
     after = state[t_ns > times[-1] + 0.5e9]        # an arm needs a moment to reach its last command
     if not len(after) or not (np.ptp(after, axis=0) > 0.1 * np.ptp(state, axis=0)).any():
         return None
-    share = quiet / max(1, int(t_ns[-1] - t_ns[0]))
-    return Finding("schema", "schema.topic_stops_early", ERROR if share > 0.5 else WARN,
+    late, span = max(0, int(times[0] - t_ns[0])), max(1, int(t_ns[-1] - t_ns[0]))
+    most = late + quiet > span / 2
+    return Finding("schema", "schema.topic_stops_early", ERROR if most else WARN,
                    f"{topic}: the {what} stop {quiet / 1e9:.1f} s before the end while the robot moves on, so those rows "
-                   "repeat the last one", episode=index, value=quiet / 1e9)
+                   "repeat the last one" + (f". They also start {late / 1e9:.1f} s late" if late > 1e9 else "")
+                   + (f", so more than half of the recording has no {what}" if most else ""), episode=index, value=quiet / 1e9)
 
 
 def _coverage(topic: str, times: np.ndarray, span: float, index: int) -> Finding | None:

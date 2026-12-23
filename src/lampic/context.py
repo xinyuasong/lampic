@@ -176,9 +176,9 @@ def motion_signal(ep: Episode, ctx: Context, peak: bool = False) -> np.ndarray:
 
 
 def travelling(ds: Dataset, ctx: Context, feat: str, min_steps: float = 5.0) -> np.ndarray:
-    """Columns that go somewhere: in at least one episode they cover MIN_STEPS of their own typical steps.
-    A joint that never does (a locked head, an unused arm) only shows sensor noise, and its "typical step"
-    is that noise."""
+    """Columns that go somewhere: in at least one episode they cover MIN_STEPS of their own typical steps, and more
+    than a trace of what the robot's other joints cover. A joint that never does (a locked head, an unused arm) only
+    shows sensor noise, and its "typical step" is that noise, so a locked waist that sags by a few ticks covers many."""
     sc = ctx.scales.get(feat, [])
     far = np.zeros(len(sc))
     for ep in ds.episodes:
@@ -190,7 +190,8 @@ def travelling(ds: Dataset, ctx: Context, feat: str, min_steps: float = 5.0) -> 
             lo, hi = np.nanpercentile(x, [1, 99], axis=0)
         w = min(len(far), x.shape[1])
         far[:w] = np.maximum(far[:w], np.nan_to_num((hi - lo)[:w], nan=0.0, posinf=0.0))
-    return far >= min_steps * np.array([max(s.step, 1e-9) for s in sc])
+    goes = far >= min_steps * np.array([max(s.step, 1e-9) for s in sc])
+    return goes & (far > 0.003 * np.median(far[goes])) if goes.any() else goes
 
 
 def lone_motion(ep: Episode, ctx: Context, travels: dict[str, np.ndarray], deadband: float = 0.05,
@@ -330,7 +331,8 @@ def build_context(ds: Dataset) -> Context:
         ctx.scales[f] = [_scale([m[:, j] for m in mats if m.shape[1] > j]) for j in range(D)]
     parked = [j for v in parked_sides(ds).values() for j in v]
     if "observation.state" in ctx.scales:     # a joint this dataset never uses only flickers, by all of its range
-        parked += np.nonzero(~travelling(ds, ctx, "observation.state"))[0].tolist()
+        # by 2.5 steps: a wrist that shakes 3 times a second covers its whole range in 3, flickering in under 2
+        parked += np.nonzero(~travelling(ds, ctx, "observation.state", min_steps=2.5))[0].tolist()
     for ep in ds.episodes:
         ctx.motion[ep.index] = motion_signal(ep, ctx)
         ctx.motion_peak[ep.index] = motion_signal(ep, ctx, peak=True)
