@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, fields
 
 
@@ -43,10 +44,15 @@ class Thresholds:
 def apply_overrides(th: Thresholds, items: list[str]) -> Thresholds:
     names = {f.name: f.type for f in fields(th)}
     for it in items:
-        k, _, v = it.partition("=")
+        k, _, text = it.partition("=")
         k = k.strip().replace("-", "_")
         if k not in names:
             raise ValueError(f"unknown threshold {k!r}; known: {', '.join(sorted(names))}")
-        cur = getattr(th, k)
-        setattr(th, k, type(cur)(float(v)) if isinstance(cur, int) else float(v))
+        try:
+            v = float(text)
+            if not math.isfinite(v):
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"--set {it}: {text!r} is not a number") from None
+        setattr(th, k, type(getattr(th, k))(v))
     return th

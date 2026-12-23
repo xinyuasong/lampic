@@ -35,6 +35,7 @@ SUBSET_MARK = ".lampic-webdataset.json"
 _NAME = re.compile(r"^((?:.*/)?[^./][^./]*)\.([^/]+)$")
 _TIME = re.compile(r"(^|_)(t|ts|time|timestamp)(_|$)", re.I)
 _MAX_SIDE = 512 << 20      # a sidecar bigger than this is not a description or a sensor log
+_MAX_FRAMES = 24 * 3600 * 240   # a day at 240 fps
 BIG_REPO = 20 << 30        # never download more than this without being asked for a number of episodes
 
 
@@ -307,9 +308,11 @@ def _load_sample(s: Sample, root: str, idx: int, usual: set[str], skipped: set[s
     said_n = _first_number(side, "num_frames", "frame_count", "n_frames")
     said_s = _first_number(side, "duration_s", "duration", "duration_sec")
     fps = head.get("fps") or _first_number(side, "fps", "avg_fps", "frame_rate") or 30.0
-    n = head.get("frames") or said_n or (head.get("duration") or said_s or 0) * fps
+    # Matroska headers (.mkv, .webm) give a length but no count. The JSON is only believed when there is no video
+    seen_n = head.get("frames") or round((head.get("duration") or 0) * fps)
+    n = seen_n or min(said_n or (said_s or 0) * fps, _MAX_FRAMES)
     seconds = head.get("duration") or said_s or n / fps
-    if head.get("frames") and said_n and abs(said_n - n) > max(5, 0.01 * n):
+    if seen_n and said_n and abs(said_n - n) > max(5, 0.01 * n):
         add("video", "video.frame_count", ERROR,
             f"the JSON says {said_n:.0f} frames, the video has {n:.0f}: the file was cut or swapped, or the JSON "
             f"describes another video")

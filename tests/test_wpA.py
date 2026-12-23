@@ -128,9 +128,9 @@ def test_wpA3_grouped_holds_in_terminal_and_html() -> None:
     ds = Dataset(root="mem", fmt="lerobot", version="3.0", fps=30.0, episodes=eps)
     ctx = build_context(ds)
     findings = [
-        Finding("idle", "idle.never_moved", ERROR, "robot is still for 100% of the episode", episode=37),
-        Finding("idle", "idle.never_moved", ERROR, "robot is still for 100% of the episode", episode=38),
-        Finding("idle", "idle.never_moved", ERROR, "robot is still for 100% of the episode", episode=39),
+        Finding("idle", "idle.dead_episode", ERROR, "robot is still for 100% of the episode", episode=37),
+        Finding("idle", "idle.dead_episode", ERROR, "robot is still for 100% of the episode", episode=38),
+        Finding("idle", "idle.dead_episode", ERROR, "robot is still for 100% of the episode", episode=39),
         Finding("spikes", "spikes.glitch", ERROR, "observation.state 'joint_0' jumps for 1 frame", episode=20),
     ]
     res = AuditResult(dataset=ds, thresholds=Thresholds(), ctx=ctx, findings=findings, lag=[], videos={}, seconds=0.1)

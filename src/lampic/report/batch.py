@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import datetime
 import html
-import json
 import os
 import re
 from typing import Any
 
-from .. import __version__
+from .. import __version__, _json
 
 CSS = """
 *{box-sizing:border-box}body{margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
@@ -31,15 +30,16 @@ def _e(s: Any) -> str:
 
 
 def slug_for_source(source: str, used: set[str]) -> str:
+    """A folder name for SOURCE that isn't in USED yet. Macs and Windows take `Cup` and `cup` for one folder."""
     s = source.rstrip("/\\")
     base = os.path.basename(os.path.abspath(s)) or "dataset" if os.path.exists(source) else s.replace("/", "__")
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("_") or "dataset"
     cand = slug
     n = 2
-    while cand in used:
+    while cand.casefold() in used:
         cand = f"{slug}_{n}"
         n += 1
-    used.add(cand)
+    used.add(cand.casefold())
     return cand
 
 
@@ -71,7 +71,7 @@ def render_html(doc: dict[str, Any]) -> str:
         verdict = "PASS" if rc == 0 else ("FAIL" if rc == 1 else "ERROR")
         nc_parts = []
         if r.get("not_checked_episodes"):
-            nc_parts.append(f"{r['not_checked_episodes']} ep")
+            nc_parts.append(f"cameras of {r['not_checked_episodes']} ep")
         if r.get("not_checked_checks"):
             nc_parts.append(", ".join(r["not_checked_checks"]))
         nc_txt = "; ".join(nc_parts) if nc_parts else "0"
@@ -109,8 +109,7 @@ def render_html(doc: dict[str, Any]) -> str:
 def write(rows: list[dict[str, Any]], out_dir: str) -> dict[str, Any]:
     os.makedirs(out_dir, exist_ok=True)
     doc = build_summary(rows)
-    with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
-        json.dump(doc, f, indent=2)
+    _json.write(doc, os.path.join(out_dir, "summary.json"))
     with open(os.path.join(out_dir, "summary.html"), "w", encoding="utf-8") as f:
         f.write(render_html(doc))
     return doc

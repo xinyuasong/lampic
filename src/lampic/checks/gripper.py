@@ -20,6 +20,7 @@ Checks:
   gripper.range_mismatch    warn   with --target: values are outside the range the model expects
   gripper.unused            info   an episode where the gripper command never moves (narrow span, not a scale mix-up)
   gripper.unknown           info   no command stream or no grasp seen, so the direction is not known
+  gripper.not_found         warn   a joint named with --gripper that the dataset does not have
   gripper.overload          warn   dataset: episodes where the command keeps squeezing well past a gripper
                                    that has stopped on an object for seconds; a policy learns that
                                    overload command and can overheat or strip the servo
@@ -373,6 +374,14 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                                f"dexterous hands, so the open/close gripper checks are skipped. Pass --gripper NAME "
                                f"to check one joint as a gripper"))
             return out
+    if grippers and ep0 is not None:
+        there = ep0.names["observation.state"]
+        wrong = [g for g in grippers if g not in there and not (g.isdigit() and int(g) < len(there))]
+        if wrong:
+            out.append(Finding("gripper", "gripper.not_found", WARN,
+                               f"--gripper {', '.join(wrong)}: no joint has that name. The joints are "
+                               f"{', '.join(map(str, there))}"))
+            grippers = [g for g in grippers if g not in wrong]
     info = infer(ds, ctx, grippers)
     if not info:
         out.append(Finding("gripper", "gripper.unknown", WARN if conv else INFO,
@@ -383,10 +392,14 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
         d = g["closing"]
         # scale: span far from the dataset's typical span
         widths = {k: hi - lo for k, (lo, hi) in g["spans"].items()}
-        typical = float(np.median([w for w in widths.values() if w > 0])) if widths else 0.0
+        # from the episodes that use the gripper: in the others the span is sensor noise
+        typical = float(np.median([w for k, w in widths.items() if w > 0 and not _cmd_still(g, k)]
+                                  or [w for w in widths.values() if w > 0] or [0.0]))
+        mags = {k: max(abs(lo), abs(hi)) for k, (lo, hi) in g["spans"].items()}
         if typical > 0 and len(widths) >= 4:
             for k, w in widths.items():
-                if w > 0 and w / typical > 10:  # unit mix-ups are 57x (rad/deg) to 100x (0..1/0..100)
+                # unit mix-ups are 57x (rad/deg) to 100x (0..1/0..100), in the values as well as in the span
+                if w > 0 and w / typical > 10 and mags[k] > 10 * float(np.median([m for i, m in mags.items() if i != k])):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
                                        f"gripper '{label_name}' spans {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here "
                                        f"but {typical:.3g} wide in a typical episode: this episode uses a different scale",

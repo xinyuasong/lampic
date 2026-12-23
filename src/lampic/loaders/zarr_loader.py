@@ -16,12 +16,13 @@ import itertools
 import json
 import os
 import re
+import sys
 import urllib.request
 import zipfile
 
 import numpy as np
 
-from ..schema import INFO, WARN, Dataset, Episode, Finding
+from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding
 
 # image-like arrays are skipped: UMI stores JPEG-XL frames, Push-T raw float images
 _MAX_LOWDIM = 64
@@ -106,6 +107,12 @@ class _Store:
         return sorted(k for k in os.listdir(d) if os.path.isfile(os.path.join(d, k, ".zarray"))) if os.path.isdir(d) else []
 
 
+def _stores(path: str) -> list[str]:
+    """The .zarr folders directly inside PATH that hold a replay buffer."""
+    return [p for d in sorted(os.listdir(path)) if d.endswith(".zarr")
+            and os.path.isfile(os.path.join(p := os.path.join(path, d), "meta", "episode_ends", ".zarray"))]
+
+
 def _find_root(path: str) -> str | None:
     if path.startswith(("http://", "https://")):
         return path if path.lower().endswith(".zip") else None
@@ -117,12 +124,7 @@ def _find_root(path: str) -> str | None:
             return None
     if os.path.isfile(os.path.join(path, "meta", "episode_ends", ".zarray")):
         return path
-    if os.path.isdir(path):
-        for d in sorted(os.listdir(path)):
-            p = os.path.join(path, d)
-            if d.endswith(".zarr") and os.path.isfile(os.path.join(p, "meta", "episode_ends", ".zarray")):
-                return p
-    return None
+    return next(iter(_stores(path)), None) if os.path.isdir(path) else None
 
 
 def is_zarr(path: str) -> bool:
@@ -146,8 +148,9 @@ def _codec(cfg: dict, key: str):
     return numcodecs.get_codec(cfg)
 
 
-def _read(store: _Store, key: str, rows: tuple[int, int] | None = None) -> np.ndarray:
-    """Read array KEY (rows [a, b) along axis 0 if given) decoding only the chunks needed."""
+def _read(store: _Store, key: str, rows: tuple[int, int] | None = None, missing: list[str] | None = None) -> np.ndarray:
+    """Read array KEY (rows [a, b) along axis 0 if given) decoding only the chunks needed. The names of chunks that
+    are not there go to MISSING; their rows hold the fill value."""
     meta = json.loads(store.get(f"{key}/.zarray"))
     if meta.get("zarr_format", 2) != 2:
         raise ValueError(f"{key}: only zarr format 2 is supported")
@@ -161,9 +164,12 @@ def _read(store: _Store, key: str, rows: tuple[int, int] | None = None) -> np.nd
     a, b = rows if rows is not None else (0, shape[0])
     a, b = max(0, int(a)), min(int(shape[0]), int(b))
     out_shape = [max(0, b - a)] + shape[1:]
-    nbytes = int(np.prod(out_shape, dtype=np.float64)) * dtype.itemsize
-    if nbytes > _MAX_READ_BYTES:
-        raise ValueError(f"{key}: reading {nbytes / 1e9:.1f} GB at once is over lampic's limit")
+    if any(c <= 0 for c in chunks) or any(n < 0 for n in shape) or len(chunks) != len(shape):
+        raise ValueError(f"{key}: impossible shape {shape} or chunks {chunks}")
+    for size in (out_shape, chunks):
+        nbytes = float(np.prod(size, dtype=np.float64)) * dtype.itemsize
+        if nbytes > _MAX_READ_BYTES:
+            raise ValueError(f"{key}: reading {nbytes / 1e9:.1f} GB at once is over lampic's limit")
     fill = meta.get("fill_value")
     out = np.full(out_shape, fill if fill is not None else 0, dtype=dtype)
     if b <= a:
@@ -175,6 +181,8 @@ def _read(store: _Store, key: str, rows: tuple[int, int] | None = None) -> np.nd
             idx = (ci,) + tuple(cj)
             raw = store.get(f"{key}/" + sep.join(str(i) for i in idx))
             if raw is None:
+                if missing is not None:
+                    missing.append(".".join(map(str, idx)))
                 continue
             buf = comp.decode(raw) if comp else raw
             for f in reversed(filters):
@@ -207,11 +215,21 @@ def load_zarr(path: str, episodes=None, max_episodes=None, fps: float | None = N
     try:
         import numcodecs  # noqa: F401
     except ImportError as e:
+        if sys.version_info < (3, 11):      # numcodecs has no safe version there, so pip would install nothing
+            raise ImportError("reading Zarr replay buffers needs Python 3.11 or newer") from e
         raise ImportError('reading Zarr replay buffers needs numcodecs: pip install "lampic[zarr]"') from e
     root = _find_root(path)
     store = _Store(root)
     findings: list[Finding] = []
-    ends = _read(store, "meta/episode_ends").astype(np.int64)
+    others = [os.path.basename(p) for p in _stores(path)[1:]] if os.path.isdir(path) and root != path else []
+    if others:
+        findings.append(Finding("schema", "schema.not_checked", WARN,
+                                f"only {os.path.basename(root)} was checked. This folder also holds {', '.join(others[:5])}"
+                                f"{f' and {len(others) - 5} more' if len(others) > 5 else ''}: audit each on its own"))
+    gone: list[str] = []
+    ends = _read(store, "meta/episode_ends", missing=gone).astype(np.int64)
+    if gone:
+        raise ValueError("meta/episode_ends is incomplete, so where each episode ends is not known")
     starts = np.concatenate([[0], ends[:-1]])
     keys = store.arrays("data")
     metas = {k: json.loads(store.get(f"data/{k}/.zarray")) for k in keys}
@@ -240,29 +258,47 @@ def load_zarr(path: str, episodes=None, max_episodes=None, fps: float | None = N
         ids = [i for i in ids if i in set(episodes)]
     if max_episodes is not None:
         ids = ids[:max_episodes]
+
+    def signal(k: str, i: int) -> np.ndarray:
+        a, b = int(starts[i]), int(ends[i])
+        gone: list[str] = []
+        x = _read(store, f"data/{k}", (a, b), gone).reshape(b - a, -1).astype(np.float64)
+        if gone:
+            findings.append(Finding("schema", "schema.missing_file", ERROR,
+                                    f"data/{k}: {len(gone)} of its files are missing (chunk {gone[0]}), so part of this "
+                                    "episode reads as zeros", episode=i))
+        return x
+
+    def column_names(k: str, width: int) -> list[str]:
+        return [k] if width == 1 else [f"{k}[{j}]" for j in range(width)]
+
+    total = min((int(metas[k]["shape"][0]) for k in lowdim), default=0)
     eps: list[Episode] = []
     for i in ids:
-        a, b = int(starts[i]), int(ends[i])
-        signals, names = {}, {}
-        cols, cnames = [], []
-        for k in state_keys:
-            x = _read(store, f"data/{k}", (a, b)).reshape(b - a, -1).astype(np.float64)
-            cols.append(x)
-            cnames += [k] if x.shape[1] == 1 else [f"{k}[{j}]" for j in range(x.shape[1])]
-        if cols:
-            signals["observation.state"] = np.concatenate(cols, axis=1)
-            names["observation.state"] = cnames
-        if "action" in lowdim:
-            A = _read(store, "data/action", (a, b)).reshape(b - a, -1).astype(np.float64)
-            signals["action"] = A
-            names["action"] = [f"action[{j}]" for j in range(A.shape[1])]
-        for k in lowdim:
-            if k in state_keys or k == "action":
-                continue
-            x = _read(store, f"data/{k}", (a, b)).reshape(b - a, -1).astype(np.float64)
-            signals[f"observation.{k}"] = x
-            names[f"observation.{k}"] = [k] if x.shape[1] == 1 else [f"{k}[{j}]" for j in range(x.shape[1])]
-        eps.append(Episode(index=i, fps=rate, t=np.arange(b - a) / rate, frame_index=np.arange(b - a),
+        n = int(ends[i] - starts[i])
+        if n <= 0:
+            findings.append(Finding("schema", "schema.too_short", ERROR,
+                                    f"meta/episode_ends gives this episode {n} rows (from {starts[i]} to {ends[i]})", episode=i))
+            continue
+        if ends[i] > total:
+            findings.append(Finding("schema", "schema.length_mismatch", ERROR,
+                                    f"meta/episode_ends says this episode ends at row {ends[i]}, but the data has {total} "
+                                    "rows: the store was cut off", episode=i))
+            continue
+        try:
+            parts = {k: signal(k, i) for k in lowdim}
+        except Exception as e:  # noqa: BLE001  a damaged chunk raises what its codec likes
+            findings.append(Finding("schema", "schema.unreadable_episode", ERROR, f"{e}", episode=i))
+            continue
+        signals = {f"observation.{k}": x for k, x in parts.items() if k != "action" and k not in state_keys}
+        names = {f"observation.{k}": column_names(k, parts[k].shape[1]) for k in parts if f"observation.{k}" in signals}
+        if state_keys:
+            signals["observation.state"] = np.concatenate([parts[k] for k in state_keys], axis=1)
+            names["observation.state"] = [c for k in state_keys for c in column_names(k, parts[k].shape[1])]
+        if "action" in parts:
+            signals["action"] = parts["action"]
+            names["action"] = [f"action[{j}]" for j in range(parts["action"].shape[1])]
+        eps.append(Episode(index=i, fps=rate, t=np.arange(n) / rate, frame_index=np.arange(n),
                            signals=signals, names=names, videos=[]))
     return Dataset(root=root, fmt="zarr", version="replay_buffer", fps=rate, episodes=eps,
                    load_findings=findings, robot_type="umi" if guessed == 59.94 else None)

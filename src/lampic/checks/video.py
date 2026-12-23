@@ -385,7 +385,8 @@ def scene_thresholds(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeat
             if vf.flow_cells is None or len(vf.t) < 3 or _mounted(vf.camera, roles):
                 continue
             rf = _robot_frame(ep.t, vf.t)
-            st = _hold(arm_still(m, pk, th, getattr(ctx, "busy", {}).get(ei))[rf], int(round(0.5 * ep.fps)))
+            cam_fps, _ = _cam_rate(vf, ep.fps)
+            st = _hold(arm_still(m, pk, th, getattr(ctx, "busy", {}).get(ei))[rf], int(round(0.5 * cam_fps)))
             st[0] = False
             if st.sum() >= 10:
                 # the 75th percentile is robust to a hand passing through part of the episode

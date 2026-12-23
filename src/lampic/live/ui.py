@@ -87,7 +87,8 @@ class OperatorUI:
         try:
             raw = self._input(prompt_text).strip().lower()
         except EOFError:
-            return default
+            # nobody is there to answer. Recording a bad take again on its own could go on for ever.
+            return DISCARD if summary.verdict == "fail" else KEEP
         if not raw:
             return default
         if raw in ("k", "keep"):

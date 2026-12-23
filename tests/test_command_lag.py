@@ -22,6 +22,8 @@ def _episode(i, rng, servo=3, late=0, n=400):
 
 
 def _run(eps, fps=50):
+    for e in eps:
+        e.fps = fps
     ds = SimpleNamespace(episodes=eps, fps=fps)
     ctx = SimpleNamespace(scales={"observation.state": [SimpleNamespace(range=2.0)] * len(NAMES)}, fps=fps)
     return check_command_lag(ds, ctx)

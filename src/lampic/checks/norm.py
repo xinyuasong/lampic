@@ -35,7 +35,8 @@ import struct
 import numpy as np
 
 from ..context import Context, parked_sides
-from ..schema import ERROR, INFO, WARN, Dataset, Finding
+from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding
+from .stats import nonfinite_stats
 
 FP16_MAX = 65504.0
 FEATS = ("observation.state", "action")
@@ -76,7 +77,7 @@ def _columns(ds: Dataset, feat: str):
 
 
 def load_openpi_norm_stats(path: str) -> dict[str, dict[str, np.ndarray]]:
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     raw = raw.get("norm_stats", raw)
     out = {}
@@ -190,6 +191,36 @@ def _widest(eps, feat: str, j: int, q01: float, q99: float, width: float) -> boo
     return len(lo) > 1 and abs(min(lo) - q01) < tol and abs(max(hi) - q99) < tol
 
 
+def check_take(ep: Episode, norm_stats: dict | None) -> list[Finding]:
+    """Joints of one episode that spend most of it far outside the range the supplied stats give them. A single take
+    is no sample of a dataset, so check_norm's comparison of the two says little about it. This does. Only readings:
+    training code may turn commands into differences before it takes their stats."""
+    feat = "observation.state"
+    ext, x = (norm_stats or {}).get(feat, {}), ep.signals.get(feat)
+    if x is None:
+        return []
+    out = []
+    for j, name in enumerate(ep.names.get(feat, [])):
+        def stat(k, j=j):
+            return float(ext[k][j]) if k in ext and j < len(ext[k]) else float("nan")
+
+        with np.errstate(all="ignore"):
+            if stat("q99") > stat("q01"):
+                far, says = np.abs(_lerobot(x[:, j], stat("q01"), stat("q99"))) > 2, \
+                    f"q01..q99 = {stat('q01'):.4g}..{stat('q99'):.4g}"
+            elif stat("std") > 0:
+                far, says = np.abs(x[:, j] - stat("mean")) > 3 * stat("std"), \
+                    f"mean {stat('mean'):.4g}, std {stat('std'):.4g}"
+            else:
+                continue          # no stats for it, or it never moved where they were taken
+        if far.mean() > 0.5:
+            out.append(Finding("flat", "flat.norm_stats_stale", WARN,
+                               f"{feat} '{name}': the supplied stats have {says}, and in this take it stays around "
+                               f"{np.nanmedian(x[:, j]):.4g}. A model normalised with them sees it far out of range",
+                               episode=ep.index, joint=name, value=float(np.nanmedian(x[:, j]))))
+    return out
+
+
 def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> list[Finding]:
     out: list[Finding] = []
     averaged: list[tuple[str, str, float, float]] = []
@@ -199,6 +230,7 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
             continue
         X = np.concatenate([e.signals[feat] for e in eps])
         ext = (norm_stats or {}).get(feat, {})
+        out += nonfinite_stats(feat, ext, names, "the supplied stats for")
         parked = {j for cols in parked_sides(ds, feat).values() for j in cols}
         with np.errstate(all="ignore"):
             typical = float(np.nanmedian(np.ptp(np.nanpercentile(X, [1, 99], axis=0), axis=0)))
@@ -232,6 +264,8 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
             # the stats a supplied OpenPI file would use instead
             if "q01" in ext and "q99" in ext and j < len(ext["q01"]):
                 e01, e99 = float(ext["q01"][j]), float(ext["q99"][j])
+                if not (np.isfinite(e01) and np.isfinite(e99)):
+                    continue        # already reported, and nothing can be worked out from it
                 tol = 0.05 * max(q99 - q01, 1e-6 * max(1.0, abs(q99)))
                 if abs(e01 - q01) > tol or abs(e99 - q99) > tol:
                     out.append(Finding("flat", "flat.norm_stats_stale", stale_sev,
@@ -283,6 +317,11 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
                         if y > 10:
                             per.append((float(y), e.index))
                 per.sort(reverse=True)
+                # One wild reading makes OpenPI's histogram so coarse that every frame of every episode blows up.
+                # The episodes that cause it are the ones past the plain percentiles.
+                causes = [e.index for e in eps if np.nanmax(np.abs(_lerobot(e.signals[feat][:, j], q01, q99))) > 10] \
+                    if q99 > q01 else []
+                causes = causes or sorted(i for _, i in per)
                 yall = np.abs(fy(v, f01, f99))
                 share = float(np.mean(yall > 3))
                 sev = ERROR if worst > 100 else WARN
@@ -303,7 +342,7 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
                                    f"(LeRobot) / {worst_pi:.3g} (OpenPI).{fp16} {share * 100:.2f}% of frames land past +-3 ({'LeRobot' if use_lr else 'OpenPI'}), "
                                    f"in {len(per)} episode(s): {epl}. Mean/std normalisation would put them at {z:.3g} sigma"
                                    + (" (a safer choice for this joint)." if z < 50 else "."),
-                                   joint=name, value=worst))
+                                   joint=name, value=worst, episodes=causes))
             elif rng < 0.01 * (mx - mn):
                 out.append(Finding("flat", "flat.quantile_collapse", WARN,
                                    f"{feat} '{name}': q01..q99 covers {rng / (mx - mn) * 100:.2f}% of the joint's range "

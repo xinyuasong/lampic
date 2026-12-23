@@ -15,6 +15,8 @@ import glob
 import json
 import os
 
+from .._paths import EPISODE_MAP_MARK, fill
+
 MCAP_EXT = (".mcap",)
 HDF5_EXT = (".hdf5", ".h5")
 
@@ -37,7 +39,7 @@ def _v2_files(local: str, info: dict, repo_files: set[str], episodes, max_episod
     ids: list[int] = []
     p = os.path.join(local, "meta", "episodes.jsonl")
     if os.path.isfile(p):
-        with open(p) as f:
+        with open(p, encoding="utf-8") as f:
             ids = [int(json.loads(line)["episode_index"]) for line in f if line.strip()]
     if not ids:
         for fp in repo_files:
@@ -47,9 +49,9 @@ def _v2_files(local: str, info: dict, repo_files: set[str], episodes, max_episod
     out = []
     for i in _select(ids, episodes, max_episodes):
         chunk = i // chunks_size
-        out.append(data_tpl.format(episode_chunk=chunk, episode_index=i))
+        out.append(fill(data_tpl, episode_chunk=chunk, episode_index=i))
         for k in video_keys:
-            out.append(video_tpl.format(episode_chunk=chunk, video_key=k, episode_index=i))
+            out.append(fill(video_tpl, episode_chunk=chunk, video_key=k, episode_index=i))
     return out
 
 
@@ -69,16 +71,13 @@ def _v3_files(local: str, info: dict, episodes, max_episodes, video=True) -> lis
     for i in _select(list(rows), episodes, max_episodes):
         for r in rows[i]:  # every candidate row, so stale duplicates can still be compared
             if r.get("data/chunk_index") is not None and r.get("data/file_index") is not None:
-                out.append(data_tpl.format(chunk_index=int(r["data/chunk_index"]),
+                out.append(fill(data_tpl, chunk_index=int(r["data/chunk_index"]),
                                            file_index=int(r["data/file_index"])))
             for k in video_keys:
                 ck, fk = f"videos/{k}/chunk_index", f"videos/{k}/file_index"
                 if r.get(ck) is not None and r.get(fk) is not None:
-                    out.append(video_tpl.format(video_key=k, chunk_index=int(r[ck]), file_index=int(r[fk])))
+                    out.append(fill(video_tpl, video_key=k, chunk_index=int(r[ck]), file_index=int(r[fk])))
     return out
-
-
-EPISODE_MAP_MARK = ".lampic_episode_map.json"
 
 
 def _episode_files_indexed(repo_files: list[str], episodes, max_episodes) -> list[tuple[int, str]]:
@@ -234,7 +233,7 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
     """SUB: a LeRobot dataset kept in a subfolder of the repo (ORG/NAME/SUBFOLDER on the command line).
     HINT: picks among several RLDS datasets in one repo (setup-check passes its --key)."""
     from huggingface_hub import HfApi, hf_hub_download
-    from huggingface_hub.utils import EntryNotFoundError
+    from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 
     sub = sub.strip("/")
     pre = (lambda p: f"{sub}/{p}") if sub else (lambda p: p)  # noqa: E731
@@ -243,6 +242,8 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
     try:
         # LeRobot: never list the whole repo (tens of thousands of files on big datasets)
         hf_hub_download(repo_id, pre("meta/info.json"), repo_type="dataset", revision=revision, local_dir=local)
+    except LocalEntryNotFoundError:
+        raise                  # no network: it says nothing about the files in the repo
     except EntryNotFoundError:
         if sub:
             try:
@@ -261,7 +262,7 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
             if indexed:
                 _fetch(repo_id, [pre(p) for _, p in indexed], local, revision)
                 with open(os.path.join(root, EPISODE_MAP_MARK), "w", encoding="utf-8") as mf:
-                    json.dump({p: i for i, p in indexed}, mf)
+                    json.dump({p: i for i, p in _episode_files_indexed(direct, None, None)}, mf)
                 return root
             raise FileNotFoundError(f"no supported dataset in {repo_id}/{sub}") from None
         repo_files = api.list_repo_files(repo_id, repo_type="dataset", revision=revision)
@@ -286,9 +287,9 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
         _fetch(repo_id, sorted(set(need)), local, revision)
         os.makedirs(local, exist_ok=True)
         with open(os.path.join(local, EPISODE_MAP_MARK), "w", encoding="utf-8") as mf:
-            json.dump({f: i for i, f in indexed}, mf)
+            json.dump({f: i for i, f in _episode_files_indexed(repo_files, None, None)}, mf)
         return local
-    with open(os.path.join(root, "meta", "info.json")) as f:
+    with open(os.path.join(root, "meta", "info.json"), encoding="utf-8") as f:
         info = json.load(f)
     try:  # one small listing of the top folder: catch formats lampic cannot read before downloading
         top = [e.path.rsplit("/", 1)[-1] for e in api.list_repo_tree(repo_id, path_in_repo=sub or None,
@@ -310,7 +311,7 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
             meta.remove(p.path)
             if not have_stats:
                 os.makedirs(os.path.join(root, "meta"), exist_ok=True)
-                with open(os.path.join(root, "meta", SKIPPED_MARK), "w") as f:
+                with open(os.path.join(root, "meta", SKIPPED_MARK), "w", encoding="utf-8") as f:
                     json.dump({"episodes_stats.jsonl": int(p.size)}, f)
     cut = len(sub) + 1 if sub else 0
     if v3:
@@ -326,7 +327,7 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
                       for e in api.list_repo_tree(repo_id, path_in_repo=pre("data"), recursive=True,
                                                   repo_type="dataset", revision=revision)
                       if e.path.endswith(".parquet")]
-            with open(os.path.join(root, "meta", ORPHAN_MARK), "w") as f:
+            with open(os.path.join(root, "meta", ORPHAN_MARK), "w", encoding="utf-8") as f:
                 json.dump({"files": remote}, f)
         except Exception:
             pass
@@ -376,11 +377,26 @@ def _v3_chase_stale(api, repo_id, root, info, episodes, max_episodes, revision, 
             f = int(last.split("file-")[1][:3])
         except (IndexError, ValueError):
             return
-        nxt = [pre(tpl.format(chunk_index=c, file_index=f + 1)), pre(tpl.format(chunk_index=c + 1, file_index=0))]
+        nxt = [pre(fill(tpl, chunk_index=c, file_index=f + 1)), pre(fill(tpl, chunk_index=c + 1, file_index=0))]
         found = [p.path for p in api.get_paths_info(repo_id, nxt, repo_type="dataset", revision=revision)]
         if not found:
             return
         _fetch(repo_id, found[:1], local or root, revision)
+
+
+def _cache_path(local: str, name: str) -> str:
+    """Where a remote object goes in the cache. The name comes from a bucket listing that anyone can fill, and on
+    Windows a base name like `D:x.tfrecord` makes os.path.join drop the cache folder."""
+    import ntpath
+    base = name.rsplit("/", 1)[-1]
+    if (not base or base in (".", "..") or ":" in base or "\\" in base or ntpath.splitdrive(base)[0]
+            or base != base.strip(" .")):
+        raise ValueError(f"refusing a remote file with an unsafe name: {name!r}")
+    dst = os.path.join(local, base)
+    root = os.path.realpath(local)
+    if os.path.commonpath([root, os.path.realpath(dst)]) != root:
+        raise ValueError(f"refusing a remote file that would be written outside the cache: {name!r}")
+    return dst
 
 
 def _http_get(url: str, dst: str | None = None) -> bytes | None:
@@ -416,7 +432,7 @@ def gcs_download(url: str, local: str, episodes, max_episodes) -> str:
     os.makedirs(local, exist_ok=True)
 
     def fetch(name: str) -> str:
-        dst = os.path.join(local, os.path.basename(name))
+        dst = _cache_path(local, name)
         if not os.path.isfile(dst):
             src = f"https://storage.googleapis.com/{bucket}/{urllib.parse.quote(name)}"
             _http_get(src, dst)

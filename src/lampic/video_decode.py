@@ -95,6 +95,10 @@ def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> De
             thumbs.append(rgb)
             gray.append(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (SMALL_W, SMALL_H),
                                    interpolation=cv2.INTER_AREA))
+        # a file that was cut off plays without an error up to the cut, and its header still gives the full length
+        said = s.duration * tb if s.duration and to_ts is None else 0.0
+        if ts and said - ts[-1] > max(1.0, 3 / fps):
+            errors.append(f"the file says it lasts {said:.1f} s, but its pictures end at {ts[-1]:.1f} s: it was cut off")
     except Exception as e:  # corrupt packets
         errors.append(f"decode error after {len(ts)} frames: {e}")
     return Decoded(np.asarray(ts, dtype=np.float64), thumbs, gray, errors)
@@ -198,11 +202,10 @@ def looks_images(ref, fps: float, step_s: float = 0.5):
 
         with h5py.File(ref.path, "r") as f:
             ds = f[ref.dataset_path]
-            ts, lengths = ref.timestamps, ref.compress_len
+            ts = ref.timestamps
             times = (ts[i] if ts is not None and i < len(ts) else i / fps for i in range(len(ds)))
             for i, t in indices(times):
-                size = int(lengths[i]) if lengths is not None and i < len(lengths) else None
-                rgb = decode_hdf5_frame_rgb(ds[i], ds.ndim, size)
+                rgb = decode_hdf5_frame_rgb(ds[i], ds.ndim)
                 if rgb is None:
                     raise ValueError("unreadable sampled HDF5 image")
                 yield t, gray(rgb)
@@ -233,15 +236,14 @@ def decode_frames(frames: list[tuple[float, bytes]]) -> Decoded:
     return Decoded(np.asarray(ts, dtype=np.float64), thumbs, gray, errors)
 
 
-def decode_hdf5_frame_rgb(raw, ndim: int, compress_len: int | None = None) -> np.ndarray | None:
-    """Decode one HDF5 frame entry (compressed bytes or uncompressed HWC/CHW/gray) into RGB uint8."""
+def decode_hdf5_frame_rgb(raw, ndim: int) -> np.ndarray | None:
+    """Decode one HDF5 frame entry (compressed bytes or uncompressed HWC/CHW/gray) into RGB uint8. The zeros
+    that ALOHA files pad their JPEGs with do no harm: a picture says itself where it ends."""
     if ndim == 1 or isinstance(raw, (bytes, bytearray, memoryview)):
         if isinstance(raw, np.ndarray):
             buf = raw.astype(np.uint8, copy=False).tobytes() if raw.dtype != np.uint8 else raw.tobytes()
         else:
             buf = bytes(raw)
-        if compress_len is not None and compress_len > 0:
-            buf = buf[: int(compress_len)]
         if not buf:
             return None
         img = cv2.imdecode(np.frombuffer(buf, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -249,8 +251,6 @@ def decode_hdf5_frame_rgb(raw, ndim: int, compress_len: int | None = None) -> np
 
     arr = np.asarray(raw)
     if ndim == 2 and arr.ndim == 1 and arr.dtype == np.uint8:
-        if compress_len is not None and compress_len > 0:
-            arr = arr[: int(compress_len)]
         if arr.size == 0:
             return None
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -285,7 +285,6 @@ def decode_hdf5(
     dataset_path: str,
     fps: float,
     timestamps: np.ndarray | None = None,
-    compress_len: np.ndarray | None = None,
 ) -> Decoded:
     import h5py
 
@@ -297,8 +296,7 @@ def decode_hdf5(
             n = int(ds.shape[0]) if ds.ndim >= 1 else 0
             ndim = ds.ndim
             for i in range(n):
-                clen = int(compress_len[i]) if compress_len is not None and i < len(compress_len) else None
-                rgb = decode_hdf5_frame_rgb(ds[i], ndim=ndim, compress_len=clen)
+                rgb = decode_hdf5_frame_rgb(ds[i], ndim=ndim)
                 if rgb is None:
                     bad += 1
                     continue
@@ -313,6 +311,29 @@ def decode_hdf5(
     if bad:
         errors.append(f"{bad} images could not be decoded")
     return Decoded(np.asarray(ts, dtype=np.float64), thumbs, gray, errors)
+
+
+def decode(ref, fps: float) -> Decoded:
+    """The frames of one camera of one episode, wherever they are kept."""
+    if ref.kind == "mp4":
+        return decode_mp4(ref.path, ref.from_ts, ref.to_ts, fps)
+    if ref.kind == "hdf5":
+        return decode_hdf5(ref.path, ref.dataset_path, fps, timestamps=ref.timestamps)
+    return decode_frames(ref.frames or [])
+
+
+def picture_size(ref) -> tuple[int, int] | None:
+    """Width and height of a camera's pictures. None: not known without reading more."""
+    try:
+        if ref.kind == "mp4":
+            c = _open(ref.path).streams.video[0].codec_context
+            return (c.width, c.height) if c.width and c.height else None
+        if ref.frames:
+            h, w = cv2.imdecode(np.frombuffer(ref.frames[0][1], dtype=np.uint8), cv2.IMREAD_GRAYSCALE).shape
+            return w, h
+    except Exception:
+        pass
+    return None
 
 
 GRID = 4   # flow is also kept per cell of a GRID x GRID grid, so lag can ignore cells the arm is not in

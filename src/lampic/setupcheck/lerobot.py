@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..net import hub_file
 from .check import SetupResult
 
 _ROLE_WEIGHT = 60.0       # 0.50 wrist-vs-fixed changing-share gap ~= 30 L1 image distance
@@ -44,33 +45,28 @@ def _read_model_json(policy: str, filename: str, revision: str | None = None, re
                 raise FileNotFoundError(f"missing {filename} in policy folder: {policy}")
             return None
         return json.loads(p.read_text(encoding="utf-8"))
-    from huggingface_hub import hf_hub_download
-    from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError, RepositoryNotFoundError
-
     try:
-        local = hf_hub_download(repo_id=policy, filename=filename, repo_type="model", revision=revision)
-        return json.loads(Path(local).read_text(encoding="utf-8"))
-    except EntryNotFoundError:
+        local = hub_file(policy, filename, "model", revision)
+    except FileNotFoundError as ex:
         if required:
-            raise FileNotFoundError(f"policy {policy!r} has no {filename}") from None
+            raise FileNotFoundError(f"cannot read policy {policy!r}: {ex}") from ex
         return None
-    except (RepositoryNotFoundError, HfHubHTTPError) as ex:
+    if local is None:
         if required:
-            raise FileNotFoundError(f"cannot read policy {policy!r}: {ex}") from None
+            raise FileNotFoundError(f"policy {policy!r} has no {filename}")
         return None
+    return json.loads(Path(local).read_text(encoding="utf-8"))
 
 
 def _read_dataset_file(dataset: str, filename: str, revision: str | None = None) -> Path | None:
     if _is_local(dataset):
         p = Path(dataset) / filename
         return p if p.is_file() else None
-    from huggingface_hub import hf_hub_download
-    from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError, RepositoryNotFoundError
-
     try:
-        return Path(hf_hub_download(repo_id=dataset, filename=filename, repo_type="dataset", revision=revision))
-    except (EntryNotFoundError, RepositoryNotFoundError, HfHubHTTPError):
+        local = hub_file(dataset, filename, "dataset", revision)
+    except FileNotFoundError:
         return None
+    return Path(local) if local else None
 
 
 def open_lerobot_policy(policy: str, revision: str | None = None) -> LeRobotPolicy:

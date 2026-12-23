@@ -13,10 +13,44 @@ from ._util import _corr, _runs, _strip, action_is_delta, marked_missing, orient
 from .gripper import gripper_joints
 
 
+def filled_clock(t: np.ndarray, fps: float) -> np.ndarray:
+    """The clock with every NaN or infinite timestamp replaced by one that fits between its neighbours."""
+    ok = np.nonzero(np.isfinite(t))[0]
+    i = np.arange(len(t))
+    if not len(ok):
+        return i / fps
+    a, b = ok[0], ok[-1]
+    out = np.interp(i, ok, t[ok])
+    out[:a] = t[a] - (a - i[:a]) / fps
+    out[b + 1:] = t[b] + (i[b + 1:] - b) / fps
+    return out
+
+
+def with_filled_clocks(ds: Dataset) -> Dataset:
+    """The dataset with NaN and infinite timestamps filled in, so that one of them (check_schema reports it) does
+    not stop the checks and plots that use times."""
+    if all(np.isfinite(e.t).all() for e in ds.episodes):
+        return ds
+    eps = []
+    for e in ds.episodes:
+        if not np.isfinite(e.t).all():
+            t = filled_clock(e.t, e.fps)
+            vids = []
+            for v in e.videos:
+                if v.timestamps is not None and len(v.timestamps) == len(t):
+                    v = dataclasses.replace(v, timestamps=t)
+                if v.frames and not all(np.isfinite(ts) for ts, _ in v.frames):
+                    clock = t if len(v.frames) == len(t) else filled_clock(np.array([ts for ts, _ in v.frames]), e.fps)
+                    v = dataclasses.replace(v, frames=[(float(ts), b) for ts, (_, b) in zip(clock, v.frames, strict=True)])
+                vids.append(v)
+            e = dataclasses.replace(e, t=t, videos=vids)
+        eps.append(e)
+    return dataclasses.replace(ds, episodes=eps)
+
+
 def check_schema(ds: Dataset, ctx: Context) -> list[Finding]:
     out: list[Finding] = []
     for ep in ds.episodes:
-        out.extend(ep.load_findings)
         n = ep.length
         if n == 0:
             out.append(Finding("schema", "schema.empty_episode", ERROR, "episode has no frames", episode=ep.index))
@@ -32,7 +66,15 @@ def check_schema(ds: Dataset, ctx: Context) -> list[Finding]:
                 out.append(Finding("schema", "schema.frame_index", ERROR,
                                    f"frame_index is not 0,1,2,... ({bad} breaks, starts at {int(fi[0])})",
                                    episode=ep.index))
-        t = ep.t
+        t, clock = ep.t, np.isfinite(ep.t)
+        bad = np.nonzero(~clock)[0]
+        if len(bad):
+            a, b = _runs(~clock)[0]
+            out.append(Finding("schema", "schema.timestamp_invalid", ERROR,
+                               f"{len(bad)} of {n} timestamps are NaN or infinite (first at frame {bad[0]}): code that "
+                               f"matches pictures or commands to readings by time fails here",
+                               episode=ep.index, frames=(int(a), int(b)), value=float(len(bad))))
+            t = filled_clock(t, ep.fps)
         if n > 1:
             dt = np.diff(t)
             if np.any(dt <= 0):
@@ -41,12 +83,16 @@ def check_schema(ds: Dataset, ctx: Context) -> list[Finding]:
                                    f"timestamps go backwards or repeat ({int(np.sum(dt <= 0))} times, first at frame {k + 1})",
                                    episode=ep.index, frames=(k, k + 1)))
             period = 1.0 / ep.fps
-            gaps = np.nonzero(dt > 2.0 * period)[0]
+            # between readings whose time is known, so a broken timestamp doesn't split one gap into two small ones
+            known = np.nonzero(clock)[0] if clock.any() else np.arange(n)
+            step, rows = np.diff(t[known]), np.diff(known)
+            gaps = np.nonzero(step - (rows - 1) * period > 2.0 * period)[0]
             if len(gaps):
-                lost = int(np.sum(np.round(dt[gaps] / period) - 1))
+                lost = int(np.sum(np.round(step[gaps] / period) - rows[gaps]))
+                first = int(known[gaps[0]])
                 out.append(Finding("schema", "schema.timestamp_gap", WARN if lost < 5 else ERROR,
-                                   f"{len(gaps)} gaps in the joint stream (~{lost} samples missing; largest {dt.max() * 1000:.0f} ms)",
-                                   episode=ep.index, frames=(int(gaps[0]), int(gaps[0]) + 1), value=float(lost)))
+                                   f"{len(gaps)} gaps in the joint stream (~{lost} samples missing; largest {step.max() * 1000:.0f} ms)",
+                                   episode=ep.index, frames=(first, first + int(rows[gaps[0]])), value=float(lost)))
             if ds.fmt == "lerobot":
                 drift = np.abs(t - (t[0] + np.arange(n) / ds.fps))
                 if drift.max() > 1.5 / ds.fps:
@@ -54,9 +100,29 @@ def check_schema(ds: Dataset, ctx: Context) -> list[Finding]:
                     out.append(Finding("schema", "schema.timestamp_drift", WARN,
                                        f"timestamps drift from frame_index/fps by up to {drift.max() * 1000:.0f} ms (first > 1.5 frames at frame {k})",
                                        episode=ep.index, frames=(k, k), value=float(drift.max() * 1000)))
+    out.extend(_mixed_fps(ds))
     out.extend(_key_swaps(ds))
     out.extend(_named_quaternions(ds))
     return out
+
+
+def _mixed_fps(ds: Dataset) -> list[Finding]:
+    """Episodes recorded at clearly different rates. Rates measured from timestamps differ by a percent or two."""
+    if ds.fmt == "webdataset":      # every phone has its own rate, and nothing is lined up row by row
+        return []
+    groups: list[list[float]] = []
+    for fps in sorted(e.fps for e in ds.episodes):
+        if groups and fps <= 1.1 * groups[-1][0]:
+            groups[-1].append(fps)
+        else:
+            groups.append([fps])
+    if len(groups) < 2:
+        return []
+    said = ", ".join(f"{len(g)} at {np.median(g):.3g}" for g in sorted(groups, key=len, reverse=True)[:4])
+    return [Finding("schema", "schema.mixed_fps", WARN,
+                    f"episodes were recorded at different frame rates ({said} fps). A policy that predicts a fixed number "
+                    f"of steps then sees the same move at different speeds: bring them to one rate before training",
+                    value=float(len(groups)))]
 
 
 _QUAT_PART = re.compile(r"(?:^|[^a-z])(?:q|quat|quaternion|orient|orientation|rot|r)[_.]?([xyzw])$")
@@ -186,33 +252,31 @@ def _key_swaps(ds: Dataset) -> list[Finding]:
 
 def check_nan_inf(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
-    const_inf: dict[tuple[str, str], int] = {}
+    # a channel that is +-Inf in every frame of every episode is a bound ("no limit"), not a reading
+    limits: dict[str, np.ndarray] = {}
     for ep in ds.episodes:
         for feat, x in ep.signals.items():
-            bad = ~np.isfinite(x)
-            if bad.any() and len(x) > 1:
-                # a channel that is the same +-Inf in every frame is a bound ("no limit"), not a reading
-                ci = [c for c in np.nonzero(bad.all(axis=0))[0] if np.isinf(x[:, c]).all() and len(set(x[:, c])) == 1]
-                for c in ci:
-                    k = (feat, ep.names[feat][c])
-                    const_inf[k] = const_inf.get(k, 0) + 1
-                bad[:, ci] = False
+            limits[feat] = np.isinf(x).all(axis=0) & limits.get(feat, True)
+    for ep in ds.episodes:
+        for feat, x in ep.signals.items():
+            bad = ~np.isfinite(x) & ~limits[feat]
             if bad.any():
                 rows = np.nonzero(bad.any(axis=1))[0]
                 cols = np.nonzero(bad.any(axis=0))[0]
                 names = [ep.names[feat][c] for c in cols[:4]]
                 kinds = []
-                if np.isnan(x).any():
+                if np.isnan(x[bad]).any():
                     kinds.append("NaN")
-                if np.isinf(x).any():
+                if np.isinf(x[bad]).any():
                     kinds.append("Inf")
                 out.append(Finding("integrity", "integrity.nan_inf", ERROR,
                                    f"{'/'.join(kinds)} in {feat} ({int(bad.sum())} values over {len(rows)} frames; joints {', '.join(names)})",
                                    episode=ep.index, frames=(int(rows[0]), int(rows[-1])), joint=names[0],
                                    value=float(bad.sum())))
-    if const_inf:
-        names = sorted({n for _, n in const_inf})
-        feats = sorted({f for f, _ in const_inf})
+    feats = sorted(f for f, cols in limits.items() if cols.any())
+    if feats:
+        first = {f: next(e.names[f] for e in ds.episodes if f in e.signals) for f in feats}
+        names = sorted({first[f][c] for f in feats for c in np.nonzero(limits[f])[0]})
         out.append(Finding("integrity", "integrity.constant_inf", WARN,
                            f"{len(names)} channels of {', '.join(feats)} are +-Inf in every frame "
                            f"({', '.join(names[:4])}{', ...' if len(names) > 4 else ''}): a bound or 'no limit' setting "
@@ -227,6 +291,10 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
     mats = [e.state for e in ds.episodes if e.state is not None and len(e.state)]
     D = max((m.shape[1] for m in mats), default=0)
     marked = marked_missing(ds, "observation.state")[0]   # zeros for a hand the dataset says it did not find
+    # does a command say where its joint should be? Not when it is a speed or a step, or drives something else
+    first = next((e for e in ds.episodes if e.state is not None and e.action is not None), None)
+    follows = first is not None and not action_is_delta(ds) and paired_spaces(first.names["observation.state"],
+                                                                              first.names["action"])
     ext = [(min(float(np.nanmin(m[:, j])) for m in mats if m.shape[1] > j),
             max(float(np.nanmax(m[:, j])) for m in mats if m.shape[1] > j)) for j in range(D)]
     for ep in ds.episodes:
@@ -238,7 +306,7 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
         min_run = max(10, int(round(1.0 * ep.fps)))
         # the command for state joint j: same column when the two match, else the action with the same name
         # (RoboCOIN Kuavo: 52 state channels, 40 actions, hand joints named alike in both)
-        if A is not None and A.shape[1] == S.shape[1]:
+        if A is not None and A.shape[1] == S.shape[1] and follows:
             cmd_col = {j: j for j in range(S.shape[1])}
         else:
             an = ep.names.get("action") or []
@@ -288,7 +356,7 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                     continue
                 # a gripper holding an object reads the same value while its command keeps
                 # squeezing: that is a grasp, not a dead encoder
-                if A is not None and A.shape[1] == S.shape[1] and not is_gripper(sn[j]) and j not in grip:
+                if follows and A is not None and A.shape[1] == S.shape[1] and not is_gripper(sn[j]) and j not in grip:
                     cmd = A[a: b + 1, j]
                     # only count time AFTER the command has clearly left the frozen value,
                     # so normal servo start-up delay is not called a frozen encoder
@@ -329,15 +397,23 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
 def check_duplicate_episodes(ds: Dataset, ctx: Context) -> list[Finding]:
     """Two episodes with the same joint trajectory (also when one starts a few frames later): the
     same recording saved twice, which weights it double in training and leaks across splits."""
-    out: list[Finding] = []
-    eps = []
+    # only episodes that hold the same signals can be compared: a command is not a measurement
+    alike: dict[tuple, list[tuple[int, np.ndarray]]] = {}
     for e in ds.episodes:
-        parts = [x for x in (e.state, e.action) if x is not None and x.ndim == 2]
-        if len(parts) == 2 and len(parts[0]) != len(parts[1]):
+        parts = [(k, e.signals[k]) for k in ("observation.state", "action") if getattr(e.signals.get(k), "ndim", 0) == 2]
+        if len(parts) == 2 and len(parts[0][1]) != len(parts[1][1]):
             parts = parts[:1]
-        X = np.concatenate(parts, axis=1) if parts else None   # a copy repeats both what the arm did and was told
-        if X is not None and len(X) >= 20 and np.isfinite(X).all():
-            eps.append((e.index, X))
+        if not parts:
+            continue
+        X = np.concatenate([x for _, x in parts], axis=1)   # a copy repeats both what the arm did and was told
+        if len(X) >= 20 and np.isfinite(X).all():
+            alike.setdefault(tuple((k, *e.names[k]) for k, _ in parts), []).append((e.index, X))
+    out = [f for eps in alike.values() for f in _duplicates(eps)]
+    return sorted(out, key=lambda f: f.episode)
+
+
+def _duplicates(eps: list[tuple[int, np.ndarray]]) -> list[Finding]:
+    out: list[Finding] = []
     if len(eps) < 2:
         return out
     allx = np.concatenate([x for _, x in eps])

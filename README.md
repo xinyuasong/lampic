@@ -49,7 +49,8 @@ lampic audit lerobot/svla_so101_pickplace ./batch_0412 --out batch/   # several 
 lampic export ./my_dataset --out clean_v3/                    # write only the clean episodes as LeRobot v3.0
 ```
 
-Exit codes: `0` gate passed, `1` gate failed, `2` input could not be read or nothing was checked
+Exit codes: `0` gate passed, `1` gate failed (an episode to keep out, or a check that could not run),
+`2` input could not be read or nothing was checked
 (for example an `--episodes` range that matches no episode).
 
 With several sources, each dataset gets its own folder under `--out`, and `summary.html` /
@@ -76,8 +77,9 @@ with the label. Faults that change what a signal means (a flipped gripper or com
 cameras) are marked `"meaning": true` and listed first. `summary.hours` gives total, usable and held-back hours.
 
 `export` never writes into the source dataset or a folder inside it, and refuses a folder that
-already has files unless you pass `--overwrite`. Each episode's video is cut or padded to its
-number of data rows, so a camera that lost a few frames cannot borrow the next episode's pictures.
+already has files unless you pass `--overwrite`. That replaces an earlier export or another dataset, once
+the new one is complete, and nothing else. Each data row gets the picture nearest to its
+time, so a camera that lost a few frames cannot borrow the next episode's pictures.
 
 Speed: with a Hugging Face id, `--episodes` / `--max-episodes` download only those episodes' files,
 and `--no-video` never downloads videos. A dataset kept in a subfolder of a bigger repo is named
@@ -108,32 +110,18 @@ loaded 20 episodes (lerobot v3.0, 20 fps) in 3.4 s
 GRIPPER FLIPPED: the model learns it backwards and the robot opens when the demonstrator closed
 
 fix:
-  prismatic/vla/datasets/rlds/oxe/transforms.py:830: the model would learn the gripper backwards (closing taught as 1; OpenVLA's convention is 0 = close). The recording is fine: the transform's own note ('# gripper action is in -1 (open)...1 (close) --> clip to 0...1, flip --> +1 = open, 0 = close') expects the other convention. Train it under a key whose transform passes this gripper through instead of flipping it
+  prismatic/vla/datasets/rlds/oxe/transforms.py:830: the model would learn the gripper backwards (closing taught as 1; OpenVLA's convention is 0 = close). The recording is fine: the transform's own note ('# gripper action is in -1 (open)...1 (close) --> clip to 0...1, flip --> +1 = open, 0 = close') expects the other convention. For this recording, line 830 becomes: `gripper_action = tf.clip_by_value(gripper_action, 0, 1)`. libero_dataset_transform serves other keys too, so if you also train on recordings in the note's convention, make the change in a copy of it registered under a new key
   end to end the robot opens when the demonstrator closed: fix the train transform above
 
 how lampic got there:
   setup      OpenVLA, dataset key 'libero_10_no_noops': prismatic/vla/datasets/rlds/oxe/transforms.py:921 -> libero_dataset_transform (line 827)
-  recording  the gripper command 'gripper_0' closes at 0 and opens at 1 (read from 15 grasps where the fingers stop on the object)
+  recording  the gripper command 'gripper_0' (dim 9) closes at 0 and opens at 1 (read from 15 grasps where the fingers stop on the object)
   train      line 830: gripper_action = invert_gripper_actions(tf.clip_by_value(gripper_action, 0, 1))
              -> the model is taught 1 while the demonstrator closes, 0 while open
   model      pretrained OpenVLA uses 0 = close, 1 = open (openvla prismatic/vla/datasets/rlds/utils/data_utils.py rel2abs_gripper_actions: '0 = closed; 1 = open')
   deploy     experiments/robot/libero/run_libero_eval.py:220 action = normalize_gripper_action(action, binarize=True); experiments/robot/libero/run_libero_eval.py:225 action = invert_gripper_action(action)
              -> when the demonstrator closed, the robot is sent -1; when open, 1. The libero env closes at 1 (openvla experiments/robot/robot_utils.py invert_gripper_action: '-1 = open, +1 = close')
   frames     the robot gets the demonstrator's open/close on 0% (token head) of 5,444 frames where the demonstrator's gripper is clearly open or closed
-```
-setup      OpenVLA, dataset key 'libero_10_no_noops': prismatic/vla/datasets/rlds/oxe/transforms.py:921 -> libero_dataset_transform (line 827)
-recording  the gripper command 'gripper_0' closes at 0 and opens at 1 (read from 15 grasps where the fingers stop on the object)
-train      line 830: gripper_action = invert_gripper_actions(tf.clip_by_value(gripper_action, 0, 1))
-           -> the model is taught 1 while the demonstrator closes, 0 while open
-model      pretrained OpenVLA uses 0 = close, 1 = open (openvla prismatic/vla/datasets/rlds/utils/data_utils.py rel2abs_gripper_actions: '0 = closed; 1 = open')
-deploy     experiments/robot/libero/run_libero_eval.py:220 action = normalize_gripper_action(action, binarize=True); experiments/robot/libero/run_libero_eval.py:225 action = invert_gripper_action(action)
-           -> when the demonstrator closed, the robot is sent -1; when open, 1. The libero env closes at 1 (openvla experiments/robot/robot_utils.py invert_gripper_action: '-1 = open, +1 = close')
-frames     the robot gets the demonstrator's open/close on 0% (token head) of 5,444 frames where the demonstrator's gripper is clearly open or closed
-verdict    GRIPPER FLIPPED: the model learns it backwards and the robot opens when the demonstrator closed
-
-fix:
-  prismatic/vla/datasets/rlds/oxe/transforms.py:830: the model would learn the gripper backwards (closing taught as 1; OpenVLA's convention is 0 = close). The recording is fine: the transform's own note ('# gripper action is in -1 (open)...1 (close) --> clip to 0...1, flip --> +1 = open, 0 = close') expects the other convention. Train it under a key whose transform passes this gripper through instead of flipping it
-  end to end the robot opens when the demonstrator closed: fix the train transform above
 ```
 
 The same command on `physical-intelligence/libero` (the same LIBERO demonstrations, recorded with
@@ -160,9 +148,9 @@ stop on the object while the command keeps squeezing.
 - On OpenVLA-OFT, a gripper that reaches the L1 head outside 0..1 gets "OK, 1 warning" when the eval
   code's open/close threshold sits far from the middle of what the model was taught. `--strict` turns
   warnings into exit 1.
-- It replays only plain array code (clip, concat, where, sign, arithmetic and the OpenVLA gripper
-  helpers). Anything else, for example `tf.py_function`, stops with "could not replay" and exit
-  code 2 rather than guessing.
+- It replays only plain array code (clip, concat, where, sign, arithmetic and helper functions made of
+  those), and never imports or runs your repository. Anything else, for example `tf.py_function`, stops
+  with "could not replay", the file and line, and exit code 2 rather than guessing.
 
 ### LeRobot policies: task text and cameras
 
@@ -203,8 +191,8 @@ lampic setup-check lerobot/LIBERO_10-Cosmos3
 ```
 
 OpenPI: it reads your `TrainConfig` from `src/openpi/training/config.py` without importing JAX,
-replays the policy's `Inputs`/`Outputs` and `DeltaActions` on the recording, and for LIBERO checks
-that `examples/libero/main.py` sends the action to the simulator unchanged. With `--norm-stats` it
+replays the policy's `Inputs`/`Outputs` and `DeltaActions` on the recording, and for LIBERO also what
+`examples/libero/main.py` does to the action before the simulator gets it. With `--norm-stats` it
 compares the stats against the actions after those transforms, the way OpenPI computes them.
 GR00T: it replays the LIBERO eval wrapper's gripper lines (deploy side). The training side needs
 torch and is reported as not checked.
@@ -244,13 +232,15 @@ JSON file saying what that run used:
 lampic diff-runs good.json bad.json --out diff-report/
 ```
 
-It reads both setups (checkpoint and its revision, which camera feeds which input, the task text,
-the pre/post-processing steps, normalization stats, the training dataset; for `"stack": "openvla"`,
-`repo`/`key`/`env` and the replayed transform) and writes `diff-report/report.html`: one file with
+It reads both setups (the checkpoint and its weights, which camera feeds which input, the task text,
+the pre/post-processing steps, normalization stats, the training dataset, and everything else in
+`train_config.json` and `config.json`; for `"stack": "openvla"`, `repo`/`key`/`env` and the replayed
+transform) and writes `diff-report/report.html`: one file with
 no outside links, so you can send it to someone. Every setting that differs comes first, with
 the camera frames of both runs side by side and a one-change rerun to try. Settings it could not
 read are listed as not compared. It never calls a difference the cause: rerun with that one
-setting changed back to confirm. Exit codes: `0` nothing differs, `1` something differs, `2` could not compare.
+setting changed back to confirm. Exit codes: `0` nothing differs, `1` something differs, `2` could
+not compare, or nothing differs but half or more of the settings could not be compared.
 
 ## Every check, in plain words
 
@@ -344,12 +334,14 @@ model trains on it, and the finding gives the formula.
 
 - Lag is an estimate. With a good motion match (r >= 0.6) it is usually within about one frame.
   The match r is printed with every value, and a lag error needs at least 8 well-matched episodes.
+- HDF5: the frame rate is read from the file's clock or its `fps`. When it has neither, Lampic assumes 30 Hz
+  (20 for robomimic files) and says so: pass `--fps`.
 - Gripper joints are found by name. Unnamed motors (for example raw ALOHA) need `--gripper 6`.
 - MCAP: JSON and ROS 2 (CDR) encodings. Protobuf schemas are not supported yet.
 - RLDS: images are decoded from the episode records; the rate is not stored in RLDS, so it is
   guessed for known datasets (DROID 15 Hz, Bridge 5 Hz, ...) and otherwise needs `--fps`.
-- Zarr: zarr format 2 only; camera arrays are not decoded yet (video checks are skipped). Only plain
-  compressors are decoded (blosc, zstd, lz4, zlib, gzip, bz2, lzma and numeric filters); a store that
+- Zarr: zarr format 2 only, on Python 3.11 or newer; camera arrays are not decoded yet (video checks
+  are skipped). Only plain compressors are decoded (blosc, zstd, lz4, zlib, gzip, bz2, lzma and numeric filters); a store that
   names a codec such as `pickle`, which can run code from the file, is refused.
 - WebDataset: plain `.tar` shards with one video per sample; image and text collections are refused. Exact
   copies of a video file are found, a re-encoded copy is not. The camera-to-gyroscope check needs the time of
@@ -409,7 +401,8 @@ optionally rings the terminal bell (`--beep`), and prompts `keep / re-record / d
   throws the take away and records that episode again. It is never written to the dataset.
 - **discard**: the take is saved (nothing is deleted during a shift), listed in the shift report,
   and the report prints the `lerobot-edit-dataset --operation.type delete_episodes ...` command
-  that removes all discarded episodes.
+  that writes a copy without the discarded episodes to a new folder beside the dataset. The dataset
+  itself is not changed.
 
 When the shift ends, it writes `shift_report.html` and `shift_report.json` with takes recorded,
 kept, re-recorded and discarded, ranked failure causes, and usable minutes vs total minutes.
