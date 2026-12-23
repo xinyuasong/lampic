@@ -25,6 +25,7 @@ class Finding:
     camera: str | None = None
     value: float | None = None
     thumbs: list[tuple[int, bytes]] = field(default_factory=list)  # (frame, jpeg) evidence
+    episodes: list[int] | None = None       # the episodes a dataset-level finding comes from, where that is known
 
     def to_json(self) -> dict[str, Any]:
         d = {
@@ -33,7 +34,7 @@ class Finding:
             "severity": self.severity,
             "message": self.message,
         }
-        for k in ("episode", "joint", "camera", "value"):
+        for k in ("episode", "episodes", "joint", "camera", "value"):
             v = getattr(self, k)
             if v is not None:
                 d[k] = v
@@ -53,7 +54,6 @@ class VideoRef:
     to_ts: float | None = None
     frames: list[tuple[float, bytes]] | None = None  # (t seconds on episode clock, encoded image)
     dataset_path: str | None = None                  # HDF5 dataset path inside `path`
-    compress_len: np.ndarray | None = None           # optional per-frame byte lengths for padded ALOHA JPEGs
     timestamps: np.ndarray | None = None             # optional per-frame timestamps (seconds on episode clock)
 
 
@@ -73,6 +73,14 @@ class Episode:
     seconds: float = 0.0                                        # how long the video lasts
     turn: tuple[np.ndarray, np.ndarray] | None = None           # (seconds on the video clock, turn rate in rad/s)
     fingerprint: str | None = None                              # equal for two copies of one video file
+    tasks: list[str] = field(default_factory=list)              # what the robot was told to do, in order of use
+    task_row: np.ndarray | None = None                          # per row, which of `tasks` (None: the first, always)
+
+    def __post_init__(self):
+        for key, x in self.signals.items():     # every channel has a name, so a finding can always say which one it is
+            names = self.names.get(key) or []
+            if getattr(x, "ndim", 0) == 2 and len(names) < x.shape[1]:
+                self.names = {**self.names, key: [*names, *(f"{key}[{j}]" for j in range(len(names), x.shape[1]))]}
 
     @property
     def length(self) -> int:
@@ -85,6 +93,13 @@ class Episode:
     @property
     def action(self) -> np.ndarray | None:
         return self.signals.get("action")
+
+
+def tasks_per_row(texts: list[str]) -> tuple[list[str], np.ndarray | None]:
+    """Episode.tasks and Episode.task_row from one task text per row."""
+    number: dict[str, int] = {}
+    row = [number.setdefault(t, len(number)) for t in texts]
+    return list(number), np.array(row) if len(number) > 1 else None
 
 
 @dataclass

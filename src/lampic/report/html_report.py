@@ -8,6 +8,7 @@ import math
 
 import numpy as np
 
+from ..checks.integrity import filled_clock
 from ..engine import CHECKS, AuditResult
 from ..schema import ERROR, Finding
 
@@ -182,35 +183,43 @@ def _lag_chart(result: AuditResult) -> str:
 
 
 
-_HOLD_HEADINGS = {
-    "idle.never_moved": "Robot never moved",
-    "idle.dead_episode": "Robot never moved",
-    "idle.mostly_still": "Mostly waiting",
-    "video.scene_change": "Something moved while robot was still",
-    "video.missing_frames": "Frames lost while recording",
-    "video.torn_frames": "Torn camera frames",
-    "video.black": "Broken or frozen camera video",
-    "video.frozen": "Broken or frozen camera video",
-    "video.corrupt": "Broken or frozen camera video",
-    "video.decode_error": "Broken or frozen camera video",
-    "video.eof": "Broken or frozen camera video",
-    "spikes.glitch": "Glitches and dropouts",
-    "spikes.zero_dropout": "Glitches and dropouts",
-    "spikes.zero_frame": "Glitches and dropouts",
-    "sign.inverted": "Inverted joint or gripper sign",
-    "sign.command_lag": "Commands recorded late",
-    "gripper.polarity_flip": "Inverted joint or gripper sign",
-    "gripper.scale_mixed": "Mixed gripper scale",
-    "integrity.arm_stopped_updating": "One arm's joints stopped updating while its camera shows it moving",
-    "integrity.arm_frozen": "One arm's joints stopped updating",
-    "integrity.nan": "Data integrity error",
-    "integrity.inf": "Data integrity error",
-    "integrity.duplicate_t": "Data integrity error",
-    "integrity.non_monotonic_t": "Data integrity error",
+# heading of a group of held episodes -> the findings that belong under it. A finding that isn't here goes under the
+# name of its check, which says enough for a late camera.
+_HEADINGS = {
+    "Robot never moved": ("idle.dead_episode",),
+    "Mostly waiting": ("idle.mostly_still",),
+    "Something moved while robot was still": ("video.scene_change",),
+    "Frames lost while recording": ("video.missing_frames", "video.dropped_frames"),
+    "Torn camera frames": ("video.torn_frames",),
+    "Broken or frozen camera video": ("video.black", "video.frozen", "video.decode_error", "video.no_frames",
+                                      "video.timestamps_constant"),
+    "Video doesn't match the episode": ("schema.video_overlap", "schema.video_span", "schema.missing_video_meta"),
+    "Cameras swapped or misnamed": ("schema.camera_swap", "schema.camera_role_swap"),
+    "Glitches and dropouts": ("spikes.glitch", "spikes.zero_dropout", "spikes.zero_frame"),
+    "Missing or infinite values": ("integrity.nan_inf",),
+    "Sensor stuck or dropped out": ("integrity.frozen_encoder", "integrity.stuck_zero"),
+    "Sensor log empty or unreadable": ("integrity.sensor_empty", "integrity.sensor_unreadable"),
+    "One arm's joints stopped updating while its camera shows it moving": ("integrity.arm_stopped_updating",),
+    "One arm's joints stopped updating": ("integrity.arm_frozen",),
+    "Copies of another episode": ("integrity.duplicate_episode",),
+    "Inverted joint or gripper sign": ("sign.inverted", "gripper.polarity_flip"),
+    "Commands recorded late": ("sign.command_lag",),
+    "Mixed gripper scale": ("gripper.scale_mixed",),
+    "Gripper needs a transform for this model": ("gripper.convention_mismatch",),
+    "Joints swapped": ("schema.key_swap",),
+    "Broken timestamps": ("schema.timestamp_invalid", "schema.timestamp_order", "schema.bad_fps"),
+    "Missing or unreadable files": ("schema.missing_file", "schema.unreadable_file", "schema.unreadable_episode",
+                                    "schema.shard_cut_off", "schema.bad_path"),
+    "No commands or joint readings": ("schema.missing_signal",),
+    "Empty or very short": ("schema.no_rows", "schema.empty_episode", "schema.too_short", "schema.no_such_episode"),
+    "Columns missing or of another shape": ("schema.missing_column", "schema.bad_column", "schema.shape_mismatch"),
+    "Episode list doesn't match the data": ("schema.length_mismatch", "schema.index_range", "schema.frame_index",
+                                            "schema.episode_count", "schema.duplicate_episode_meta"),
+    "Activity labels that don't match the recording": ("schema.labels_stop_early", "schema.labels_past_end",
+                                                       "schema.labels_order"),
+    "Normalisation stats missing or broken": ("flat.missing_stats", "flat.nonfinite_stats"),
 }
-
-for _code in ("schema.labels_stop_early", "schema.labels_past_end", "schema.labels_order"):
-    _HOLD_HEADINGS[_code] = "Activity labels that don't match the recording"
+_HOLD_HEADINGS = {code: heading for heading, codes in _HEADINGS.items() for code in codes}
 
 _CHECK_LABELS = dict(CHECKS)
 
@@ -292,7 +301,8 @@ def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str,
         body.append('<div class="thumbs">' + "".join(th[:12]) + "</div>")
     # joint plots for the joints named in findings (or all joints if the finding is episode-wide)
     joints = {f.joint for f in fs if f.joint}
-    t = ep.t - ep.t[0] if ep.length else ep.t
+    clock = filled_clock(ep.t, ep.fps)
+    t = clock - clock[0] if ep.length else clock
     shade = []
     for f in fs:
         if f.frames is not None and ep.length:

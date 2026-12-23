@@ -16,6 +16,9 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
         for f, n in ep.names.items():
             names0.setdefault(f, n)
     dead = {(feat, j) for feat, scales in ctx.scales.items() for j, sc in enumerate(scales) if sc.hi - sc.lo <= 1e-9}
+    for feat, st in ds.stats.items():
+        if feat == "action" or feat.startswith(("action.", "observation.")):
+            out += nonfinite_stats(feat, st, names0.get(feat, []), "stats.json")
     # stats.json: degenerate normalisation ranges (a joint that is constant in the data is reported once, below)
     for feat, st in ds.stats.items():
         if feat not in names0 or not model_input(ds, feat):
@@ -92,6 +95,24 @@ def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
     return out
 
 
+def nonfinite_stats(feat: str, st: dict, names: list[str], where: str) -> list[Finding]:
+    """Stats that are NaN or infinite, one finding per channel. Comparisons with NaN are always false, so the checks
+    on their size would let them through."""
+    bad: dict[int, list[str]] = {}
+    for key in ("mean", "std", "min", "max", "q01", "q99"):
+        try:
+            x = np.asarray(st.get(key, []), dtype=float).reshape(-1)
+        except (TypeError, ValueError):
+            continue
+        for j in np.nonzero(~np.isfinite(x))[0]:
+            bad.setdefault(int(j), []).append(key)
+    channel = {j: names[j] if j < len(names) else f"{feat}[{j}]" for j in bad}
+    return [Finding("flat", "flat.nonfinite_stats", ERROR,
+                    f"{where} {feat} '{channel[j]}' has a {', '.join(keys)} that is NaN or infinite: normalising with it "
+                    f"turns this channel into NaN or 0 on every frame. Recompute the stats", joint=channel[j])
+            for j, keys in bad.items()]
+
+
 RL_BOOKKEEPING = {"discrete_penalty", "reward", "done", "success", "is_terminal", "is_first", "is_last"}
 
 
@@ -111,7 +132,7 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
             m = np.maximum(m, ma)
         # smooth over ~0.2 s so a single quiet frame mid-motion is not idle
         k = max(1, int(round(0.2 * ep.fps)))
-        ms = np.convolve(m, np.ones(k) / k, mode="same")
+        ms = np.convolve(m, np.ones(k) / k)[(k - 1) // 2:][:len(m)]
         idle = (ms < deadband) & ~ctx.unseen(ep)   # nothing found in view is not "standing still"
         base = getattr(ctx, "base", {}).get(ep.index)
         if base is not None and len(base) == len(idle):
@@ -121,6 +142,12 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
         n_idle += int(idle.sum())
         n_all += len(idle)
         moving_s = float((~idle).sum()) / ep.fps
+        slow = ctx.busy.get(ep.index)
+        if frac_idle > 0.9 and moving_s < 2.0 and slow is not None and float(np.mean(slow)) > 0.5:
+            out.append(Finding("idle", "idle.slow", WARN,
+                               "robot moves here, but many times slower than in the rest of the dataset: a policy trained "
+                               "on both learns two speeds for one move", episode=ep.index, value=float(np.mean(slow))))
+            continue
         if frac_idle > 0.9 and moving_s < 2.0:
             out.append(Finding("idle", "idle.dead_episode", ERROR,
                                f"robot is still for {100 * frac_idle:.0f}% of the episode: nothing was demonstrated",

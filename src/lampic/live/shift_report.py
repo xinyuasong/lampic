@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import html
-import json
 
+from .. import _json
 from .supervisor import LiveSupervisor
 
 CSS = """
@@ -51,9 +51,12 @@ def render_shift_html(stats: dict) -> str:
     discard_html = ""
     if stats.get("delete_discarded_command"):
         ids = ", ".join(str(i) for i in stats.get("discarded_dataset_episodes", []))
+        folder = stats["delete_discarded_in"]
+        where = f"open a terminal in {_e(folder)} and run" if folder else "run"
         discard_html = (
             "<h2>Discarded Episodes</h2>"
-            f"<p>Saved to the dataset but marked discard: episode {_e(ids)}. They stay on disk until you delete them:</p>"
+            f"<p>Saved to the dataset but marked discard: episode {_e(ids)}. They are still in the dataset. For a copy without "
+            f"them in {_e(stats['delete_discarded_to'])}, {where}:</p>"
             f"<pre class='mono' style='white-space:pre-wrap;background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:10px'>"
             f"{_e(stats['delete_discarded_command'])}</pre>"
         )
@@ -86,6 +89,5 @@ def write_shift_report(supervisor: LiveSupervisor, html_path: str, json_path: st
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(render_shift_html(stats))
     if json_path:
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(stats, f, indent=2)
+        _json.write(stats, json_path)
     return stats

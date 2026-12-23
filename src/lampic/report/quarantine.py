@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 from collections import Counter
 from dataclasses import asdict
 
-from .. import __version__, cost
+import numpy as np
+
+from .. import __version__, _json, cost
 from ..checks._util import paired_spaces
 from ..engine import CHECKS, AuditResult
 from ..schema import ERROR, WARN
@@ -117,9 +120,19 @@ def build(result: AuditResult, source: str, fail_on: str = ERROR, target: str | 
         "dataset_findings": [_finding_doc(f) for f in sorted((f for f in result.findings if f.episode is None),
                                                                key=lambda f: cost.order_key(f.code))],
         "camera_lag": lag,
+        "episode_fingerprints": {str(e.index): fingerprint(e) for e in ds.episodes},
         "thresholds": asdict(result.thresholds),
         "target": _target_doc(target),
     }
+
+
+def fingerprint(ep) -> str:
+    """Changes when a reading of the episode changes. Export uses it to notice verdicts that are out of date."""
+    h = hashlib.sha1()
+    for k in sorted(ep.signals):
+        h.update(k.encode())
+        h.update(np.ascontiguousarray(ep.signals[k]).tobytes())
+    return h.hexdigest()[:16]
 
 
 def _target_doc(target: str | None) -> dict | None:
@@ -135,21 +148,35 @@ def _target_doc(target: str | None) -> dict | None:
 
 def write(result: AuditResult, path: str, source: str, fail_on: str = ERROR, target: str | None = None) -> dict:
     doc = build(result, source, fail_on, target)
-    with open(path, "w") as f:
-        json.dump(doc, f, indent=2)
+    _json.write(doc, path)
     return doc
+
+
+def without_camera_check(doc: dict) -> list[int]:
+    """Episodes in DOC whose video nobody looked at, in an audit that checked the video of others. (An audit without
+    any video check says so in its list of checks.)"""
+    if not (doc["summary"].get("checks", {}).get("video") or {}).get("ran"):
+        return []
+    return sorted(int(i) for i, missing in (doc.get("not_checked") or {}).items() if "video" in missing)
 
 
 def load_clean_episodes(path: str, exclude_warn: bool = False) -> tuple[list[int], list[int]]:
     """Read a quarantine.json file and return (keep_episode_ids, drop_episode_ids)."""
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         doc = json.load(f)
-    clean = [int(i) for i in doc.get("clean_episodes", [])]
-    quarantined = [int(i) for i in doc.get("quarantine_episodes", [])]
-    warned = [int(i) for i in doc.get("warn_episodes", [])]
-    if exclude_warn:
-        warn_set = set(warned)
-        keep = [i for i in clean if i not in warn_set]
-        drop = sorted(set(quarantined) | warn_set)
-        return keep, drop
-    return clean, sorted(set(quarantined))
+    drop = set(doc.get("quarantine_episodes", [])) | set(doc.get("warn_episodes", []) if exclude_warn else [])
+    return [int(i) for i in doc.get("clean_episodes", []) if i not in drop], sorted(int(i) for i in drop)
+
+
+def check_same_dataset(path: str, ds) -> dict:
+    """The verdicts in PATH, or ValueError when they were given to other recordings than the ones in DS."""
+    with open(path, encoding="utf-8") as f:
+        doc = json.load(f)
+    said = doc.get("episode_fingerprints") or {}      # audits before 0.7.3 have none
+    known = [e for e in ds.episodes if str(e.index) in said]
+    changed = [e.index for e in known if said[str(e.index)] != fingerprint(e)]
+    if said and len(changed) == len(known):
+        raise ValueError(f"{path} is the audit of another dataset ({doc.get('source')}): run `lampic audit` on this one")
+    if changed:
+        raise ValueError(f"episodes {changed[:20]} changed since the audit in {path}: run `lampic audit` again")
+    return doc

@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.7.3
+
+A review of all of Lampic's code, with over 400 new tests. Please update if you run Lampic on datasets or training
+code you did not write yourself, or use `lampic export --overwrite`.
+
+Security
+- `setup-check` could be made to run code from the training repository it reads. It now replays plain array code
+  only, with limits on size, and stops with file and line at anything else.
+- An HDF5 file can point at any other file on your computer, and `export` would copy what it found there into the
+  new dataset. Such files are now refused. Links to other files inside the dataset folder still work.
+- Paths in `info.json`, camera names and `gs://` file names can no longer leave the dataset, export or cache folder.
+- `lampic report` rebuilds the pictures of an audit instead of copying their HTML.
+
+Export
+- `--overwrite` keeps the old export until the new one is complete, so replacing needs room for both. It refuses a
+  link, a folder that holds no dataset, and the source under another name.
+- Task text is kept, also when it changes inside an episode. It used to become "default" for some formats.
+- Pictures keep their place in time: a camera that is slower than the joints, starts late or has a hole is no longer
+  shifted. Two cameras never share a folder, and a LeRobot camera called `observation.image` keeps that name.
+- Unreadable episodes count as dropped, and verdicts from another dataset, or from before it was edited, are
+  refused.
+
+Audit
+- A check that could not run now fails the gate. It used to be a note under a PASS.
+- New errors: timestamps that are NaN or infinite, an fps in `info.json` that is not a frame rate, stats that are
+  not numbers, an episode without commands, a camera without pictures, a video file that was cut off, asking for an
+  episode that does not exist.
+- New warnings: episodes with different frame rates, a clock of the wrong length, a frame rate that an HDF5 file
+  does not give (30 Hz was assumed without a word), a `--gripper` name that is not in the data, a robot that moves
+  very slowly.
+- MCAP: both arms of a two-arm recording are read. Topics that were not read are named. A command that starts late
+  no longer condemns the recording.
+- A damaged file, shard or chunk costs its own episode and not the whole audit, and the others keep their numbers.
+- Fewer false alarms: commands that are not positions (velocities, steps) are no longer compared with positions as
+  if they were, using the gripper more than usual is not another scale, and 60 fps and 30 fps episodes are each
+  judged at their own rate.
+- Without a network, Lampic says so within seconds and does not blame the dataset.
+
+Setup-check
+- Every line between the model's output and `env.step` is replayed, for OpenVLA, OpenPI and GR00T. An added flip, or
+  a helper you wrote yourself, used to be missed or blamed on the wrong line.
+- Missing numbers in the recording are left out and mentioned. They used to be blamed on the code.
+- New verdict GRIPPER LOST: the training code cuts the gripper off, or squeezes open and closed into one value.
+- `--stock` notices a changed checkout, moves to newer versions, and never deletes a folder it did not make.
+
+Diff-runs
+- Every setting that differs is shown. Observation steps, optimizer epsilon, picture augmentation, lists and edits
+  to `config.json` used to be left out.
+- Checkpoints are compared by their weights. Two different local folders used to be called the same.
+- A setting that neither run records, or only one, is "not compared" and not "same" or "differs". Exit code 2 when
+  nothing differs but half or more of the settings could not be compared.
+- Misspelled keys in a run file are named.
+
+Watch
+- A take is read once it is complete, and takes that finish while the recorder shuts down are read too.
+- One bad take no longer fails the good ones after it. Each take gets the same joint checks as an audit.
+- An error inside Lampic never costs a recording.
+- The command for removing discarded takes now writes a copy without them beside the dataset. As printed before, it left
+  the dataset unchanged and put the copy in LeRobot's cache folder. It can be pasted whatever the folder is called, on
+  Windows too.
+
+Report
+- The acceptance report follows the verdict of the audit, also for problems of the whole dataset and with `--fail-on
+  warn`, and says which accepted episodes had no camera check.
+- Held episodes are listed under what is wrong with them. Missing files, broken clocks and NaN values used to be listed
+  under names such as "Broken or mislabelled columns".
+- JSON output is valid JSON when a number is not finite.
+
 ## 0.7.2
 
 Added

@@ -56,6 +56,25 @@ def _features(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]] 
     return ids, X
 
 
+def _nearest(X: np.ndarray, rows: slice, among: slice, block: int = 256) -> tuple[np.ndarray, np.ndarray]:
+    """For every episode in ROWS its nearest other episode in AMONG: (distance, position). Worked out a block of
+    rows at a time: a table of every pair would take 110 GB for 100,000 episodes."""
+    X = X.astype(np.float32)
+    B = X[among]
+    b2 = (B * B).sum(1)
+    dist, pos = [], []
+    for start in range(rows.start, rows.stop, block):
+        A = X[start:min(start + block, rows.stop)]
+        d2 = (A * A).sum(1)[:, None] + b2[None] - 2.0 * (A @ B.T)
+        own = np.arange(start, start + len(A)) - among.start
+        same = (own >= 0) & (own < len(B))
+        d2[np.nonzero(same)[0], own[same]] = np.inf
+        near = d2.argmin(1)
+        pos.append(near + among.start)
+        dist.append(np.sqrt(np.maximum(d2[np.arange(len(A)), near], 0.0)))
+    return np.concatenate(dist).astype(np.float64), np.concatenate(pos)
+
+
 def check_split(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]] | None = None,
                 roles: dict[str, str] | None = None, mean_imgs: dict | None = None) -> list[Finding]:
     out: list[Finding] = []
@@ -66,18 +85,11 @@ def check_split(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
         return out
     ids, X = f
     n = len(ids)
-    # pairwise distances from the Gram matrix: n x n floats, not n x n x features
-    # (the broadcast version needed 34 GB for 2,000 episodes)
-    X = X.astype(np.float32)
-    sq = (X * X).sum(1)
-    D = np.sqrt(np.maximum(sq[:, None] + sq[None, :] - 2.0 * (X @ X.T), 0.0)).astype(np.float64)
-    np.fill_diagonal(D, np.inf)
-
     # 1. tail split: is the last 20% like anything in the first 80%?
     k = max(2, int(round(TAIL * n)))
-    head, tail = np.arange(n - k), np.arange(n - k, n)
-    head_nn = D[np.ix_(head, head)].min(1)
-    tail_nn = D[np.ix_(tail, head)].min(1)
+    head, tail = slice(0, n - k), slice(n - k, n)
+    head_nn = _nearest(X, head, head)[0]
+    tail_nn = _nearest(X, tail, head)[0]
     ref = float(np.median(head_nn))
     ratio = float(np.median(tail_nn)) / ref if ref > 0 else 0.0
     if ratio >= 1.8:
@@ -90,7 +102,7 @@ def check_split(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                            f"episodes or choose the validation set by hand", value=ratio))
 
     # 2. session blocks: is each episode's nearest neighbour usually right next to it?
-    nn = D.argmin(1)
+    nn = _nearest(X, slice(0, n), slice(0, n))[1]
     pos = np.array(ids)
     adj = float(np.mean(np.abs(pos[nn] - pos) <= 2))
     chance = min(1.0, 4.0 / max(n - 1, 1))

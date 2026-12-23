@@ -8,6 +8,7 @@ import os
 import re
 
 from .openvla import DATA_UTILS, EVAL_SCRIPTS, TRANSFORMS
+from .pyreplay import find_up
 
 _FILLER = {"no", "noops"}
 # words too common in dataset names to point at a key on their own
@@ -15,17 +16,9 @@ _GENERIC = _FILLER | {"dataset", "data", "converted", "externally", "to", "rlds"
                       "robot", "the", "of", "and", "1", "0"}
 
 
-def find_repo(start: str, levels: int = 6) -> str | None:
+def find_repo(start: str) -> str | None:
     """The OpenVLA-layout checkout that contains START (or START itself)."""
-    d = os.path.abspath(start)
-    for _ in range(levels):
-        if all(os.path.isfile(os.path.join(d, rel)) for rel in (TRANSFORMS, DATA_UTILS)):
-            return d
-        parent = os.path.dirname(d)
-        if parent == d:
-            break
-        d = parent
-    return None
+    return find_up(start, lambda d: all(os.path.isfile(os.path.join(d, rel)) for rel in (TRANSFORMS, DATA_UTILS)))
 
 
 def _tokens(s: str) -> set[str]:

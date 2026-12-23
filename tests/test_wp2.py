@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from lampic.schema import Dataset, Episode
 from lampic.setupcheck.groot import check_groot, find_groot_repo
@@ -202,8 +203,12 @@ def test_wp2_groot_libero_deploy_ok_and_broken_flip(tmp_path: Path) -> None:
 
 
 def test_wp2_libero_eval_passthrough_is_really_checked(tmp_path) -> None:
-    """An env.step call is not enough: any edit to the action before it means 'not checked'."""
+    """An env.step call is not enough: an edit to the action before it is replayed, or it means 'not checked'."""
     from lampic.setupcheck.openpi import OpenPI
+    from lampic.setupcheck.pyreplay import Unsupported
+
+    def close():
+        return OpenPI(str(tmp_path)).libero_command(np.array([0, 0, 0, 0, 0, 0, 1.0]))
 
     (tmp_path / "src/openpi/training").mkdir(parents=True)
     (tmp_path / "src/openpi/training/config.py").write_text("x = 1\n", encoding="utf-8")
@@ -220,10 +225,12 @@ def test_wp2_libero_eval_passthrough_is_really_checked(tmp_path) -> None:
         "    obs, reward, done, info = env.step(action.tolist())\n"
     )
     main.write_text(base.format(extra=""), encoding="utf-8")
-    ok, _, line, _ = OpenPI(str(tmp_path)).check_libero_eval_passthrough()
-    assert ok and line == 7
-    for extra in ("    action[-1] *= -1\n", "    action_chunk[..., 6] = -action_chunk[..., 6]\n",
-                  "    action = 1 - action\n"):
+    assert close() == (1.0, "examples/libero/main.py:7 sends the policy action to env.step unchanged")
+    for extra, sent in (("    action[-1] *= -1\n", -1), ("    action = 1 - action\n", 0)):
         main.write_text(base.format(extra=extra), encoding="utf-8")
-        ok, _, _, why = OpenPI(str(tmp_path)).check_libero_eval_passthrough()
-        assert not ok and why, extra
+        value, how = close()
+        assert value == sent and how == f"examples/libero/main.py:7 {extra.strip()}"
+    for extra in ("    action_chunk[..., 6] = -action_chunk[..., 6]\n", "    action = smooth(action)\n"):
+        main.write_text(base.format(extra=extra), encoding="utf-8")
+        with pytest.raises(Unsupported, match="examples/libero/main.py:7"):
+            close()

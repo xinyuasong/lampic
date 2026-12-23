@@ -22,13 +22,17 @@ dataset errors), 2 = could not read or write the input.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import os
+import re
 import sys
 import time
 import traceback
+from functools import partial
 
-from . import __version__
+from . import __version__, _json
 
 
 def _target(name: str) -> str:
@@ -40,18 +44,30 @@ def _target(name: str) -> str:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
-def _parse_episodes(s: str | None):
+def _parse_episodes(s: str | None) -> list[int] | None:
     if not s:
         return None
-    out = []
-    for part in s.split(","):
-        part = part.strip()
-        if "-" in part:
-            a, b = part.split("-", 1)
-            out.extend(range(int(a), int(b) + 1))
-        elif part:
-            out.append(int(part))
+    out: list[int] = []
+    for part in filter(None, (p.strip() for p in s.split(","))):
+        m = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", part)
+        first, last = (int(m[1]), int(m[2] or m[1])) if m else (1, 0)
+        if first > last:
+            raise ValueError(f"--episodes: {part!r} is not an episode or a range like 0-49")
+        out.extend(range(first, last + 1))
     return out
+
+
+def _above_zero(kind: type):
+    """The type of an option that counts or measures something."""
+    def parse(text: str):
+        try:
+            v = kind(text)
+        except ValueError:
+            v = 0
+        if not 0 < v < float("inf"):
+            raise argparse.ArgumentTypeError(f"{text!r} is not a {'whole ' if kind is int else ''}number above 0")
+        return v
+    return parse
 
 
 VIDEO_SAMPLE = 10
@@ -63,20 +79,20 @@ def _add_source_args(sp: argparse.ArgumentParser, multi: bool = False) -> None:
     else:
         sp.add_argument("source")
     sp.add_argument("--episodes", help="e.g. 0-49,60")
-    sp.add_argument("--max-episodes", type=int)
+    sp.add_argument("--max-episodes", type=_above_zero(int))
     sp.add_argument("--no-video", action="store_true", help="skip video decoding (checks 6 and 7)")
     sp.add_argument("--full-video", action="store_true",
                     help="decode video for every episode (default for audit: an evenly spread sample, see --video-episodes)")
-    sp.add_argument("--video-episodes", type=int, default=VIDEO_SAMPLE, metavar="N",
+    sp.add_argument("--video-episodes", type=_above_zero(int), default=VIDEO_SAMPLE, metavar="N",
                     help=f"audit: decode video for N evenly spread episodes (default {VIDEO_SAMPLE})")
-    sp.add_argument("--workers", type=int, help="video decode processes (default: CPU count, max 8)")
+    sp.add_argument("--workers", type=_above_zero(int), help="video decode processes (default: CPU count, max 8)")
     sp.add_argument("--revision", help="Hugging Face dataset revision")
     sp.add_argument("--cache-dir", help="where Hugging Face downloads go (default ~/.cache/lampic)")
     sp.add_argument("--state-topic", help="MCAP: joint state topic")
     sp.add_argument("--action-topic", help="MCAP: command/leader topic")
     sp.add_argument("--mcap-time", choices=["log", "header"], default="log",
                     help="MCAP: use log time or header.stamp as the sample time")
-    sp.add_argument("--fps", type=float, help="HDF5: override sampling rate (Hz) when not stored in file")
+    sp.add_argument("--fps", type=_above_zero(float), help="HDF5: override sampling rate (Hz) when not stored in file")
     sp.add_argument("--target", type=_target, metavar="MODEL",
                     help="model you will train: openvla, libero, droid, openpi-aloha (also openpi-droid, "
                          "openpi-libero). Checks the gripper direction and range against that model's convention")
@@ -108,6 +124,7 @@ def _load_source(args, log):
         fps=args.fps,
         video=not args.no_video,
     )
+    _note_absent_episodes(ds, eps, args)
     secs = time.time() - t0
     log(f"loaded {len(ds.episodes)} episodes ({ds.fmt} {ds.version}, {ds.fps:g} fps) in {secs:.1f} s")
     if secs > 20 and _is_hub_id(args.source) and not _hf_token():
@@ -115,22 +132,43 @@ def _load_source(args, log):
     return ds, eps
 
 
+def _note_absent_episodes(ds, asked: list[int] | None, args) -> None:
+    """--episodes 0-99 on a dataset with 60: a gate for those 100 must not pass on the 60 that are there."""
+    from .schema import ERROR, Finding
+
+    seen = {ep.index for ep in ds.episodes}
+    absent = sorted(set(asked or []) - seen - {f.episode for f in ds.load_findings})
+    if absent and seen and (args.max_episodes is None or len(seen) < args.max_episodes):
+        has = f" (it has {ds.total_episodes})" if getattr(ds, "total_episodes", None) else ""
+        ds.load_findings.append(Finding(
+            "schema", "schema.no_such_episode", ERROR,
+            f"asked for episode{'s' if len(absent) > 1 else ''} {_ep_list(absent)}, which this dataset doesn't "
+            f"have{has}. The other episodes asked for were checked"))
+
+
 def _plain_hf_error(e: Exception, source: str) -> Exception:
     """Hugging Face errors in plain words (an unknown id comes back as 'Invalid username or password')."""
+    from .net import unreachable
+
     try:
-        from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError
+        from huggingface_hub.errors import GatedRepoError, LocalEntryNotFoundError, RepositoryNotFoundError
     except Exception:
         return e
     if isinstance(e, GatedRepoError):
         return FileNotFoundError(f"{source} is gated on Hugging Face: accept its terms on the dataset page, "
                                  f"then run `hf auth login` and try again")
     if isinstance(e, RepositoryNotFoundError):
-        return FileNotFoundError(f"no Hugging Face dataset named {source} (check the spelling; if it is private, "
-                                 f"run `hf auth login` first)")
+        return FileNotFoundError(f"no Hugging Face dataset named {source}, and no folder with that path here (check "
+                                 f"the spelling; if the dataset is private, run `hf auth login` first)")
     code = getattr(getattr(e, "response", None), "status_code", None)
-    if isinstance(e, HfHubHTTPError) and code == 429 or "429" in str(e)[:200]:
+    if code == 429 or "HTTP 429" in str(e) or "429 Client Error" in str(e):
         return FileNotFoundError("Hugging Face is limiting downloads from this network. Sign in for a higher "
                                  "limit (free): run `hf auth login`, then try again")
+    if not os.path.exists(source) and (unreachable(e) or isinstance(e, LocalEntryNotFoundError)):
+        if "://" in source and not source.startswith("hf://"):
+            return FileNotFoundError(f"{source} could not be reached: {e}")
+        return FileNotFoundError(f"no folder {source} here, and Hugging Face could not be reached to look for a "
+                                 f"dataset with that name (is this machine online?)")
     return e
 
 
@@ -176,12 +214,61 @@ def _check_hf_exists(source: str, revision: str | None = None) -> None:
 
 
 
-def _check_args(args) -> dict:
-    """Options for the headline checks, passed to run_audit()."""
+def _norm_stats_option(args) -> dict | None:
     from .checks.norm import load_norm_stats
 
-    return {"target": args.target, "grippers": args.gripper,
-            "norm_stats": load_norm_stats(args.norm_stats) if args.norm_stats else None}
+    try:
+        return load_norm_stats(args.norm_stats) if args.norm_stats else None
+    except Exception as e:  # noqa: BLE001  any file can be named here
+        raise ValueError(f"--norm-stats {args.norm_stats}: {getattr(e, 'strerror', None) or e}") from e
+
+
+def _read_options(args) -> tuple:
+    """(thresholds, options for the headline checks). Read before the dataset, and --out tried, so that a typo costs
+    a second and not the download or the audit."""
+    from ._paths import check_writable
+    from .config import Thresholds, apply_overrides
+
+    _parse_episodes(getattr(args, "episodes", None))
+    th = apply_overrides(Thresholds(), args.set)
+    stats = _norm_stats_option(args)
+    check_writable(args.out)
+    return th, {"target": args.target, "grippers": args.gripper, "norm_stats": stats}
+
+
+class _Stop(Exception):
+    """Nothing can be checked. Holds the one line that says why; the exit code is 2."""
+
+
+def _open_dataset(args, log) -> tuple:
+    """(dataset, episodes asked for, thresholds, options for the headline checks) of `audit` and `export`."""
+    if not args.no_video and not _have_video():
+        # plain `pip install lampic`: run every non-camera check rather than stopping, and say so
+        # again in the report, the JSON and at the end of the summary (video.not_checked)
+        args.no_video = True
+        args.video_missing_extra = True
+        print('lampic: WARNING camera checks will not run (they need: pip install "lampic[video]")', file=sys.stderr)
+    try:
+        th, options = _read_options(args)
+    except (OSError, ValueError) as e:
+        raise _Stop(str(e)) from e
+    try:
+        ds, eps = _load_source(args, log)
+    except ModuleNotFoundError:
+        raise
+    except Exception as e:
+        if os.environ.get("LAMPIC_DEBUG"):
+            traceback.print_exc()
+        raise _Stop(str(e) if isinstance(e, FileNotFoundError) else f"cannot read {args.source}: {e}") from e
+    if not ds.episodes:
+        errs = [f.message for f in ds.load_findings if f.severity == "error"]
+        if errs:
+            more = f" (and {len(errs) - 1} more like it)" if len(errs) > 1 else ""
+            raise _Stop(f"none of the episodes in {args.source} could be read, so nothing was checked. "
+                        f"First problem: {errs[0]}{more}")
+        asked = f" (asked for episodes {args.episodes})" if args.episodes else ""
+        raise _Stop(f"no episodes loaded from {args.source}{asked}: nothing was checked")
+    return ds, eps, th, options
 
 
 def _interactive(args) -> bool:
@@ -249,12 +336,14 @@ def _ask_closes(name: str, lo: float, hi: float) -> float | None:
 
 
 def _emit_setup_result(r, args, detected: list[str]) -> int:
+    from .setupcheck.result import fmt as _fmt
+
     if r.status == "unknown" and not (r.lines and r.lines[-1].startswith("verdict")):
         r.lines.append("verdict    CANNOT TELL: lampic stopped before it could judge (please report this)")
     if args.json:
         r.data["detected"] = detected
-        print(json.dumps({"status": r.status, "lines": r.lines, "fixes": r.fixes,
-                          "warnings": r.warnings, "data": r.data}, indent=2, default=float))
+        print(_json.dumps({"status": r.status, "lines": r.lines, "fixes": r.fixes,
+                           "warnings": r.warnings, "data": r.data}))
     else:  # the answer first, then warnings / what to change, then how lampic got there
         verdict = next((ln for ln in reversed(r.lines) if ln.startswith("verdict")), None)
         if verdict:
@@ -262,12 +351,8 @@ def _emit_setup_result(r, args, detected: list[str]) -> int:
         if r.status == "ok":
             d = r.data or {}
             if "taught_close" in d and "taught_open" in d:
-                from .setupcheck.check import _fmt
-
                 print(f"  taught     close={_fmt(d['taught_close'])}, open={_fmt(d['taught_open'])}")
             if isinstance(d.get("frame_agreement"), dict) and d["frame_agreement"] and "robot_close" in d and "robot_open" in d:
-                from .setupcheck.check import _fmt
-
                 pcts = ", ".join(
                     f"{100 * a:.0f}%" + (f" ({n})" if n != "model" else "")
                     for n, a in d["frame_agreement"].items()
@@ -277,12 +362,8 @@ def _emit_setup_result(r, args, detected: list[str]) -> int:
                     f"(close={_fmt(d['robot_close'])}, open={_fmt(d['robot_open'])})"
                 )
             elif "deploy_close" in d and "deploy_open" in d:
-                from .setupcheck.check import _fmt
-
                 print(f"  robot      close={_fmt(d['deploy_close'])}, open={_fmt(d['deploy_open'])}")
             if "taught_close" in d and "taught_open" in d:
-                from .setupcheck.check import _fmt
-
                 lo_t, hi_t = sorted([float(d["taught_close"]), float(d["taught_open"])])
                 print(f"  range      {_fmt(lo_t)}..{_fmt(hi_t)}")
         if r.warnings:
@@ -303,8 +384,6 @@ def _emit_setup_result(r, args, detected: list[str]) -> int:
 
 def _run_setup_check_cmd(args, log) -> int:
     """0 = this setup handles the recording, 1 = mismatch, 2 = could not tell."""
-    from .setupcheck.check import check_openvla, open_openvla
-
     # a clean first screen: no Hugging Face download bars or sign-in nags
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     try:
@@ -330,163 +409,102 @@ def _run_setup_check_cmd(args, log) -> int:
         if args.stack is None:
             args.stack = stock_stack
 
-    if args.stack is None:
-        if getattr(args, "policy", None):
-            args.stack = "lerobot"
-        else:
-            from .setupcheck.detect import find_repo
-            from .setupcheck.groot import find_groot_repo
-            from .setupcheck.openpi import find_openpi_repo
+    from .setupcheck.pyreplay import Unsupported
 
-            probe = args.repo or os.getcwd()
-            if find_repo(probe):
-                args.stack = "openvla"
-            elif find_openpi_repo(probe):
-                args.stack = "openpi"
-            elif find_groot_repo(probe):
-                args.stack = "groot"
-            else:
-                args.stack = "openvla"
-
-    if args.stack == "openpi":
-        from .setupcheck.openpi import OpenPI, check_openpi, find_openpi_repo
-
-        args.no_video = True
-        args.full_video = False
-        if args.max_episodes is None and not args.episodes:
-            args.max_episodes = 20
-        detected: list[str] = []
-        try:
-            repo = args.repo or find_openpi_repo(os.getcwd())
-            if repo is None:
-                raise FileNotFoundError(
-                    "run this inside your OpenPI checkout (the folder with src/openpi/training/config.py), "
-                    "or pass --repo PATH"
-                )
-            if args.repo is None:
-                detected.append(f"detected   training code: {repo} (OpenPI)")
-            opi = OpenPI(repo)
-            cfg_name = args.config
-            if not cfg_name:
-                cfg_name, choices = opi.match_config(args.source)
-                if cfg_name is None:
-                    hint = f": one of {', '.join(choices[:8])}" if choices else ""
-                    raise ValueError(f"can't tell which OpenPI config {args.source} uses; pass --config{hint}")
-                detected.append(f"detected   OpenPI config: {cfg_name}")
-            opi.resolve_pipeline(cfg_name)
-            _check_hf_exists(args.source, args.revision)
-        except Exception as ex:
-            msg = ex.args[0] if isinstance(ex, KeyError) and ex.args else str(ex)
-            _err(f"lampic setup-check: {msg}")
-            return 2
-        if detected and not args.json:
-            print("\n".join(detected), flush=True)
-        try:
-            ds, _ = _load_source(args, log)
-            r = check_openpi(
-                ds,
-                repo,
-                cfg_name,
-                explicit_gripper=args.gripper,
-                closes_at=args.closes_at,
-                norm_stats_path=getattr(args, "norm_stats", None),
-                ask=_ask_closes if _interactive(args) else None,
-            )
-        except (FileNotFoundError, OSError, ValueError) as ex:
-            _err(f"lampic setup-check: {ex}")
-            return 2
-        return _emit_setup_result(r, args, detected)
-
-    if args.stack == "groot":
-        from .setupcheck.groot import GR00T, check_groot, find_groot_repo
-
-        args.no_video = True
-        args.full_video = False
-        if args.max_episodes is None and not args.episodes:
-            args.max_episodes = 20
-        detected = []
-        try:
-            repo = args.repo or find_groot_repo(os.getcwd())
-            if repo is None:
-                raise FileNotFoundError(
-                    "run this inside your Isaac-GR00T checkout (the folder with gr00t/), or pass --repo PATH"
-                )
-            if args.repo is None:
-                detected.append(f"detected   training code: {repo} (GR00T)")
-            GR00T(repo)
-            _check_hf_exists(args.source, args.revision)
-        except (FileNotFoundError, OSError, ValueError) as ex:
-            _err(f"lampic setup-check: {ex}")
-            return 2
-        if detected and not args.json:
-            print("\n".join(detected), flush=True)
-        try:
-            ds, _ = _load_source(args, log)
-            r = check_groot(
-                ds,
-                repo,
-                explicit_gripper=args.gripper,
-                closes_at=args.closes_at,
-                ask=_ask_closes if _interactive(args) else None,
-            )
-        except (FileNotFoundError, OSError, ValueError) as ex:
-            _err(f"lampic setup-check: {ex}")
-            return 2
-        return _emit_setup_result(r, args, detected)
-
-    if args.stack == "lerobot":
-        from .setupcheck.lerobot import check_lerobot, parse_rename_map
-
-        if not args.policy:
-            _err("lampic setup-check: --policy is required with --stack lerobot")
-            return 2
-        if args.eval_prompt is not None and args.eval_dataset is not None:
-            _err("lampic setup-check: pass either --eval-prompt or --eval-dataset, not both")
-            return 2
-        try:
-            rmap = parse_rename_map(args.rename_map)
-            r = check_lerobot(
-                args.source,
-                args.policy,
-                rename_map=rmap,
-                eval_prompt=args.eval_prompt,
-                eval_dataset=args.eval_dataset,
-                revision=args.revision,
-                n_episodes=args.max_episodes or 6,
-                skip_video=bool(args.no_video) or not _have_video(),
-            )
-        except ModuleNotFoundError:
-            raise
-        except (FileNotFoundError, OSError, ValueError, KeyError) as ex:
-            _err(f"lampic setup-check: {ex}")
-            return 2
-        return _emit_setup_result(r, args, [])
-
-    args.no_video = True
-    args.full_video = False
-    if args.max_episodes is None and not args.episodes:
-        args.max_episodes = 20
+    args.stack = args.stack or _detect_stack(args)
+    unusable = (FileNotFoundError, OSError, ValueError, KeyError, Unsupported)
     detected: list[str] = []
-    try:  # the checkout and the key first: no download for a typo
-        args.repo, args.key, args.env = _detect_setup(args, detected)
-        open_openvla(args.repo, args.key, args.env)
+    try:
+        if args.closes_at is not None and not math.isfinite(args.closes_at):
+            raise ValueError("--closes-at needs a number")
+        if args.stack == "lerobot":
+            return _emit_setup_result(_lerobot_setup(args), args, detected)
+        # the checkout first: no download for a typo
+        check = {"openvla": _openvla_setup, "openpi": _openpi_setup, "groot": _groot_setup}[args.stack](args, detected)
         _check_hf_exists(args.source, args.revision)
-    except KeyError as ex:
-        _err(f"lampic setup-check: {ex.args[0]}")
-        return 2
-    except (FileNotFoundError, OSError, ValueError, SyntaxError) as ex:
-        _err(f"lampic setup-check: {ex}")
+    except unusable as ex:
+        _err(f"lampic setup-check: {ex.args[0] if isinstance(ex, KeyError) and ex.args else ex}")
         return 2
     if detected and not args.json:
         print("\n".join(detected), flush=True)
+    args.no_video, args.full_video = True, False
+    if args.max_episodes is None and not args.episodes:
+        args.max_episodes = 20
     try:
         ds, _ = _load_source(args, log)
-        r = check_openvla(ds, args.repo, args.key, env=args.env, explicit_gripper=args.gripper,
-                          closes_at=args.closes_at, ask=_ask_closes if _interactive(args) else None)
-    except (FileNotFoundError, OSError, ValueError) as ex:
+        r = check(ds, explicit_gripper=args.gripper, closes_at=args.closes_at,
+                  ask=_ask_closes if _interactive(args) else None)
+    except (OSError, ValueError) as ex:
         _err(f"lampic setup-check: {ex}")
         return 2
     return _emit_setup_result(r, args, detected)
+
+
+def _detect_stack(args) -> str:
+    """Which training code --repo, or the current folder, is a checkout of."""
+    from .setupcheck.detect import find_repo
+    from .setupcheck.groot import find_groot_repo
+    from .setupcheck.openpi import find_openpi_repo
+
+    if getattr(args, "policy", None):
+        return "lerobot"
+    start = args.repo or os.getcwd()
+    found = (stack for stack, find in (("openvla", find_repo), ("openpi", find_openpi_repo), ("groot", find_groot_repo))
+             if find(start))
+    return next(found, "openvla")
+
+
+def _openvla_setup(args, detected: list[str]):
+    from .setupcheck.check import check_openvla, open_openvla
+
+    args.repo, args.key, args.env = _detect_setup(args, detected)
+    open_openvla(args.repo, args.key, args.env)
+    return partial(check_openvla, repo=args.repo, key=args.key, env=args.env)
+
+
+def _openpi_setup(args, detected: list[str]):
+    from .setupcheck.openpi import OpenPI, check_openpi, find_openpi_repo
+
+    repo = args.repo or find_openpi_repo(os.getcwd())
+    if repo is None:
+        raise FileNotFoundError("run this inside your OpenPI checkout (the folder with src/openpi/training/config.py), "
+                                "or pass --repo PATH")
+    if args.repo is None:
+        detected.append(f"detected   training code: {repo} (OpenPI)")
+    opi, config = OpenPI(repo), args.config
+    if not config:
+        config, choices = opi.match_config(args.source)
+        if config is None:
+            hint = f": one of {', '.join(choices[:8])}" if choices else ""
+            raise ValueError(f"can't tell which OpenPI config {args.source} uses; pass --config{hint}")
+        detected.append(f"detected   OpenPI config: {config}")
+    opi.resolve_pipeline(config)
+    _norm_stats_option(args)
+    return partial(check_openpi, repo=repo, config_name=config, norm_stats_path=args.norm_stats)
+
+
+def _groot_setup(args, detected: list[str]):
+    from .setupcheck.groot import GR00T, check_groot, find_groot_repo
+
+    repo = args.repo or find_groot_repo(os.getcwd())
+    if repo is None:
+        raise FileNotFoundError("run this inside your Isaac-GR00T checkout (the folder with gr00t/), or pass --repo PATH")
+    if args.repo is None:
+        detected.append(f"detected   training code: {repo} (GR00T)")
+    GR00T(repo)
+    return partial(check_groot, repo=repo)
+
+
+def _lerobot_setup(args):
+    from .setupcheck.lerobot import check_lerobot, parse_rename_map
+
+    if not args.policy:
+        raise ValueError("--policy is required with --stack lerobot")
+    if args.eval_prompt is not None and args.eval_dataset is not None:
+        raise ValueError("pass either --eval-prompt or --eval-dataset, not both")
+    return check_lerobot(args.source, args.policy, rename_map=parse_rename_map(args.rename_map),
+                         eval_prompt=args.eval_prompt, eval_dataset=args.eval_dataset, revision=args.revision,
+                         n_episodes=args.max_episodes or 6, skip_video=bool(args.no_video) or not _have_video())
 
 
 def _have_video() -> bool:
@@ -496,46 +514,19 @@ def _have_video() -> bool:
 
 
 def _run_audit_cmd(args, log) -> int:
-    from .config import Thresholds, apply_overrides
-
     def fail(msg: str) -> int:
         _err(f"lampic: {msg}")
-        if getattr(args, "json", False):  # a CI script always gets JSON back
-            from . import __version__
-
-            print(json.dumps({"tool": "lampic", "tool_version": __version__, "source": args.source,
-                              "error": msg, "summary": {"passed": False}}))
+        if args.json:  # a CI script always gets JSON back
+            print(_json.dumps({"tool": "lampic", "tool_version": __version__, "source": args.source,
+                               "error": msg, "summary": {"passed": False}}, indent=None))
         return 2
 
-    if args.source in getattr(args, "discovery_errors", {}):
+    if args.source in args.discovery_errors:
         return fail(args.discovery_errors[args.source])
-    if not args.no_video and not _have_video():
-        # plain `pip install lampic`: run every non-camera check rather than stopping, and say so
-        # again in the report, the JSON and at the end of the summary (video.not_checked)
-        args.no_video = True
-        args.video_missing_extra = True
-        print('lampic: WARNING camera checks will not run (they need: pip install "lampic[video]")',
-              file=sys.stderr)
     try:
-        th = apply_overrides(Thresholds(), args.set)
-        ds, eps = _load_source(args, log)
-    except ModuleNotFoundError:
-        raise
-    except Exception as e:
-        if os.environ.get("LAMPIC_DEBUG"):
-            traceback.print_exc()
-        return fail(str(e) if isinstance(e, FileNotFoundError) else f"cannot read {args.source}: {e}")
-    if not ds.episodes and not any(f.severity == "error" for f in ds.load_findings):
-        asked = (f" (asked for episodes {args.episodes})" if args.episodes else
-                 f" (asked for {args.max_episodes})" if args.max_episodes is not None else "")
-        return fail(f"no episodes loaded from {args.source}{asked}: nothing was checked")
-    if not ds.episodes:
-        errs = [f.message for f in ds.load_findings if f.severity == "error"]
-        more = f" (and {len(errs) - 1} more like it)" if len(errs) > 1 else ""
-        return fail(f"none of the episodes in {args.source} could be read, so nothing was checked. "
-                    f"First problem: {errs[0]}{more}")
-    try:
-        return _audit_and_report(args, log, ds, eps, th)
+        return _audit_and_report(args, *_open_dataset(args, log))
+    except _Stop as e:
+        return fail(str(e))
     except ModuleNotFoundError:
         raise
     except Exception as e:
@@ -543,7 +534,7 @@ def _run_audit_cmd(args, log) -> int:
         return fail(f"audit crashed: {type(e).__name__}: {e}")
 
 
-def _audit_and_report(args, log, ds, eps, th) -> int:
+def _audit_and_report(args, ds, eps, th, options) -> int:
     from .engine import run_audit
     from .report import html_report, quarantine
 
@@ -568,11 +559,11 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
                     video_episodes=None if args.full_video else args.video_episodes,
                     on_joints_done=on_joints_done,
                     video_missing_extra=getattr(args, "video_missing_extra", False),
-                    **_check_args(args))
+                    **options)
     os.makedirs(args.out, exist_ok=True)
     dpath = None
     det_doc = None
-    if getattr(args, "detect", False):
+    if args.detect:
         if args.no_video:
             print("lampic: --detect needs video; ignored with --no-video", file=sys.stderr)
         else:
@@ -581,8 +572,7 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
             try:
                 det_doc = name_what_moved(res)
                 dpath = os.path.join(args.out, "detections.json")
-                with open(dpath, "w") as f:
-                    json.dump(det_doc, f)
+                _json.write(det_doc, dpath)
             except Exception as e:  # model download or decode failure must not lose the audit
                 print(f"lampic: --detect failed: {type(e).__name__}: {e}", file=sys.stderr)
     qpath = os.path.join(args.out, "quarantine.json")
@@ -591,90 +581,73 @@ def _audit_and_report(args, log, ds, eps, th) -> int:
     html_report.write(res, doc, hpath, detections=det_doc)
 
     s = doc["summary"]
-    if getattr(args, "json", False):
-        print(json.dumps(doc, default=str))
+    if args.json:
+        print(_json.dumps(doc, indent=None))
     elif not args.quiet:
         print(_summary_text(doc, hpath, qpath, dpath))
     return 0 if s["passed"] else 1
 
 
-def _run_batch_audit_cmd(args, log) -> int:
-    import argparse as _ap
+def _batch_row(src: str, slug: str, out: str, rc: int) -> dict:
+    """What the batch summary says about one dataset, from the verdicts its audit wrote."""
+    from .report.quarantine import without_camera_check
 
+    path = os.path.join(out, slug, "quarantine.json")
+    if rc not in (0, 1) or not os.path.isfile(path):
+        return {"source": src, "slug": slug, "exit_code": max(rc, 2), "verdict": "ERROR", "episodes_checked": 0,
+                "kept": 0, "held": 0, "warned": 0, "not_checked_episodes": 0,
+                "not_checked_checks": ["all (could not read)"], "report": None, "quarantine": None}
+    with open(path, encoding="utf-8") as f:
+        doc = json.load(f)
+    s = doc["summary"]
+    held = set(doc["quarantine_episodes"]) | (set(doc["warn_episodes"]) if s["fail_on"] == "warn" else set())
+    return {
+        "source": src,
+        "slug": slug,
+        "exit_code": rc,
+        "verdict": "PASS" if rc == 0 else "FAIL",
+        "episodes_checked": s["episodes_checked"],
+        "kept": max(0, s["episodes_checked"] - len(held)),
+        "held": len(held),
+        "warned": s["warned"],
+        "not_checked_episodes": len(without_camera_check(doc)),
+        "not_checked_checks": [c["label"] for c in s["checks"].values() if not c["ran"]],
+        "report": f"{slug}/autopsy.html",
+        "quarantine": f"{slug}/quarantine.json",
+    }
+
+
+def _run_batch_audit_cmd(args, log) -> int:
+    from ._paths import check_writable
     from .report import batch as batch_report
 
-    os.makedirs(args.out, exist_ok=True)
+    try:
+        check_writable(args.out)
+    except OSError as e:
+        _err(f"lampic: {e}")
+        return 2
     used_slugs: set[str] = set()
     rows: list[dict] = []
     for src in args.sources:
         slug = batch_report.slug_for_source(src, used_slugs)
-        sub_out = os.path.join(args.out, slug)
-        sub_args = _ap.Namespace(**vars(args))
-        sub_args.source = src
-        sub_args.out = sub_out
-        sub_args.json = False
-        sub_args.quiet = True
-        rc = _run_audit_cmd(sub_args, lambda *x: None)
-        qpath = os.path.join(sub_out, "quarantine.json")
-        if rc in (0, 1) and os.path.isfile(qpath):
-            with open(qpath, encoding="utf-8") as f:
-                qdoc = json.load(f)
-            s = qdoc["summary"]
-            checked = int(s.get("episodes_checked") or 0)
-            held = int(s.get("quarantined") or 0)
-            if args.fail_on == "warn":
-                held = len(set(qdoc.get("quarantine_episodes") or []) | set(qdoc.get("warn_episodes") or []))
-            kept = max(0, checked - held)
-            not_checked_checks = [
-                c["label"] for c in (s.get("checks") or {}).values()
-                if isinstance(c, dict) and not c.get("ran", True)
-            ]
-            rows.append({
-                "source": src,
-                "slug": slug,
-                "exit_code": rc,
-                "verdict": "PASS" if rc == 0 else "FAIL",
-                "episodes_checked": checked,
-                "kept": kept,
-                "held": held,
-                "warned": int(s.get("warned") or 0),
-                "not_checked_episodes": 0,
-                "not_checked_checks": not_checked_checks,
-                "report": f"{slug}/autopsy.html",
-                "quarantine": f"{slug}/quarantine.json",
-            })
-        else:
-            rows.append({
-                "source": src,
-                "slug": slug,
-                "exit_code": rc if rc >= 2 else 2,
-                "verdict": "ERROR",
-                "episodes_checked": 0,
-                "kept": 0,
-                "held": 0,
-                "warned": 0,
-                "not_checked_episodes": 0,
-                "not_checked_checks": ["all (could not read)"],
-                "report": None,
-                "quarantine": None,
-            })
+        one = argparse.Namespace(**{**vars(args), "source": src, "out": os.path.join(args.out, slug),
+                                    "json": False, "quiet": True})
+        rows.append(_batch_row(src, slug, args.out, _run_audit_cmd(one, lambda *x: None)))
 
     summary = batch_report.write(rows, args.out)
-    worst_rc = int(summary["exit_code"])
-    if getattr(args, "json", False):
-        print(json.dumps(summary, indent=2))
+    if args.json:
+        print(_json.dumps(summary))
     elif not args.quiet:
         t = summary["totals"]
         print(f"\nBATCH  {t['datasets']} datasets: {t['passed']} passed, {t['failed']} failed, {t['errors']} error(s) | {t['kept']} kept, {t['held']} held")
         for r in rows:
-            nc = ", ".join(r["not_checked_checks"]) if r["not_checked_checks"] else "0"
-            print(f"  {r['verdict']:<5} {r['source']}  (kept={r['kept']}, held={r['held']}, not checked={nc})")
+            skipped = r["not_checked_checks"] + (
+                [f"cameras of {r['not_checked_episodes']} episodes"] if r["not_checked_episodes"] else [])
+            print(f"  {r['verdict']:<5} {r['source']}  (kept={r['kept']}, held={r['held']}, "
+                  f"not checked={', '.join(skipped) or '0'})")
         print(f"\nBatch summary: {os.path.join(args.out, 'summary.html')}")
         print(f"Batch JSON:    {os.path.join(args.out, 'summary.json')}")
-    return worst_rc
-
-
-_SHOW_EPISODES = 15
+    return int(summary["exit_code"])
 
 
 def _wrap(text: str, width: int, indent: str = "") -> str:
@@ -741,7 +714,11 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
     else:
         verdict = "PASS: nothing to keep out of training"
     if not s["passed"] and not q:
-        verdict = "FAIL: see the dataset problems below"
+        stops = ("error", "warn") if s.get("fail_on") == "warn" else ("error",)
+        if any(f["severity"] in stops for f in doc["dataset_findings"]):
+            verdict = "FAIL: see the dataset problems below"
+        else:
+            verdict = f"FAIL: {len(w)} episode{'s have' if len(w) != 1 else ' has'} a warning, and --fail-on warn stops there"
     total = s.get("episodes_in_source")
     if total and total > n_eps:
         checked = f"{n_eps} of {total} episodes checked (a subset)"
@@ -864,53 +841,45 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
 
 
 def _run_export_cmd(args, log) -> int:
-    from .config import Thresholds, apply_overrides
-    from .engine import run_audit
-    from .export import export_lerobot_v3
+    from ._paths import same_or_nested
+    from .engine import _camera_names, run_audit
+    from .export import check_out_dir, export_lerobot_v3
     from .report import quarantine
 
-    if not args.no_video and not _have_video():
-        # plain `pip install lampic`: run every non-camera check rather than stopping, and say so
-        # again in the report, the JSON and at the end of the summary (video.not_checked)
-        args.no_video = True
-        args.video_missing_extra = True
-        print('lampic: WARNING camera checks will not run (they need: pip install "lampic[video]")',
-              file=sys.stderr)
     try:
-        th = apply_overrides(Thresholds(), args.set)
-        ds, eps = _load_source(args, log)
-    except ModuleNotFoundError:
-        raise
-    except Exception as e:
-        print(f"lampic: cannot read {args.source}: {e}", file=sys.stderr)
+        ds, eps, th, options = _open_dataset(args, log)
+    except _Stop as e:
+        _err(f"lampic: {e}")
         return 2
-    if not ds.episodes:
-        print(f"lampic: no episodes loaded from {args.source}: nothing to export", file=sys.stderr)
-        return 2
+    for f in ds.load_findings:
+        if f.code == "schema.no_such_episode":
+            _err(f"lampic: warning: {f.message}")
     if ds.fmt == "webdataset":
         print("lampic: export writes robot episodes as LeRobot v3.0, and these recordings have no joint data to "
               "write. Run `lampic audit` instead and filter on clean_episodes in quarantine.json", file=sys.stderr)
         return 2
-    from .engine import _camera_names
-
     if getattr(args, "video_missing_extra", False) and _camera_names(ds):
         # without the decoder the copy would leave out every camera and its camera checks: stop
         print('lampic: this dataset has video, and exporting it needs the video decoder: '
               'pip install "lampic[video]" (or pass --no-video to export the joints only)', file=sys.stderr)
         return 2
     try:
-        from .export import _check_out_dir
-        _check_out_dir(args.out, [ds.root, args.source], args.overwrite, clear=False)
+        if check_out_dir(args.out, ds, args.source, args.overwrite) and args.quarantine \
+                and same_or_nested(args.quarantine, args.out):
+            raise ValueError(f"--overwrite would delete {args.quarantine}, which this export reads. Move it out of "
+                             f"{args.out} first.")
     except ValueError as e:
         print(f"lampic: {e}", file=sys.stderr)
         return 2
 
     try:
         if args.quarantine:
+            qd = quarantine.check_same_dataset(args.quarantine, ds)
             keep, _ = quarantine.load_clean_episodes(args.quarantine, exclude_warn=args.exclude_warn)
-            with open(args.quarantine) as f:
-                qd = json.load(f)
-            if any(d.get("code") == "video.sampled" for d in qd.get("dataset_findings", [])):
+            if not args.no_video and _camera_names(ds) and not (qd.get("summary", {}).get("checks", {}).get("video") or {}).get("ran"):
+                print("lampic: warning: that audit did not check the cameras. For a clean export, audit without "
+                      "--no-video first (or run export without --quarantine).", file=sys.stderr)
+            elif any(d.get("code") == "video.sampled" for d in qd.get("dataset_findings", [])):
                 print("lampic: warning: that audit decoded video for a sample of episodes only, so camera "
                       "problems in the rest were not checked. For a clean export, audit with --full-video "
                       "first (or run export without --quarantine).", file=sys.stderr)
@@ -921,7 +890,7 @@ def _run_export_cmd(args, log) -> int:
 
             res = run_audit(ds, th, workers=args.workers, video=not args.no_video,
                             all_loaded=(eps is None and args.max_episodes is None), progress=progress,
-                    **_check_args(args))
+                            **options)
             drop_set = set(res.quarantined) | (set(res.warned) if args.exclude_warn else set())
             keep = [ep.index for ep in ds.episodes if ep.index not in drop_set]
 
@@ -947,21 +916,22 @@ def _run_export_cmd(args, log) -> int:
             ids = summary["dropped_episodes"]
             print(f"  dropped: {ids[:30]}{' ...' if len(ids) > 30 else ''}")
         for fx in summary.get("video_length_fixes", [])[:10]:
-            how = "padded with its last picture" if fx["frames"] < fx["rows"] else "trimmed"
-            print(f"  episode {fx['episode']} {fx['camera']}: {fx['frames']} pictures for {fx['rows']} rows, {how}")
+            print(f"  episode {fx['episode']} {fx['camera']}: {fx['frames']} pictures for {fx['rows']} rows, "
+                  "so each row got the picture nearest in time")
+        if summary["retimed_episodes"]:
+            print(f"  episodes {summary['retimed_episodes'][:30]}: the recorded clock had holes or jumps. LeRobot needs "
+                  "even steps, so their rows were numbered at the dataset's rate")
         print(f"  wrote {summary['out_dir']}")
     return 0
 
 
 def _run_watch(args: argparse.Namespace) -> int:
-    from .checks.norm import load_norm_stats
-    from .config import Thresholds, apply_overrides
     from .live import LiveSupervisor, OperatorUI, run_lerobot_record_wrapped, watch_folder, write_shift_report
 
     try:
-        th = apply_overrides(Thresholds(), args.set)
-    except Exception as e:
-        print(f"lampic watch: invalid threshold override: {e}", file=sys.stderr)
+        th, options = _read_options(args)
+    except (OSError, ValueError) as e:
+        _err(f"lampic watch: {e}")
         return 2
 
     record_args = list(args.record_args or [])
@@ -977,10 +947,8 @@ def _run_watch(args: argparse.Namespace) -> int:
         source=source_label,
         th=th,
         video=not args.no_video,
-        target=args.target,
-        grippers=args.gripper,
-        norm_stats=load_norm_stats(args.norm_stats) if args.norm_stats else None,
         fail_on=args.fail_on,
+        **options,
     )
     ui = None if args.quiet else OperatorUI(
         beep=args.beep,
@@ -1026,7 +994,9 @@ def _run_watch(args: argparse.Namespace) -> int:
             )
             print(f"  wrote {html_path}\n  wrote {json_path}")
             if stats.get("delete_discarded_command"):
-                print(f"  discarded episodes are still in the dataset; to delete them:\n    {stats['delete_discarded_command']}")
+                where = f"open a terminal in {folder} and run" if (folder := stats["delete_discarded_in"]) else "run"
+                print(f"  discarded episodes are still in the dataset. For a copy without them in "
+                      f"{stats['delete_discarded_to']}, {where}:\n    {stats['delete_discarded_command']}")
 
     return rc
 
@@ -1055,14 +1025,11 @@ def _run_diff_runs_cmd(args, log) -> int:
         _err(f"lampic diff-runs: {e}")
         return 2
     if args.json:
-        print(json.dumps(doc, indent=2))
+        print(_json.dumps(doc))
         return rc
-    n = int(doc["differences_count"])
-    headline = "1 setting differs" if n == 1 else f"{n} settings differ"
-    skipped = [row["setting"] for row in doc["rows"] if row["status"] in ("not available", "not compared")]
-    if skipped:
-        headline += f" (not compared: {', '.join(skipped)})"
-    print(f"{headline}: {doc['good_name']} vs {doc['bad_name']}")
+    print(f"{doc['headline']}: {doc['good_name']} vs {doc['bad_name']}")
+    for note in doc["notes"]:
+        print(f"  note: {note}")
     for row in doc["rows"]:
         if row["status"] == "differs":
             line = f"  - {row['setting']}"
@@ -1130,6 +1097,11 @@ More: lampic audit --help, lampic setup-check --help"""
 def main(argv: list[str] | None = None) -> int:
     from .update_check import Check
 
+    for stream in (sys.stdout, sys.stderr):
+        # a console or a pipe that lacks a letter (Windows, cp1252) shows \\u673a instead of ending the run: a
+        # crash while printing would hide the verdict and change the exit code
+        with contextlib.suppress(AttributeError, ValueError):
+            stream.reconfigure(errors="backslashreplace")
     upd = Check(sys.argv[1:] if argv is None else argv)
     try:
         return _main(argv)
@@ -1170,7 +1142,7 @@ def _main(argv: list[str] | None = None) -> int:
     ex.add_argument("--out", required=True, help="output directory for the clean LeRobot v3.0 dataset")
     ex.add_argument("--quarantine", help="existing quarantine.json (if omitted, runs audit first)")
     ex.add_argument("--exclude-warn", action="store_true", help="also drop warned episodes")
-    ex.add_argument("--chunk-size", type=int, default=1000, help="max files per chunk (default 1000)")
+    ex.add_argument("--chunk-size", type=_above_zero(int), default=1000, help="max files per chunk (default 1000)")
     ex.add_argument("--overwrite", action="store_true",
                     help="replace the output folder if it already has files (never allowed on the source)")
 
@@ -1183,9 +1155,9 @@ def _main(argv: list[str] | None = None) -> int:
     w.add_argument("--no-prompt", action="store_true", help="auto-decide keep/discard without prompting")
     w.add_argument("--prompt-all", action="store_true", help="prompt keep/re-record/discard even on PASS episodes")
     w.add_argument("--no-video", action="store_true", help="skip video decoding during live audits")
-    w.add_argument("--poll", type=float, default=0.4, help="folder poll interval in seconds (default 0.4)")
-    w.add_argument("--max-episodes", type=int, help="stop after auditing N episodes")
-    w.add_argument("--idle-timeout", type=float, help="stop after N seconds with no new episodes")
+    w.add_argument("--poll", type=_above_zero(float), default=0.4, help="folder poll interval in seconds (default 0.4)")
+    w.add_argument("--max-episodes", type=_above_zero(int), help="stop after auditing N episodes")
+    w.add_argument("--idle-timeout", type=_above_zero(float), help="stop after N seconds with no new episodes")
     w.add_argument("--state-topic", help="MCAP: joint state topic")
     w.add_argument("--action-topic", help="MCAP: command/leader topic")
     w.add_argument("--mcap-time", choices=["log", "header"], default="log",
@@ -1222,7 +1194,7 @@ def _main(argv: list[str] | None = None) -> int:
                                   "(default: read from the dataset name)")
     sc.add_argument("--env", choices=["libero"], help="also check the eval script for this env (what the robot gets)")
     sc.add_argument("--episodes", help="e.g. 0-49,60")
-    sc.add_argument("--max-episodes", type=int, help="episodes to read (default 20)")
+    sc.add_argument("--max-episodes", type=_above_zero(int), help="episodes to read (default 20)")
     sc.add_argument("--gripper", action="append", default=None, metavar="NAME",
                     help="state joint name (or index) that is a gripper, if not named so")
     sc.add_argument("--closes-at", type=float, metavar="VALUE",

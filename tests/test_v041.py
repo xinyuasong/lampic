@@ -123,8 +123,7 @@ def test_export_refuses_source_and_nonempty_folders(tmp_path):
     rc, out = _lampic("export", src, "--out", str(busy), "--no-video", "--set", "lag_error_ms=100000")
     assert rc == 2 and "not empty" in out and (busy / "keep.txt").exists()
     rc, out = _lampic("export", src, "--out", str(busy), "--no-video", "--overwrite", "--set", "lag_error_ms=100000")
-    assert rc == 0, out
-    assert not (busy / "keep.txt").exists()
+    assert rc == 2 and "no dataset" in out and (busy / "keep.txt").exists()     # not an export: never emptied
 
 
 def test_export_matches_lerobot_layout(tmp_path):

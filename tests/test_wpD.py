@@ -265,19 +265,20 @@ def test_wpD_cli_missing_policy_exit_2(tmp_path: Path, capsys: pytest.CaptureFix
 
 def test_wpD_unreadable_revision_is_not_a_difference(tmp_path: Path) -> None:
     """A checkpoint revision that could not be read on one side must say 'not available', never 'differs'."""
-    from lampic.diff_runs import _compare_lerobot, _resolve_lerobot_run
+    from lampic.diff_runs.lerobot import compare, resolve
+    from lampic.diff_runs.runfile import RunFile
 
     pol = _make_lerobot_policy(tmp_path / "pol")
     ds = _make_lerobot_dataset(tmp_path / "ds")
-    run = {"name": "r", "stack": "lerobot", "policy": str(pol), "dataset": str(ds), "eval_prompt": "OpenDrawer"}
-    good = _resolve_lerobot_run(dict(run), tmp_path)
-    bad = _resolve_lerobot_run(dict(run), tmp_path)
-    good["checkpoint"]["sha"] = "not available (HfHubHTTPError)"
-    bad["checkpoint"]["sha"] = "f7af588d11aaaaaaaaaa"
-    rows = {r["setting"]: r for r in _compare_lerobot(good, bad)}
-    assert rows["Checkpoint"]["status"] == "not available"
-    assert rows["Checkpoint"]["to_test"] is None
-    assert "not available (HfHubHTTPError)" in rows["Checkpoint"]["good"]
+    run = RunFile(str(tmp_path / "r.json"), "lerobot",
+                  {"name": "r", "policy": str(pol), "dataset": str(ds), "eval_prompt": "OpenDrawer"})
+    good, bad = resolve(run), resolve(run)
+    good.sha = "not available (HfHubHTTPError)"
+    bad.sha = "f7af588d11aaaaaaaaaa"
+    row = next(r for r in compare(good, bad)[0] if r.setting == "Checkpoint")
+    assert row.status == "not available"
+    assert row.to_test is None
+    assert "not available (HfHubHTTPError)" in row.good
 
 
 def test_wpD2_training_eval_settings_and_bookkeeping(tmp_path: Path) -> None:
@@ -374,13 +375,13 @@ def test_wpD2_eval_harness_one_side_and_missing_train_config(tmp_path: Path) -> 
     assert eh["bad"] == "not recorded"
     _assert_clean_report(tmp_path / "out3")
 
-    # Case 5: one folder has no train_config.json -> rows say not compared, exit 0 when nothing else differs
+    # Case 5: one folder has no train_config.json -> rows say not compared, and too little is left to say "nothing differs"
     g5 = tmp_path / "g5.json"
     b5 = tmp_path / "b5.json"
     g5.write_text(json.dumps({"name": "with_tc", "stack": "lerobot", "policy": str(pol_with), "dataset": str(ds)}), encoding="utf-8")
     b5.write_text(json.dumps({"name": "no_tc", "stack": "lerobot", "policy": str(pol_no_tc), "dataset": str(ds)}), encoding="utf-8")
     doc5, rc5 = diff_runs(str(g5), str(b5), str(tmp_path / "out5"))
-    assert rc5 == 0
+    assert rc5 == 2
     by5 = {r["setting"]: r for r in doc5["rows"]}
     assert by5["Batch size"]["status"] == "not compared"
     assert by5["Training steps"]["status"] == "not compared"
@@ -413,4 +414,4 @@ def test_wpD2_other_scalar_leaf_counts(tmp_path: Path) -> None:
     assert rc == 1
     assert "policy.use_amp" in doc["differences"]
     html, _ = _assert_clean_report(tmp_path / "out_leaf")
-    assert "Other settings that differ" in html
+    assert "Other settings in the config files" in html

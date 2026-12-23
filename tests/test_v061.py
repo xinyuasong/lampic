@@ -78,8 +78,7 @@ def test_screen_and_coverage(kind, tmp_path):
             ref = VideoRef("front", "hdf5", path=path, dataset_path="/rgb", timestamps=ep.t)
             if kind == "padded":
                 images = [cv2.imencode(".jpg", f)[1] for f in frames]
-                ref.compress_len = np.array(list(map(len, images)))
-                frames = np.zeros((100, ref.compress_len.max()), np.uint8)
+                frames = np.zeros((100, max(map(len, images))), np.uint8)
                 for row, image in zip(frames, images, strict=True):
                     row[:len(image)] = image
             with h5py.File(path, "w") as f:
@@ -232,4 +231,4 @@ def test_hub_nested_raw_files(monkeypatch, tmp_path):
     monkeypatch.setattr(partial, "_fetch", lambda repo, files, local, rev: fetched.extend(files))
     path = partial.partial_download("org/pack", str(tmp_path), "rev", [1], None, sub="task")
     assert fetched == ["task/episode_10.h5"]
-    assert json.loads((Path(path) / partial.EPISODE_MAP_MARK).read_text()) == {"episode_10.h5": 1}
+    assert json.loads((Path(path) / partial.EPISODE_MAP_MARK).read_text()) == {"episode_2.h5": 0, "episode_10.h5": 1}

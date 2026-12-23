@@ -11,12 +11,14 @@ import contextlib
 import glob
 import json
 import os
+import re
 from typing import Any
 
 import numpy as np
 import pyarrow.parquet as pq
 
-from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoRef
+from .._paths import fill, stays_below
+from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoRef, tasks_per_row
 
 NON_SIGNAL = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
 
@@ -41,18 +43,44 @@ def _names(feature: str, spec: dict[str, Any], dim: int) -> list[str]:
     return [f"{feature}[{i}]" for i in range(dim)]
 
 
+def _read_json(path: str) -> Any:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except ValueError as e:      # cut off, or not UTF-8
+        raise ValueError(f"{os.path.basename(path)} is damaged: {e}") from e
+
+
+def _read_jsonl(path: str) -> tuple[list[dict], list[int]]:
+    """The rows of a .jsonl file, and the numbers of the lines that are damaged (a download cut short ends in one)."""
+    rows, bad = [], []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for no, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                row = None
+            if isinstance(row, dict):
+                rows.append(row)
+            else:
+                bad.append(no)
+    return rows, bad
+
+
+def _damaged(name: str, detail: str, severity: str = ERROR) -> Finding:
+    return Finding("schema", "schema.damaged_metadata", severity, f"meta/{name} is damaged: {detail}")
+
+
 def _aggregate_episode_stats(path: str) -> dict:
     """LeRobot v2.1 keeps per-episode stats in meta/episodes_stats.jsonl and combines them when the
     dataset loads: count-weighted mean, pooled variance, overall min and max. Same here."""
     acc: dict[str, list[dict]] = {}
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            for feat, d in (json.loads(line).get("stats") or {}).items():
-                if isinstance(d, dict):
-                    acc.setdefault(feat, []).append(d)
+    for row in _read_jsonl(path)[0]:
+        for feat, d in (row.get("stats") or {}).items():
+            if isinstance(d, dict):
+                acc.setdefault(feat, []).append(d)
     raw: dict[str, dict] = {}
     for feat, rows in acc.items():
         try:
@@ -83,8 +111,7 @@ def _load_stats(root: str) -> dict[str, dict[str, np.ndarray]]:
     if not os.path.isfile(p):
         pe = os.path.join(root, "meta", "episodes_stats.jsonl")
         return _aggregate_episode_stats(pe) if os.path.isfile(pe) else {}
-    with open(p) as f:
-        raw = json.load(f)
+    raw = _read_json(p)
     out: dict[str, dict[str, np.ndarray]] = {}
     for feat, d in raw.items():
         if not isinstance(d, dict):
@@ -164,6 +191,11 @@ def _episode_from_table(
     names: dict[str, list[str]] = {}
     for feat, spec in features.items():
         dtype = spec.get("dtype")
+        if dtype == "image" and feat not in cols:
+            findings.append(Finding(
+                "schema", "schema.missing_column", ERROR,
+                f"camera '{feat}' is declared in info.json but missing from the parquet data",
+                episode=ep_index, camera=feat))
         if dtype in ("video", "image", "string", "language", "dict", "struct") or feat in NON_SIGNAL:
             continue
         if feat not in cols:
@@ -206,12 +238,26 @@ def _episode_from_table(
     # image features stored inside parquet (dtype "image"): keep as an in-memory frame source
     for feat, spec in features.items():
         if spec.get("dtype") == "image" and feat in cols:
-            frames = []
-            for ts, cell in zip(t, tbl.column(feat).to_pylist(), strict=False):
-                if isinstance(cell, dict) and cell.get("bytes"):
-                    frames.append((float(ts), cell["bytes"]))
-            if frames:
-                videos.append(VideoRef(key=feat, kind="frames", frames=frames))
+            cells = tbl.column(feat).to_pylist()
+            pictures = [cell.get("bytes") if isinstance(cell, dict) else cell for cell in cells]
+            without = [i for i, b in enumerate(pictures) if not (b and isinstance(b, bytes))]
+            gone = set(without)
+            if len(gone) < len(pictures):
+                videos.append(VideoRef(key=feat, kind="frames", frames=[
+                    (float(ts), b) for i, (ts, b) in enumerate(zip(t, pictures, strict=True)) if i not in gone]))
+            if not without:
+                continue
+            if any(isinstance(cells[i], dict) and cells[i].get("path") for i in without):
+                severity, frames = WARN, None
+                what = "only names picture files outside the parquet data, so its pictures were not checked"
+            elif len(without) == len(t):
+                severity, frames = ERROR, None
+                what = f"has no picture in any of its {len(t)} rows"
+            else:
+                severity, frames = ERROR if len(without) >= 3 else WARN, (without[0], without[-1])
+                what = f"has no picture in {len(without)} of its {len(t)} rows (first at frame {without[0]})"
+            findings.append(Finding("schema", "schema.no_pictures", severity, f"camera '{feat}' {what}",
+                                    episode=ep_index, camera=feat, frames=frames))
 
     return Episode(
         index=ep_index, fps=fps, t=t, frame_index=fi, signals=signals, names=names,
@@ -219,21 +265,82 @@ def _episode_from_table(
     )
 
 
+def _task_names(root: str) -> dict[int, str]:
+    """{task_index: task text}, from meta/tasks.jsonl (v2) or meta/tasks.parquet (v3)."""
+    jsonl, table = (os.path.join(root, "meta", f"tasks.{ext}") for ext in ("jsonl", "parquet"))
+    try:
+        if os.path.isfile(table):
+            rows = pq.read_table(table).to_pylist()
+        else:
+            rows = _read_jsonl(jsonl)[0] if os.path.isfile(jsonl) else []
+        # LeRobot v3 keeps the text as the table's pandas index, whose column can have any name
+        return {int(r["task_index"]): next(v for k, v in sorted(r.items(), key=lambda kv: kv[0] != "task")
+                                           if isinstance(v, str)) for r in rows}
+    except Exception:      # odd or damaged: the task text is only copied by export, no check needs it
+        return {}
+
+
+def _set_tasks(ep: Episode, tbl, names: dict[int, str], listed: Any) -> None:
+    """The task text of every row. Without a usable task_index column, the first of the episode's LISTED tasks."""
+    if names and "task_index" in tbl.column_names:
+        ids = tbl.column("task_index").to_pylist()
+        if ids and all(i in names for i in set(ids)):
+            ep.tasks, ep.task_row = tasks_per_row([names[i] for i in ids])
+            return
+    ep.tasks = [t for t in listed if isinstance(t, str)] if isinstance(listed, (list, tuple)) else []
+
+
+def _measured_fps(root: str) -> float | None:
+    """The frame rate the timestamps show, from the first data file that has usable ones."""
+    for fp in sorted(glob.glob(os.path.join(root, "data", "*", "*.parquet")))[:10]:
+        try:
+            t = pq.read_table(fp, columns=["timestamp"]).column("timestamp").to_numpy(zero_copy_only=False)
+            dt = np.diff(t.astype(np.float64).reshape(-1))
+        except Exception:
+            continue
+        dt = dt[np.isfinite(dt) & (dt > 0)]
+        if len(dt):
+            return round(1.0 / float(np.median(dt)), 2)
+    return None
+
+
+def _read_fps(root: str, info: dict, ds_findings: list[Finding]) -> float:
+    if "fps" not in info:
+        return 30.0
+    raw = info["fps"]
+    try:
+        fps = float("nan") if isinstance(raw, bool) else float(raw)
+    except (TypeError, ValueError):
+        fps = float("nan")
+    if np.isfinite(fps) and fps > 0:
+        return fps
+    got = _measured_fps(root)
+    fps = got or 30.0
+    ds_findings.append(Finding(
+        "schema", "schema.bad_fps", ERROR,
+        f"info.json says fps = {raw!r}, which is not a frame rate. "
+        + (f"The checks used {fps:g}, measured from the timestamps" if got else "The checks used 30")))
+    return fps
+
+
 def load_lerobot(root: str, episodes: list[int] | None = None, max_episodes: int | None = None,
                  video: bool = True) -> Dataset:
-    with open(os.path.join(root, "meta", "info.json")) as f:
-        info = json.load(f)
+    info = _read_json(os.path.join(root, "meta", "info.json"))
     version = str(info.get("codebase_version", "unknown"))
-    fps = float(info.get("fps") or 30)
     features: dict[str, Any] = info.get("features", {})
     # with video off, mp4 files are neither needed nor downloaded: don't look for them
     video_keys = [k for k, v in features.items() if v.get("dtype") == "video"] if video else []
     ds_findings: list[Finding] = []
-    stats = _load_stats(root)
+    fps = _read_fps(root, info, ds_findings)
+    try:
+        stats = _load_stats(root)
+    except (ValueError, AttributeError) as e:
+        stats = {}
+        ds_findings.append(_damaged("stats.json", f"{e}. Training code that normalizes with it stops or reads wrong "
+                                                  "values; the stored statistics were not checked"))
     mark = os.path.join(root, "meta", ".lampic_skipped.json")
     if not stats and os.path.isfile(mark):
-        with open(mark) as f:
-            mb = json.load(f).get("episodes_stats.jsonl", 0) / 1e6
+        mb = _read_json(mark).get("episodes_stats.jsonl", 0) / 1e6
         ds_findings.append(Finding("flat", "flat.stats_skipped", INFO,
                                    f"meta/episodes_stats.jsonl is {mb:.0f} MB, so it was not downloaded for a partial "
                                    f"audit and the stored statistics were not checked. Audit the full dataset to check them"))
@@ -301,8 +408,7 @@ def _orphan_data_files(root: str, info: dict) -> list[Finding]:
     Tools that read every data file get rows from episodes that are not in the metadata."""
     listing = os.path.join(root, "meta", ".lampic_data_files.json")
     if os.path.isfile(listing):  # partial download: the repo's own list of data files
-        with open(listing) as f:
-            remote = json.load(f).get("files", [])
+        remote = _read_json(listing).get("files", [])
         files = [os.path.join(root, p) for p, _ in remote]
         sizes = {os.path.normpath(os.path.join(root, p)): n for p, n in remote}
     else:
@@ -317,7 +423,7 @@ def _orphan_data_files(root: str, info: dict) -> list[Finding]:
             t = pq.read_table(m, columns=["data/chunk_index", "data/file_index"]).to_pylist()
         except Exception:
             return []
-        used |= {os.path.normpath(os.path.join(root, tpl.format(chunk_index=int(r["data/chunk_index"]),
+        used |= {os.path.normpath(os.path.join(root, fill(tpl, chunk_index=int(r["data/chunk_index"]),
                                                                   file_index=int(r["data/file_index"]))))
                  for r in t if r["data/chunk_index"] is not None and r["data/file_index"] is not None}
     orphan = [f for f in files if os.path.normpath(f) not in used]
@@ -341,16 +447,23 @@ def _select(all_ids: list[int], episodes: list[int] | None, max_episodes: int | 
 
 
 def _load_v2(root, info, fps, features, video_keys, episodes, max_episodes, ds_findings):
-    meta_rows = []
+    meta_rows: list[dict] = []
     p = os.path.join(root, "meta", "episodes.jsonl")
     if os.path.isfile(p):
-        with open(p) as f:
-            meta_rows = [json.loads(line) for line in f if line.strip()]
-    lengths = {int(r["episode_index"]): int(r.get("length", -1)) for r in meta_rows}
+        meta_rows, bad = _read_jsonl(p)
+        good = [r for r in meta_rows if isinstance(r.get("episode_index"), int)]
+        if bad or len(good) < len(meta_rows):
+            ds_findings.append(_damaged("episodes.jsonl", (
+                f"line {bad[0]} can't be read" if bad else "a line names no episode")
+                + ". LeRobot can't load the dataset, and an episode named there may be missing from this audit"))
+        meta_rows = good
+    lengths = {r["episode_index"]: int(-1 if r.get("length") is None else r["length"]) for r in meta_rows}
+    listed = {r["episode_index"]: r.get("tasks") for r in meta_rows}
+    task_names = _task_names(root)
     if len(meta_rows) > len(lengths):
         seen: dict[int, int] = {}
         for r in meta_rows:
-            seen[int(r["episode_index"])] = seen.get(int(r["episode_index"]), 0) + 1
+            seen[r["episode_index"]] = seen.get(r["episode_index"], 0) + 1
         dup = sorted(i for i, c in seen.items() if c > 1)
         ds_findings.append(Finding(
             "schema", "schema.duplicate_episode_meta", WARN,
@@ -360,14 +473,24 @@ def _load_v2(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
     data_tpl = info.get("data_path", "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet")
     video_tpl = info.get("video_path") or "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
     chunks_size = int(info.get("chunks_size", 1000))
+    on_disk = {int(m[1]) for fp in glob.glob(os.path.join(root, "data", "*", "episode_*.parquet"))
+               if (m := re.fullmatch(r"episode_(\d+)\.parquet", os.path.basename(fp)))}
     if not lengths:
-        for fp in glob.glob(os.path.join(root, "data", "*", "episode_*.parquet")):
-            i = int(os.path.basename(fp).split("_")[1].split(".")[0])
-            lengths[i] = -1
+        lengths = dict.fromkeys(on_disk, -1)
+    elif episodes is None and max_episodes is None and (extra := sorted(on_disk - set(lengths))):
+        ds_findings.append(Finding(
+            "schema", "schema.orphan_data_files", WARN,
+            f"{len(extra)} data files are not listed in meta/episodes.jsonl (episodes {_ranges(extra)}), so they were "
+            "not checked and LeRobot skips them: a recording that was never finished, or files left after an edit",
+            value=float(len(extra))))
     out = []
     for i in _select(list(lengths), episodes, max_episodes):
         chunk = i // chunks_size
-        fp = os.path.join(root, data_tpl.format(episode_chunk=chunk, episode_index=i))
+        rel = fill(data_tpl, episode_chunk=chunk, episode_index=i)
+        fp = _below(root, rel)
+        if fp is None:
+            ds_findings.append(_bad_path(rel, i))
+            continue
         if not os.path.isfile(fp):
             ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
                                        f"data file missing: {os.path.relpath(fp, root)}", episode=i))
@@ -380,16 +503,32 @@ def _load_v2(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
             continue
         vids = []
         for k in video_keys:
-            vp = os.path.join(root, video_tpl.format(episode_chunk=chunk, video_key=k, episode_index=i))
-            if os.path.isfile(vp):
+            vrel = fill(video_tpl, episode_chunk=chunk, video_key=k, episode_index=i)
+            vp = _below(root, vrel)
+            if vp is None:
+                ds_findings.append(_bad_path(vrel, i, k))
+            elif os.path.isfile(vp):
                 vids.append(VideoRef(key=k, kind="mp4", path=vp, from_ts=0.0, to_ts=None))
             else:
                 ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
                                            f"video file missing: {os.path.relpath(vp, root)}",
                                            episode=i, camera=k))
         L = lengths.get(i, -1)
-        out.append(_episode_from_table(tbl, i, fps, features, vids, L if L >= 0 else None))
+        ep = _episode_from_table(tbl, i, fps, features, vids, L if L >= 0 else None)
+        _set_tasks(ep, tbl, task_names, listed.get(i))
+        out.append(ep)
     return out
+
+
+def _below(root: str, rel: str) -> str | None:
+    """root/rel, or None when REL (built from info.json, which a stranger wrote) points out of the dataset."""
+    return os.path.normpath(os.path.join(root, rel)) if stays_below(rel) else None
+
+
+def _bad_path(rel: str, episode: int, camera: str | None = None) -> Finding:
+    return Finding("schema", "schema.bad_path", ERROR,
+                   f"meta/info.json points outside the dataset folder ({rel!r}), so this file was not read",
+                   episode=episode, camera=camera)
 
 
 def _ranges(ids: list[int]) -> str:
@@ -401,6 +540,33 @@ def _ranges(ids: list[int]) -> str:
             out.append(str(a) if a == x else f"{a}-{x}")
             a = None
     return ", ".join(out)
+
+
+class _DataFile:
+    """One v3 data file, with the rows of each episode found once. Asking the whole file again for every episode
+    takes minutes on files that hold thousands of episodes."""
+
+    def __init__(self, table) -> None:
+        self.table = table
+        col = table.column("episode_index").to_numpy()
+        order = np.argsort(col, kind="stable")
+        ids, first = np.unique(col[order], return_index=True)
+        self._where = dict(zip(ids.tolist(), np.split(order, first[1:]), strict=True)) if len(ids) else {}
+
+    def rows(self, episode: int):
+        where = self._where.get(episode)
+        if where is None:
+            return self.table.slice(0, 0)
+        if where[-1] - where[0] + 1 == len(where):      # next to each other: no copy
+            return self.table.slice(int(where[0]), len(where))
+        return self.table.take(where)
+
+
+def _open_data(path: str) -> _DataFile | Exception:
+    try:
+        return _DataFile(pq.read_table(path))
+    except Exception as e:  # truncated or corrupt parquet
+        return e
 
 
 def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_findings):
@@ -423,7 +589,11 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
     rows = meta.to_pylist()
     cands: dict[int, list[dict]] = {}
     for r in rows:
-        cands.setdefault(int(r["episode_index"]), []).append(r)
+        if r.get("episode_index") is not None:
+            cands.setdefault(int(r["episode_index"]), []).append(r)
+    nameless = sum(r.get("episode_index") is None for r in rows)
+    if nameless:
+        ds_findings.append(_damaged("episodes", f"{nameless} rows name no episode, so they were skipped"))
     by_ep = {i: c[0] for i, c in cands.items()}
     _span = ("length", "dataset_from_index", "dataset_to_index")
     clash = sorted(i for i, c in cands.items() if len({tuple(r.get(k) for k in _span) for r in c}) > 1)
@@ -451,7 +621,8 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
     data_tpl = info.get("data_path", "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet")
     video_tpl = info.get("video_path", "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4")
 
-    table_cache: dict[str, Any] = {}
+    task_names = _task_names(root)
+    cached: tuple[str, _DataFile | Exception] | None = None      # one file in memory at a time
     ep_where: dict[int, str] | None = None
     stale: list[tuple[int, str, str]] = []
     unchecked: list[int] = []
@@ -462,50 +633,43 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
             ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
                                        "episode metadata names no data file", episode=i))
             continue
-        fp = os.path.join(root, data_tpl.format(chunk_index=int(r["data/chunk_index"]),
-                                                file_index=int(r["data/file_index"])))
+        rel = fill(data_tpl, chunk_index=int(r["data/chunk_index"]), file_index=int(r["data/file_index"]))
+        fp = _below(root, rel)
+        if fp is None:
+            ds_findings.append(_bad_path(rel, i))
+            continue
         if not os.path.isfile(fp):
             ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
                                        f"data file missing: {os.path.relpath(fp, root)}", episode=i))
             continue
-        if fp not in table_cache:
-            table_cache.clear()  # keep one file in memory at a time
-            try:
-                table_cache[fp] = pq.read_table(fp)
-            except Exception as e:  # truncated or corrupt parquet
-                table_cache[fp] = e
-        tbl = table_cache[fp]
-        if isinstance(tbl, Exception):
+        if cached is None or cached[0] != fp:
+            cached = fp, _open_data(fp)
+        if isinstance(cached[1], Exception):
             ds_findings.append(Finding("schema", "schema.unreadable_file", ERROR,
-                                       f"cannot read {os.path.relpath(fp, root)}: {tbl}", episode=i))
+                                       f"cannot read {os.path.relpath(fp, root)}: {cached[1]}", episode=i))
             continue
-        ep_col = tbl.column("episode_index").to_numpy()
-        sel = np.nonzero(ep_col == i)[0]
-        if not len(sel):
+        sub = cached[1].rows(i)
+        if not len(sub):
             # the episode may sit in another data file than meta/episodes says (stale data/file_index)
             if ep_where is None:
                 ep_where = _episode_file_map(root)
             alt = ep_where.get(i)
             if alt and alt != fp:
                 stale.append((i, os.path.relpath(fp, root), os.path.relpath(alt, root)))
-                table_cache.clear()
-                try:
-                    table_cache[alt] = tbl = pq.read_table(alt)
-                except Exception as e:
+                cached = alt, _open_data(alt)
+                if isinstance(cached[1], Exception):
                     ds_findings.append(Finding("schema", "schema.unreadable_file", ERROR,
-                                               f"cannot read {os.path.relpath(alt, root)}: {e}", episode=i))
+                                               f"cannot read {os.path.relpath(alt, root)}: {cached[1]}", episode=i))
                     continue
-                ep_col = tbl.column("episode_index").to_numpy()
-                sel = np.nonzero(ep_col == i)[0]
-        if not len(sel) and stale and i not in ep_where and len(ep_where) < len(cands):
+                sub = cached[1].rows(i)
+        if not len(sub) and stale and i not in ep_where and len(ep_where) < len(cands):
             unchecked.append(i)  # stale index and only part of the data files are here: can't tell
             continue
-        if not len(sel):
+        if not len(sub):
             ds_findings.append(Finding("schema", "schema.no_rows", ERROR,
                                        f"episode {i} is listed in meta/episodes but has no rows in "
                                        f"{os.path.relpath(fp, root)}", episode=i))
             continue
-        sub = tbl.take(sel)
         if len(cands[i]) > 1 and "index" in sub.column_names:
             idx0 = int(sub.column("index").to_numpy().min())
             r = next((c for c in cands[i] if c.get("dataset_from_index") == idx0), r)
@@ -516,26 +680,32 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
                 ds_findings.append(Finding("schema", "schema.missing_video_meta", ERROR,
                                            f"no video metadata for camera {k}", episode=i, camera=k))
                 continue
-            if r.get(ck) is None or r.get(fk) is None or r.get(f"videos/{k}/from_timestamp") is None:
+            start, end = r.get(f"videos/{k}/from_timestamp"), r.get(f"videos/{k}/to_timestamp")
+            if r.get(ck) is None or r.get(fk) is None or start is None:
                 # Some v3 datasets leave a camera's columns empty for episodes
                 # that camera did not record (BEHAVIOR-1K does this).
                 ds_findings.append(Finding("schema", "schema.missing_video_meta", WARN,
                                            f"camera {k} has no video for this episode (empty metadata)",
                                            episode=i, camera=k))
                 continue
-            vp = os.path.join(root, video_tpl.format(video_key=k, chunk_index=int(r[ck]), file_index=int(r[fk])))
+            vrel = fill(video_tpl, video_key=k, chunk_index=int(r[ck]), file_index=int(r[fk]))
+            vp = _below(root, vrel)
+            if vp is None:
+                ds_findings.append(_bad_path(vrel, i, k))
+                continue
             if not os.path.isfile(vp):
                 ds_findings.append(Finding("schema", "schema.missing_file", ERROR,
                                            f"video file missing: {os.path.relpath(vp, root)}",
                                            episode=i, camera=k))
                 continue
             vids.append(VideoRef(key=k, kind="mp4", path=vp,
-                                 from_ts=float(r[f"videos/{k}/from_timestamp"]),
-                                 to_ts=float(r[f"videos/{k}/to_timestamp"])))
+                                 from_ts=float(start),
+                                 to_ts=float(end) if end is not None else float(start) + len(sub) / fps))
         L = int(r["length"]) if r.get("length") is not None else None
         ep = _episode_from_table(sub, i, fps, features, vids, L)
+        _set_tasks(ep, sub, task_names, r.get("tasks"))
         lo, hi = r.get("dataset_from_index"), r.get("dataset_to_index")
-        if lo is not None and hi is not None and "index" in sub.column_names and len(sel):
+        if lo is not None and hi is not None and "index" in sub.column_names:
             idx = sub.column("index").to_numpy()
             if int(idx.min()) != int(lo) or int(idx.max()) + 1 != int(hi):
                 ep.load_findings.append(Finding(

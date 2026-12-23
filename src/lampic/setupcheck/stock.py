@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -41,36 +40,41 @@ STOCK_REPOS: dict[str, tuple[str, str, str, str]] = {
 }
 
 
-def _git(cmd: list[str], cwd: Path) -> str:
-    res = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True)
-    return res.stdout.strip()
+def _git(cwd: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", env=env).stdout.strip()
 
 
 def ensure_stock_repo(name: str, cache_dir: str | None = None) -> tuple[str, str, str, str]:
-    """Ensure pinned stock checkout NAME exists in cache; return (path, repo_slug, short_commit, stack)."""
+    """The pinned checkout NAME, exactly as published: (path, repo_slug, short_commit, stack). Fetched on first use and
+    kept in the cache folder. A folder there with anything else in it is reported, never deleted or overwritten."""
     if name not in STOCK_REPOS:
         raise ValueError(f"unknown --stock {name!r}; expected one of: {', '.join(STOCK_REPOS)}")
     slug, url, commit, stack = STOCK_REPOS[name]
     short = commit[:7]
-    base = Path(cache_dir) if cache_dir else Path(os.path.expanduser("~/.cache/lampic"))
-    dest = base / "stock" / name
-    if dest.exists():
-        try:
-            head = _git(["git", "rev-parse", "HEAD"], cwd=dest)
-            if head.startswith(short) or commit.startswith(head):
-                return str(dest), slug, short, stack
-        except (subprocess.CalledProcessError, OSError):
-            pass
-        shutil.rmtree(dest)
-
+    dest = (Path(cache_dir) if cache_dir else Path.home() / ".cache" / "lampic") / "stock" / name
     dest.mkdir(parents=True, exist_ok=True)
     try:
-        _git(["git", "init"], cwd=dest)
-        _git(["git", "remote", "add", "origin", url], cwd=dest)
-        _git(["git", "fetch", "--depth", "1", "origin", commit], cwd=dest)
-        _git(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=dest)
+        if not (dest / ".git").exists():
+            if inside := sorted(p.name for p in dest.iterdir()):
+                raise RuntimeError(f"{dest} is not a checkout lampic made (it holds {', '.join(inside[:3])}). Move it away, "
+                                   f"or pass --repo to check that folder")
+            _git(dest, "init", "-q")
+        if changed := _git(dest, "status", "--porcelain", "--untracked-files=all"):
+            first = changed.splitlines()[0].split(maxsplit=1)[-1]
+            raise RuntimeError(f"the copy of {slug} in {dest} was changed ({first}), so it is not the published code. Pass "
+                               f"--repo {dest} to check it as it is, or delete that folder to fetch it again")
+        try:
+            head = _git(dest, "rev-parse", "--verify", "-q", "HEAD")
+        except subprocess.CalledProcessError:       # new, or a first fetch that was interrupted
+            head = ""
+        if head != commit:
+            _git(dest, "fetch", "-q", "--depth", "1", url, commit)
+            _git(dest, "checkout", "-q", "--detach", commit)
+    except FileNotFoundError as ex:
+        raise RuntimeError("--stock needs git, which was not found on this computer") from ex
     except subprocess.CalledProcessError as ex:
-        shutil.rmtree(dest, ignore_errors=True)
         detail = (ex.stderr or ex.stdout or str(ex)).strip()
         raise RuntimeError(f"could not fetch stock {slug}@{short}: {detail}") from ex
     return str(dest), slug, short, stack

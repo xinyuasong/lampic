@@ -2,7 +2,7 @@
 
 Train side: the dataset key -> OXE_STANDARDIZATION_TRANSFORMS entry -> that transform function,
 run on the recording's actions (prismatic/vla/datasets/rlds/oxe/transforms.py).
-Deploy side: the `action = f(action)` calls the eval script makes before env.step, for
+Deploy side: everything the eval script does to the action between the model and env.step, for
 model_family == "openvla" (experiments/robot/<env>/run_<env>_eval.py, robot_utils.py)."""
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .pyreplay import Module, Replayer, Step, Unsupported
+from .evalpath import Edit, EvalPath
+from .pyreplay import Module, Replayer, StandIn, Step, Unsupported, relative
 
 TRANSFORMS = "prismatic/vla/datasets/rlds/oxe/transforms.py"
 DATA_UTILS = "prismatic/vla/datasets/rlds/utils/data_utils.py"
@@ -84,31 +85,27 @@ class Registry:
     def_line: int      # transform function
 
 
-@dataclass
-class DeployCall:
-    func: str
-    file: str
-    line: int
-    text: str
-
-
 class OpenVLA:
     def __init__(self, repo: str, env: str | None = None):
         self.repo = repo
-        p = lambda rel: os.path.join(repo, rel)  # noqa: E731
-        missing = [rel for rel in (TRANSFORMS, DATA_UTILS) if not os.path.isfile(p(rel))]
+        missing = [rel for rel in (TRANSFORMS, DATA_UTILS) if not self._has(rel)]
         if missing:
             raise FileNotFoundError(f"not an OpenVLA checkout (missing {', '.join(missing)}): {repo}")
-        self.transforms = Module.parse(p(TRANSFORMS))
-        self.data_utils = Module.parse(p(DATA_UTILS))
-        self.robot_utils = Module.parse(p(ROBOT_UTILS)) if os.path.isfile(p(ROBOT_UTILS)) else None
+        self.transforms = self._read(TRANSFORMS)
+        self.data_utils = self._read(DATA_UTILS)
         self.env = env
-        ev = EVAL_SCRIPTS.get(env or "")
-        self.eval = Module.parse(p(ev)) if ev and os.path.isfile(p(ev)) else None
+        script = EVAL_SCRIPTS.get(env or "")
+        self.eval_script = script if script and self._has(script) else None
+        self._path: EvalPath | None = None
 
-    def _opt(self, rel: str):
-        path = os.path.join(self.repo, rel)
-        return Module.parse(path) if os.path.isfile(path) else None
+    def _has(self, rel: str) -> bool:
+        return os.path.isfile(os.path.join(self.repo, rel))
+
+    def _read(self, rel: str) -> Module:
+        return Module.parse(os.path.join(self.repo, rel), self.repo)
+
+    def _opt(self, rel: str) -> Module | None:
+        return self._read(rel) if self._has(rel) else None
 
     # ---- what happens to the gripper value between the transform and the model
     def gripper_normalization(self, key: str) -> tuple[bool | None, str]:
@@ -157,10 +154,10 @@ class OpenVLA:
         return float(lo.value), float(hi.value), f"{TOKENIZER}:{clip.lineno if clip else init.lineno}"
 
     def has_regression_head(self) -> bool:
-        return os.path.isfile(os.path.join(self.repo, ACTION_HEADS))
+        return self._has(ACTION_HEADS)
 
     def rel(self, path: str) -> str:
-        return os.path.relpath(path, self.repo)
+        return relative(path, self.repo)
 
     # ---- train side
     def registry(self) -> dict[str, Registry]:
@@ -181,11 +178,14 @@ class OpenVLA:
             raise KeyError(key)
         rp = Replayer([self.transforms, self.data_utils], NATIVES)
         traj = {"action": np.array(action, dtype=np.float64),
-                "observation": {"state": None if state is None else np.array(state, dtype=np.float64)}}
+                "observation": {} if state is None else {"state": np.array(state, dtype=np.float64)}}
         rp.call_function(reg.func, [traj])
         out = np.asarray(traj["action"], dtype=np.float64)
         if out.ndim != 2:
             raise Unsupported("an action that is not a 2-D array after the transform", reg.file, reg.def_line)
+        if len(out) != len(action) or not np.isfinite(out[:, -1]).all():
+            raise Unsupported("a transform that drops frames or gives a gripper value that is not a number",
+                              reg.file, reg.def_line)
         fn = self.transforms.funcs[reg.func]
         end = max(getattr(n, "lineno", 0) for n in ast.walk(fn))
         steps, seen = [], set()
@@ -196,40 +196,24 @@ class OpenVLA:
         return out[:, -1], steps
 
     # ---- deploy side
-    def deploy_calls(self) -> list[DeployCall]:
-        """`action = f(action, ...)` in the eval script, in source order, where f is a robot_utils
-        function and the call is not inside a branch for another model family."""
-        if self.eval is None or self.robot_utils is None:
-            return []
-        calls: list[DeployCall] = []
+    def deploy_edits(self, value: float, width: int = 7) -> tuple[float, list[Edit]]:
+        """(the gripper command env.step() gets when the model says VALUE, the lines that made it)."""
+        if self._path is None:
+            assert self.eval_script is not None
+            helpers = [m for m in [self._opt(ROBOT_UTILS)] if m is not None]
+            cfg = StandIn(model_family="openvla")
+            self._path = EvalPath(self._read(self.eval_script), helpers, {"cfg": cfg, "args": cfg}, NATIVES)
+        a = np.zeros(width)
+        a[-1] = value
+        out, edits = self._path.run(a)
+        return float(out[-1]), edits
 
-        def visit(nodes, blocked):
-            for st in nodes:
-                if isinstance(st, ast.If):
-                    t = ast.unparse(st.test)
-                    other = "model_family" in t and '"openvla"' not in t and "'openvla'" not in t
-                    visit(st.body, blocked or other)
-                    visit(st.orelse, blocked)
-                    continue
-                if (not blocked and isinstance(st, ast.Assign) and isinstance(st.value, ast.Call)
-                        and getattr(st.value.func, "id", None) in self.robot_utils.funcs
-                        and st.value.args and getattr(st.value.args[0], "id", None) == "action"
-                        and any(getattr(t, "id", None) == "action" for t in st.targets)):
-                    calls.append(DeployCall(st.value.func.id, self.rel(self.eval.path), st.lineno, self.eval.src(st)))
-                for name in ("body", "orelse", "finalbody", "handlers"):
-                    sub = getattr(st, name, None)
-                    if isinstance(sub, list) and sub and not isinstance(st, ast.If):
-                        visit(sub, blocked)
-        visit(self.eval.tree.body, False)
-        return calls
-
-    def deploy(self, model_values: list[float], width: int = 7) -> tuple[np.ndarray, list[DeployCall]]:
-        calls = self.deploy_calls()
-        a = np.zeros((len(model_values), width))
-        a[:, -1] = model_values
-        rp = Replayer([self.robot_utils], NATIVES)
-        for c in calls:
-            st = next(n for n in ast.walk(self.eval.tree) if isinstance(n, ast.Assign) and n.lineno == c.line)
-            kwargs = {k.arg: rp.expr(self.eval, k.value, {}) for k in st.value.keywords if k.arg}
-            a = rp.call_function(c.func, [a], kwargs)
-        return a[:, -1], calls
+    def deploy(self, values: np.ndarray, most: int = 2000) -> np.ndarray:
+        """The gripper command for each of VALUES. The script handles one action at a time, so each different value
+        is replayed once; with more than MOST of them, each takes the result of the nearest of MOST steps."""
+        values = np.asarray(values, dtype=np.float64)
+        distinct, back = np.unique(values, return_inverse=True)
+        if len(distinct) > most:
+            distinct = np.linspace(distinct[0], distinct[-1], most)
+            back = np.rint((values - distinct[0]) / (distinct[1] - distinct[0])).astype(int)
+        return np.array([self.deploy_edits(v)[0] for v in distinct])[back.reshape(-1)]

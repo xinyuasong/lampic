@@ -12,29 +12,23 @@ from typing import Any
 
 import numpy as np
 
-from ..checks import gripper as G
 from ..checks.norm import load_norm_stats
-from ..context import build_context
 from ..schema import Dataset
-from .check import SetupResult, _fmt
-from .pyreplay import Module, Replayer, Step, Unsupported
+from .evalpath import EvalPath
+from .groot import libero_fault
+from .pyreplay import Module, Replayer, StandIn, Step, Unsupported, find_up, relative
+from .recording import Gripper, NotTold, closes_line, how_known, read_gripper
+from .result import SetupResult
+from .result import fmt as _fmt
 
-CONFIG_REL = os.path.join("src", "openpi", "training", "config.py")
-POLICIES_DIR_REL = os.path.join("src", "openpi", "policies")
-LIBERO_EVAL_REL = os.path.join("examples", "libero", "main.py")
+CONFIG_REL = "src/openpi/training/config.py"
+POLICIES_DIR_REL = "src/openpi/policies"
+LIBERO_EVAL_REL = "examples/libero/main.py"
 
 
-def find_openpi_repo(start: str, levels: int = 6) -> str | None:
+def find_openpi_repo(start: str) -> str | None:
     """Return the OpenPI checkout containing START (or START itself), or None."""
-    d = os.path.abspath(start)
-    for _ in range(levels):
-        if os.path.isfile(os.path.join(d, CONFIG_REL)):
-            return d
-        parent = os.path.dirname(d)
-        if parent == d:
-            break
-        d = parent
-    return None
+    return find_up(start, lambda d: os.path.isfile(os.path.join(d, CONFIG_REL)))
 
 
 def make_bool_mask(*dims: int) -> tuple[bool, ...]:
@@ -75,36 +69,15 @@ class PipelineSpec:
     delta_line: int | None = None
     repack_actions_key: str = "actions"
     repack_state_key: str = "state"
+    unread: list[str] = field(default_factory=list)     # transforms behind a condition lampic can't evaluate
 
 
 def _literal(node: ast.AST) -> tuple[bool, Any]:
-    """Safely evaluate simple AST literals (constants, unary minus, lists/tuples/dicts)."""
-    if isinstance(node, ast.Constant):
-        return True, node.value
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        ok, v = _literal(node.operand)
-        if ok and isinstance(v, (int, float)):
-            return True, -v
-    if isinstance(node, (ast.List, ast.Tuple)):
-        items = []
-        for e in node.elts:
-            ok, v = _literal(e)
-            if not ok:
-                return False, None
-            items.append(v)
-        return True, tuple(items) if isinstance(node, ast.Tuple) else items
-    if isinstance(node, ast.Dict):
-        d = {}
-        for k, v in zip(node.keys, node.values, strict=False):
-            if k is None:
-                return False, None
-            ok1, kv = _literal(k)
-            ok2, vv = _literal(v)
-            if not (ok1 and ok2):
-                return False, None
-            d[kv] = vv
-        return True, d
-    return False, None
+    """(is it a plain value written out in the code, the value)."""
+    try:
+        return True, ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return False, None
 
 
 class OpenPI:
@@ -113,15 +86,12 @@ class OpenPI:
         self.config_path = os.path.join(self.repo, CONFIG_REL)
         if not os.path.isfile(self.config_path):
             raise FileNotFoundError(f"not an OpenPI checkout (missing {CONFIG_REL}): {self.repo}")
-        self.config_mod = Module.parse(self.config_path)
+        self.config_mod = Module.parse(self.config_path, self.repo)
         self._configs: dict[str, TrainConfigSpec] | None = None
         self._classes: dict[str, ast.ClassDef] | None = None
 
     def rel(self, path: str) -> str:
-        try:
-            return os.path.relpath(path, self.repo)
-        except ValueError:
-            return path
+        return relative(path, self.repo)
 
     def classes(self) -> dict[str, ast.ClassDef]:
         if self._classes is None:
@@ -238,6 +208,7 @@ class OpenPI:
         outputs_kw: dict[str, Any] = {}
         delta_mask: tuple[bool, ...] | None = None
         delta_line: int | None = None
+        unread: list[str] = []
 
         # Walk create() statements in order
         def _eval_flag(test: ast.expr) -> bool | None:
@@ -260,6 +231,12 @@ class OpenPI:
                         _scan_block(st.body)
                     elif cond is False:
                         _scan_block(st.orelse)
+                    else:
+                        made = {self._call_name(c) for c in ast.walk(st) if isinstance(c, ast.Call)}
+                        if "Group" in made and any(n.endswith("Inputs") or n.endswith("Outputs") for n in made):
+                            raise Unsupported(f"transforms that depend on {ast.unparse(st.test)}", rel_cfg, st.lineno)
+                        if made & {"DeltaActions", "make_bool_mask", "RepackTransform"}:
+                            unread.append(f"{rel_cfg}:{st.lineno}: if {ast.unparse(st.test)}: ...")
                     continue
                 # Check for RepackTransform inside create()
                 for call in ast.walk(st):
@@ -273,7 +250,6 @@ class OpenPI:
                         if rs:
                             repack_state = rs
                     elif cname == "Group":
-                        self._extract_group_transforms(call, fields, rel_cfg)
                         pm, ic, ik, oc, okw = self._extract_group_transforms(call, fields, rel_cfg)
                         if pm:
                             policy_mod = pm
@@ -320,6 +296,7 @@ class OpenPI:
             outputs_kwargs=outputs_kw,
             delta_mask=delta_mask,
             delta_line=delta_line,
+            unread=unread,
             repack_actions_key=repack_actions,
             repack_state_key=repack_state,
         )
@@ -415,7 +392,7 @@ class OpenPI:
         path = os.path.join(self.repo, POLICIES_DIR_REL, f"{pipe.policy_module}.py")
         if not os.path.isfile(path):
             raise Unsupported(f"policy file {self.rel(path)} not found", pipe.config_file, pipe.data_line)
-        return Module.parse(path)
+        return Module.parse(path, self.repo)
 
     def _find_class_method(self, mod: Module, cls_name: str, method: str = "__call__") -> tuple[ast.ClassDef, ast.FunctionDef]:
         for n in mod.tree.body:
@@ -448,11 +425,6 @@ class OpenPI:
         attrs.update(pipe.inputs_kwargs)
         attrs.setdefault("model_type", "PI0")
 
-        class _SelfObj:
-            def __init__(self, d: dict[str, Any]):
-                for k, v in d.items():
-                    setattr(self, k, v)
-
         dummy_img = np.zeros((4, 4, 3), dtype=np.uint8)
         if pipe.policy_module == "aloha_policy":
             # Replay _decode_state and _encode_actions_inv from user's aloha_policy.py
@@ -480,14 +452,10 @@ class OpenPI:
                 "actions": np.asarray(actions, dtype=np.float64).copy(),
                 "prompt": "task",
             }
-            res = rep._run_func(
-                mod,
-                call_fn,
-                [_SelfObj(attrs), data_in],
-                extra_env={"_model": type("_M", (), {"ModelType": type("_MT", (), {"PI0_FAST": "PI0_FAST", "PI0": "PI0"})})()},
-            )
-            st_out = np.asarray(res["state"], dtype=np.float64)
-            ac_out = np.asarray(res["actions"], dtype=np.float64)
+            model_types = {t: t for t in ("PI0", "PI05", "PI0_FAST")}
+            res = rep._run_func(mod, call_fn, [StandIn(**attrs), data_in],
+                                extra_env={"_model": StandIn(ModelType=StandIn(**model_types))})
+            st_out, ac_out = (self._array(res, key, mod, call_fn) for key in ("state", "actions"))
             steps = rep.steps
 
         # Apply DeltaActions(mask) if configured
@@ -514,71 +482,32 @@ class OpenPI:
         attrs = self._class_defaults(cdef)
         attrs.update(pipe.outputs_kwargs)
 
-        class _SelfObj:
-            def __init__(self, d: dict[str, Any]):
-                for k, v in d.items():
-                    setattr(self, k, v)
-
         rep = Replayer([mod])
-        res = rep._run_func(mod, call_fn, [_SelfObj(attrs), {"actions": np.asarray(actions, dtype=np.float64).copy()}])
-        return np.asarray(res["actions"], dtype=np.float64), rep.steps
+        res = rep._run_func(mod, call_fn, [StandIn(**attrs), {"actions": np.asarray(actions, dtype=np.float64).copy()}])
+        return self._array(res, "actions", mod, call_fn), rep.steps
 
-    def check_libero_eval_passthrough(self) -> tuple[bool, str, int, str]:
-        """Is the policy action sent to env.step unchanged in examples/libero/main.py?
+    @staticmethod
+    def _array(res: Any, key: str, mod: Module, fn: ast.FunctionDef) -> np.ndarray:
+        """RES[KEY] of the policy, one row per frame and only numbers."""
+        try:
+            out = np.asarray(res[key], dtype=np.float64)
+        except (KeyError, TypeError, ValueError):
+            out = None
+        if out is None or out.ndim != 2 or not np.isfinite(out).all():
+            raise Unsupported(f"{fn.name}(): it returns no usable {key!r}", mod.name, fn.lineno)
+        return out
 
-        Returns (unchanged, file, line, why). Unchanged only when env.step gets NAME or NAME.tolist(),
-        NAME is only ever assigned from a .popleft() of the action plan, and nothing in the file
-        edits the action chunk, the plan or NAME in place (subscript stores, augmented assignment,
-        or rebinding from anything else).
-        """
-        p = os.path.join(self.repo, LIBERO_EVAL_REL)
-        rel = self.rel(p)
-        if not os.path.isfile(p):
-            return False, rel, 0, "file not found"
-        m = Module.parse(p)
-        step_call = None
-        for node in ast.walk(m.tree):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "step"
-                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "env" and node.args):
-                step_call = node
-                break
-        if step_call is None:
-            return False, rel, 0, "no env.step(...) call found"
-        arg = step_call.args[0]
-        if (isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute) and arg.func.attr == "tolist"
-                and not arg.args):
-            arg = arg.func.value
-        if not isinstance(arg, ast.Name):
-            return False, rel, step_call.lineno, f"env.step gets {ast.unparse(step_call.args[0])}"
-        name = arg.id
-        watched = {name}
-        for node in ast.walk(m.tree):
-            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-                v = node.value
-                if not (isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and v.func.attr == "popleft"):
-                    return False, rel, node.lineno, f"{name} is set from {ast.unparse(v)}"
-                if isinstance(v.func.value, ast.Name):
-                    watched.add(v.func.value.id)
-        for node in ast.walk(m.tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("extend", "append") \
-                    and isinstance(node.func.value, ast.Name) and node.func.value.id in watched:
-                for a in node.args:
-                    for sub in ast.walk(a):
-                        if isinstance(sub, ast.Name):
-                            watched.add(sub.id)
-        for node in ast.walk(m.tree):
-            targets = []
-            if isinstance(node, ast.AugAssign):
-                targets = [node.target]
-            elif isinstance(node, ast.Assign):
-                targets = node.targets
-            for t in targets:
-                base = t
-                while isinstance(base, (ast.Subscript, ast.Attribute)):
-                    base = base.value
-                if isinstance(base, ast.Name) and base.id in watched and (t is not base or isinstance(node, ast.AugAssign)):
-                    return False, rel, node.lineno, f"{ast.unparse(t)} is changed before env.step"
-        return True, rel, step_call.lineno, ""
+    def libero_command(self, action: np.ndarray) -> tuple[float, str]:
+        """(the gripper command LIBERO's env.step() gets for one ACTION of the policy, how examples/libero/main.py
+        makes it). Raises Unsupported when the script changes the action in a way that can't be replayed."""
+        path = os.path.join(self.repo, LIBERO_EVAL_REL)
+        if not os.path.isfile(path):
+            raise Unsupported("the eval script: file not found", LIBERO_EVAL_REL, 1)
+        way = EvalPath(Module.parse(path, self.repo), [], {})
+        out, edits = way.run(action)
+        if np.array_equal(out, action):
+            return float(out[-1]), f"{LIBERO_EVAL_REL}:{way.step.lineno} sends the policy action to env.step unchanged"
+        return float(out[-1]), "; ".join(f"{e.file}:{e.line} {e.text}" for e in edits)
 
 
 def check_openpi(
@@ -598,230 +527,170 @@ def check_openpi(
     except (FileNotFoundError, KeyError) as ex:
         msg = ex.args[0] if ex.args else str(ex)
         r.lines.append(msg)
-        r.lines.append(f"verdict    CANNOT TELL: {msg}")
-        return r
+        return r.cannot_tell(msg)
     except Unsupported as ex:
         r.lines.append(f"setup      could not read OpenPI config {config_name!r}: {ex}")
-        r.lines.append(f"verdict    CANNOT TELL: {ex}")
-        return r
+        return r.cannot_tell(ex)
+    try:
+        return _check(ds, r, opi, pipe, explicit_gripper, closes_at, norm_stats_path, ask)
+    except (NotTold, Unsupported) as ex:
+        return r.cannot_tell(ex)
 
+
+def _check(ds: Dataset, r: SetupResult, opi: OpenPI, pipe: PipelineSpec, explicit: list[str] | None,
+           closes_at: float | None, norm_stats_path: str | None, ask) -> SetupResult:
     r.lines.append(
         f"setup      OpenPI config {pipe.config_name!r} ({pipe.config_file}:{pipe.config_line}) -> "
         f"{pipe.data_cls} ({pipe.policy_module}.{pipe.inputs_cls})"
     )
     if pipe.delta_mask is not None:
         r.lines.append(f"           DeltaActions mask: {['delta' if b else 'abs' for b in pipe.delta_mask]}")
+    r.lines += [f"           not followed, its condition is not known: {u}" for u in pipe.unread]
 
-    # 1. Measure recording's gripper convention from physics
-    eps = [e for e in ds.episodes if e.action is not None and e.state is not None and e.length > 20]
-    if not eps:
-        r.lines.append("verdict    CANNOT TELL: no episodes with both state and action.")
-        return r
+    # 1. which way the recording closes, from the physics
+    aloha = pipe.policy_module == "aloha_policy"
+    g = read_gripper(ds, r, lambda width: 6 if aloha and width >= 14 else width - 1, explicit, need_state=True,
+                     others=lambda by: None if not by else by.get(6) or by[min(by)])
+    closes_at = g.settle(closes_at, ask)
+    if g.closing:
+        r.lines.append(closes_line(g, how_known(g, closes_at)))
+    elif not (aloha and norm_stats_path):
+        r.lines.append(f"recording  cannot tell which way this recording closes the gripper: {g.why}.")
+        raise NotTold(f"{g.why}. Pass --closes-at VALUE")
 
-    info = G.infer(ds, build_context(ds), explicit_gripper)
-    is_aloha = pipe.policy_module == "aloha_policy"
-    act_dim = eps[0].action.shape[1]
-    g_idx = 6 if (is_aloha and act_dim >= 14) else (act_dim - 1)
-    # Prefer the expected gripper dim (6 for LIBERO/ALOHA, last dim otherwise)
-    g = next((v for v in info.values() if v.get("action_joint") == g_idx), None)
-    if g is None and not is_aloha and act_dim >= 7:
-        g = next((v for v in info.values() if v.get("action_joint") == 6), None)
-    if g is None and info:
-        g = next(iter(info.values()))
-    if g is not None and g.get("action_joint") is not None:
-        g_idx = int(g["action_joint"])
-    measured = g is not None and bool(g.get("closing"))
-    if g is not None:
-        lo, hi, name = g["lo"], g["hi"], g["action_name"]
-    else:
-        a_all = np.concatenate([e.action[:, g_idx] for e in eps])
-        lo, hi = float(np.nanmin(a_all)), float(np.nanmax(a_all))
-        name = (eps[0].names.get("action") or [f"action[{g_idx}]"] * act_dim)[g_idx]
-
-    if not measured and closes_at is None and ask is not None and hi > lo:
-        closes_at = ask(name, lo, hi)
-    if not measured and closes_at is None and not (is_aloha and norm_stats_path):
-        why = "no gripper joint found" if g is None else f"not enough clear grasps ({g['up']} vs {g['down']} votes)"
-        r.lines.append(f"recording  cannot tell which way this recording closes the gripper: {why}.")
-        r.lines.append(f"verdict    CANNOT TELL: {why}. Pass --closes-at VALUE.")
-        return r
-
-    mid = (lo + hi) / 2.0
-    if closes_at is not None:
-        closing = 1 if closes_at >= mid else -1
-    elif measured:
-        closing = int(g["closing"])
-    else:
-        closing = 1  # fallback only when ALOHA norm-stats check runs with unmeasured grasps
-    close_val = hi if closing > 0 else lo
-    open_val = lo if closing > 0 else hi
-    if measured or closes_at is not None:
-        r.lines.append(
-            f"recording  gripper '{name}' (dim {g_idx}) closes at {_fmt(close_val)} and opens at {_fmt(open_val)}"
-        )
-
-    # 2. Replay train Inputs + DeltaActions across episodes
-    taught_c, taught_o = [], []
-    all_raw_a, all_tf_a, all_tf_s = [], [], []
-    train_steps: list[Step] = []
+    # 2. the policy's Inputs and DeltaActions, replayed on every episode
     try:
-        for e in eps:
-            st_tf, ac_tf, steps = opi.replay_inputs(pipe, e.state, e.action)
-            train_steps = steps
-            all_raw_a.append(e.action)
-            all_tf_a.append(ac_tf)
-            all_tf_s.append(st_tf)
-            u = e.action[:, g_idx]
-            cm = (u > mid) if closing > 0 else (u < mid)
-            if cm.any():
-                taught_c.append(float(np.median(ac_tf[cm, g_idx])))
-            if (~cm).any():
-                taught_o.append(float(np.median(ac_tf[~cm, g_idx])))
+        states, actions, steps = zip(*(opi.replay_inputs(pipe, e.state, e.action) for e in g.episodes), strict=True)
     except Unsupported as ex:
         r.lines.append(f"train      could not replay {pipe.inputs_cls}: {ex}")
-        r.lines.append(f"verdict    CANNOT TELL: {ex}")
-        return r
+        raise
+    if any(a.shape[1] <= g.column for a in actions):
+        raise Unsupported(f"{pipe.inputs_cls}: it drops the gripper column {g.column}", pipe.config_file, pipe.data_line)
+    act_steps = [s for s in steps[-1] if "_parse_image" not in s.text]
+    r.lines.append("train      " + ("; ".join(f"{opi.rel(s.file)}:{s.line}: {s.text}" for s in act_steps[:4])
+                                    or "(pass-through)"))
+    r.data.update(stack="openpi", config=pipe.config_name)
+    stats_ok = _norm_stats(r, pipe, g, states, actions, norm_stats_path) if norm_stats_path else None
+    if not g.closing:
+        return _other_verdict(r, pipe, g, None, stats_ok, norm_stats_path)
 
-    tc = float(np.median(taught_c)) if taught_c else float(close_val)
-    to = float(np.median(taught_o)) if taught_o else float(open_val)
-    act_steps = [s for s in train_steps if "_parse_image" not in s.text]
-    step_str = "; ".join(f"{opi.rel(s.file)}:{s.line}: {s.text}" for s in act_steps[:4]) or "(pass-through)"
-    r.lines.append(f"train      {step_str}")
+    # 3. what the model is taught, and what the policy's Outputs make of it at deploy
+    tc, to = g.per_state([a[:, g.column] for a in actions], "what the model is taught")
     r.lines.append(f"           -> model is taught {_fmt(tc)} while closing, {_fmt(to)} while open")
-
-    # 3. Replay Outputs (deploy)
+    probe = np.zeros((2, actions[0].shape[1]))
+    probe[:, g.column] = tc, to
     try:
-        probe = np.zeros((2, all_tf_a[0].shape[1]), dtype=np.float64)
-        probe[0, g_idx] = tc
-        probe[1, g_idx] = to
-        dep_out, _dep_steps = opi.replay_outputs(pipe, probe)
-        dep_idx = g_idx if g_idx < dep_out.shape[1] else (dep_out.shape[1] - 1)
-        dc, do = float(dep_out[0, dep_idx]), float(dep_out[1, dep_idx])
+        sent, _ = opi.replay_outputs(pipe, probe)
     except Unsupported as ex:
         r.lines.append(f"deploy     could not replay {pipe.outputs_cls}: {ex}")
-        r.lines.append(f"verdict    CANNOT TELL: {ex}")
-        return r
+        raise
+    if g.column >= sent.shape[1]:
+        return r.end("mismatch", f"GRIPPER LOST at deploy: {pipe.outputs_cls} sends the first {sent.shape[1]} action values "
+                                 f"to the robot, and this recording's gripper is '{g.name}' in column {g.column}.")
+    dc, do = (float(v) for v in sent[:, g.column])
     r.lines.append(f"deploy     {pipe.outputs_cls} -> robot receives {_fmt(dc)} for close, {_fmt(do)} for open")
-
-    # 4. Norm stats comparison (after replaying OpenPI input transforms!)
-    norm_bad = False
-    if norm_stats_path:
-        try:
-            ns = load_norm_stats(norm_stats_path)
-            raw_a = np.concatenate(all_raw_a, axis=0)
-            tf_a = np.concatenate(all_tf_a, axis=0)
-            tf_s = np.concatenate(all_tf_s, axis=0)
-            if "action" in ns and "mean" in ns["action"]:
-                em = ns["action"]["mean"]
-                es = ns["action"].get("std")
-                d = min(len(em), tf_a.shape[1])
-                raw_diff = float(np.max(np.abs(raw_a[:, :d].mean(axis=0) - em[:d])))
-                tf_diff = float(np.max(np.abs(tf_a[:, :d].mean(axis=0) - em[:d])))
-                r.data["norm_stats_actions_raw_max_mean_diff"] = round(raw_diff, 4)
-                r.data["norm_stats_actions_transformed_max_mean_diff"] = round(tf_diff, 4)
-                r.lines.append(
-                    f"norm-stats actions mean max|diff|: raw={raw_diff:.3f} -> after {pipe.inputs_cls}={tf_diff:.3f}"
-                )
-                if es is not None and len(es) >= d:
-                    z = np.abs(tf_a[:, :d].mean(axis=0) - em[:d]) / np.maximum(es[:d], 1e-6)
-                    max_z = float(np.max(z))
-                    r.data["norm_stats_actions_max_z"] = round(max_z, 3)
-                    if max_z > 3.0:
-                        norm_bad = True
-                        r.warnings.append(f"transformed actions mean differs from norm_stats by {max_z:.1f} sigma")
-            if "observation.state" in ns and "mean" in ns["observation.state"]:
-                em_s = ns["observation.state"]["mean"]
-                d_s = min(len(em_s), tf_s.shape[1])
-                st_diff = float(np.max(np.abs(tf_s[:, :d_s].mean(axis=0) - em_s[:d_s])))
-                r.data["norm_stats_state_transformed_max_mean_diff"] = round(st_diff, 4)
-                r.lines.append(f"norm-stats state mean max|diff| after {pipe.inputs_cls}={st_diff:.3f}")
-        except (OSError, ValueError, KeyError) as ex:
-            r.warnings.append(f"could not compare --norm-stats: {ex}")
-
-    # 5. Verdict
-    r.data.update({
-        "stack": "openpi",
-        "config": pipe.config_name,
-        "taught_close": tc,
-        "taught_open": to,
-        "deploy_close": dc,
-        "deploy_open": do,
-    })
-
+    r.data.update(taught_close=tc, taught_open=to, deploy_close=dc, deploy_open=do)
     if pipe.policy_module == "libero_policy":
-        ok_eval, eval_rel, eval_line, eval_why = opi.check_libero_eval_passthrough()
-        if ok_eval:
-            r.lines.append(f"eval       {eval_rel}:{eval_line} sends the policy action to env.step unchanged (LIBERO expects -1 open, +1 close)")
-        else:
-            where = f"{eval_rel}:{eval_line}" if eval_line else eval_rel
-            r.lines.append(f"eval       not checked: {where}: {eval_why}")
-        # LIBERO expects close > open (-1 open, +1 close)
-        if tc < to:
-            r.status = "mismatch"
-            # Check if a policy step in libero_policy.py itself flipped the gripper
-            policy_flipped = (tc > to) != (close_val > open_val)
-            mut = next(
-                (s for s in act_steps if s.file.endswith("libero_policy.py") and "action" in s.text.lower()),
-                None,
-            ) if policy_flipped else None
-            if mut is not None:
-                loc = f"{opi.rel(mut.file)}:{mut.line}"
-                r.fixes.append(f"check {loc}: {mut.text}")
-                r.lines.append(
-                    f"verdict    GRIPPER FLIPPED: {loc} flips the gripper so the model is taught {_fmt(tc)} "
-                    f"for close and {_fmt(to)} for open (LIBERO expects -1 open, +1 close)."
-                )
-            else:
-                r.fixes.append(
-                    f"convert gripper actions to LIBERO convention (-1 open, +1 close) before training with {pipe.config_name}"
-                )
-                r.lines.append(
-                    f"verdict    GRIPPER FLIPPED: the model is taught {_fmt(tc)} while closing and {_fmt(to)} "
-                    f"while open, backwards for LIBERO (-1 open, +1 close)."
-                )
-            return r
-        if dc < do:
-            r.status = "mismatch"
-            r.lines.append(
-                f"verdict    GRIPPER FLIPPED at deploy: {pipe.outputs_cls} flips the gripper ({_fmt(dc)} close, {_fmt(do)} open)."
-            )
-            return r
-        if not ok_eval:
-            where = f"{eval_rel}:{eval_line}" if eval_line else eval_rel
-            r.status = "unknown"
-            r.fixes.append(f"check {where}: {eval_why}")
-            r.lines.append("verdict    CANNOT TELL: the model is taught the gripper the right way round, but "
-                           f"{where}: {eval_why}, so what LIBERO receives was not checked.")
-            return r
-        r.status = "ok"
-        r.lines.append("verdict    OK: the gripper reaches the model and LIBERO the right way round.")
-        return r
+        return _libero_verdict(r, opi, pipe, g, act_steps, sent)
+    return _other_verdict(r, pipe, g, (dc, do), stats_ok, norm_stats_path)
 
-    # ALOHA / other OpenPI policies: verify round-trip direction consistency + norm stats
-    direction_known = measured or closes_at is not None
-    same_dir = (dc > do) == (close_val > open_val) if (direction_known and dc != do and close_val != open_val) else True
-    if not same_dir:
-        r.status = "mismatch"
-        r.lines.append(
-            f"verdict    GRIPPER FLIPPED: recording closes at {_fmt(close_val)} (opens {_fmt(open_val)}), "
-            f"but deploy outputs {_fmt(dc)} for close and {_fmt(do)} for open."
-        )
-        return r
-    if norm_bad:
-        r.status = "mismatch"
-        r.lines.append("verdict    NORM STATS MISMATCH: transformed actions do not match the supplied norm_stats.json.")
-        return r
-    r.status = "ok"
-    checked = []
-    if direction_known:
-        checked.append("the gripper comes back out of the policy the way the recording closes it")
-    if norm_stats_path and "norm_stats_actions_transformed_max_mean_diff" in r.data:
+
+def _norm_stats(r: SetupResult, pipe: PipelineSpec, g: Gripper, states, actions, path: str) -> bool | None:
+    """Do the actions fit the supplied stats? OpenPI computes them after its input transforms, so the transformed
+    ones are compared. None: they could not be compared."""
+    try:
+        ns = load_norm_stats(path)
+    except (OSError, ValueError, KeyError) as ex:
+        r.warnings.append(f"could not compare --norm-stats: {ex}")
+        return None
+    fits = None
+    taught = np.concatenate(actions)
+    if "mean" in ns.get("action", {}):
+        mean, std = ns["action"]["mean"], ns["action"].get("std")
+        d = min(len(mean), taught.shape[1])
+        gap = np.abs(taught[:, :d].mean(axis=0) - mean[:d])
+        raw = np.concatenate([e.action for e in g.episodes])[:, :d].mean(axis=0)
+        raw_diff, diff = float(np.max(np.abs(raw - mean[:d]))), float(np.max(gap))
+        r.data["norm_stats_actions_raw_max_mean_diff"] = round(raw_diff, 4)
+        r.data["norm_stats_actions_transformed_max_mean_diff"] = round(diff, 4)
+        r.lines.append(f"norm-stats actions mean max|diff|: raw={raw_diff:.3f} -> after {pipe.inputs_cls}={diff:.3f}")
+        if std is not None and len(std) >= d:
+            # a channel that never moves has no spread to measure with: a thousandth of a unit stands in for it
+            z = float(np.max(gap / np.maximum(std[:d], 1e-3)))
+            r.data["norm_stats_actions_max_z"] = round(z, 3)
+            fits = z <= 3.0
+            if not fits:
+                r.warnings.append(f"transformed actions mean differs from norm_stats by {z:.1f} sigma")
+    if "mean" in ns.get("observation.state", {}):
+        mean, state = ns["observation.state"]["mean"], np.concatenate(states)
+        d = min(len(mean), state.shape[1])
+        diff = float(np.max(np.abs(state[:, :d].mean(axis=0) - mean[:d])))
+        r.data["norm_stats_state_transformed_max_mean_diff"] = round(diff, 4)
+        r.lines.append(f"norm-stats state mean max|diff| after {pipe.inputs_cls}={diff:.3f}")
+    return fits
+
+
+def _libero_verdict(r: SetupResult, opi: OpenPI, pipe: PipelineSpec, g: Gripper, steps: list[Step],
+                    sent: np.ndarray) -> SetupResult:
+    tc, to = r.data["taught_close"], r.data["taught_open"]
+    lost = abs(tc - to) < 0.05
+    if lost or tc < to:
+        # did a line of the policy file do it, or is the recording itself the other way round?
+        ours = (g.close > g.open) if lost else (tc > to) != (g.close > g.open)
+        line = next((s for s in steps if s.file.endswith("libero_policy.py") and "action" in s.text.lower()),
+                    None) if ours or lost else None
+        loc = f"{opi.rel(line.file)}:{line.line}" if line else ""
+        if line:
+            r.fixes.append(f"check {loc}: {line.text}")
+        if lost:
+            return r.end("mismatch", f"GRIPPER LOST{f': {loc}' if loc else ''}: the model is taught {_fmt(tc)} while closing "
+                                     f"and {_fmt(to)} while open, so it can't tell them apart.")
+        if line:
+            return r.end("mismatch", f"GRIPPER FLIPPED: {loc} flips the gripper so the model is taught {_fmt(tc)} "
+                                     f"for close and {_fmt(to)} for open (LIBERO expects -1 open, +1 close).")
+        r.fixes.append(f"convert gripper actions to LIBERO convention (-1 open, +1 close) before training with "
+                       f"{pipe.config_name}")
+        return r.end("mismatch", f"GRIPPER FLIPPED: the model is taught {_fmt(tc)} while closing and {_fmt(to)} "
+                                 f"while open, backwards for LIBERO (-1 open, +1 close).")
+    try:
+        (close, how), (open_, _) = (opi.libero_command(a) for a in sent)
+    except Unsupported as ex:
+        r.lines.append(f"eval       not checked: {ex}")
+        r.fixes.append(f"check {ex.file}:{ex.line}: {ex.what}")
+        return r.cannot_tell(f"the model is taught the gripper the right way round, but what LIBERO receives was not "
+                             f"checked: {ex}")
+    r.lines.append(f"eval       {how} (LIBERO expects -1 open, +1 close)")
+    r.data.update(deploy_close=close, deploy_open=open_)
+    if close > 0 > open_:
+        return r.end("ok", "OK: the gripper reaches the model and LIBERO the right way round.")
+    by = LIBERO_EVAL_REL if sent[0, -1] > 0 > sent[1, -1] else pipe.outputs_cls
+    r.fixes.append(f"convert gripper actions to LIBERO convention (-1 open, +1 close) before training with "
+                   f"{pipe.config_name}" if np.isclose(close, g.close) and np.isclose(open_, g.open) else
+                   f"check what {by} does to the gripper")
+    return r.end("mismatch", libero_fault(close, open_, f"at deploy ({by})") + ".")
+
+
+def _other_verdict(r: SetupResult, pipe: PipelineSpec, g: Gripper, sent: tuple[float, float] | None,
+                   stats_ok: bool | None, norm_stats_path: str | None) -> SetupResult:
+    """ALOHA, DROID and other policies: the gripper must come back out the way it went in."""
+    if sent is not None:
+        close, open_ = sent
+        if abs(close - open_) < 0.25 * abs(g.close - g.open):
+            return r.end("mismatch", f"GRIPPER LOST: the recording closes at {_fmt(g.close)} and opens at {_fmt(g.open)}, "
+                                     f"but deploy outputs {_fmt(close)} and {_fmt(open_)}: too close to tell apart.")
+        if (close > open_) != (g.close > g.open):
+            return r.end("mismatch", f"GRIPPER FLIPPED: recording closes at {_fmt(g.close)} (opens {_fmt(g.open)}), "
+                                     f"but deploy outputs {_fmt(close)} for close and {_fmt(open_)} for open.")
+    if stats_ok is False:
+        return r.end("mismatch", "NORM STATS MISMATCH: transformed actions do not match the supplied norm_stats.json.")
+    checked = ["the gripper comes back out of the policy the way the recording closes it"] if sent is not None else []
+    not_checked = [] if sent is not None else ["gripper direction (no clear grasps; pass --closes-at VALUE)"]
+    if stats_ok:
         checked.append("the transformed actions match the supplied norm_stats.json")
-    not_checked = [] if direction_known else ["gripper direction (no clear grasps; pass --closes-at VALUE)"]
-    if not norm_stats_path:
-        not_checked.append("norm stats (pass --norm-stats FILE)")
-    msg = "verdict    OK: " + ("; ".join(checked) if checked else "nothing contradicts the setup")
-    if not_checked:
-        msg += f" (not checked: {', '.join(not_checked)})"
-    r.lines.append(msg + ".")
-    return r
+    else:
+        not_checked.append("norm stats (the file has no action mean and std to compare with)" if norm_stats_path else
+                           "norm stats (pass --norm-stats FILE)")
+    if not checked:
+        raise NotTold(f"nothing could be compared: {', '.join(not_checked)}")
+    return r.end("ok", "OK: " + "; ".join(checked)
+                 + (f" (not checked: {', '.join(not_checked)})" if not_checked else "") + ".")

@@ -52,12 +52,13 @@ def enabled(argv: list[str] | None = None) -> bool:
 
 
 def _read() -> dict:
+    """What the last check noted: when, and the latest version. A note that can't be read counts as no check."""
     try:
         with open(_cache_path(), encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        return {"checked": float(d["checked"]), "latest": str(d["latest"] or "")}
     except Exception:
-        return {}
+        return {"checked": 0.0, "latest": ""}
 
 
 def _fetch(timeout: float = 1.0) -> None:
@@ -74,7 +75,7 @@ def _fetch(timeout: float = 1.0) -> None:
         old = _read()
         with open(p, "w", encoding="utf-8") as f:
             # a failed check still counts as checked, so an offline lab is not retried every run
-            json.dump({"checked": time.time(), "latest": latest or old.get("latest")}, f)
+            json.dump({"checked": time.time(), "latest": latest or old["latest"]}, f)
     except Exception:
         pass
 
@@ -85,7 +86,7 @@ class Check:
         self.thread = None
         if not self.on:
             return
-        if time.time() - float(_read().get("checked") or 0) >= DAY:
+        if abs(time.time() - _read()["checked"]) >= DAY:      # abs: a clock that was once set to the future
             self.thread = threading.Thread(target=_fetch, daemon=True)
             self.thread.start()
 
@@ -94,8 +95,8 @@ class Check:
             return None
         if self.thread is not None:
             self.thread.join(timeout=0.05)  # never hold the run for the network
-        latest = _read().get("latest")
-        if latest and newer(latest):
+        latest = _read()["latest"]
+        if newer(latest):
             return (f"Lampic {latest} is out (you have {__version__}). "
                     f'Run: pip install -U "lampic[video]"   (silence: LAMPIC_NO_UPDATE_CHECK=1)')
         return None

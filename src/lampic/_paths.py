@@ -1,0 +1,107 @@
+"""Path questions that a wrong answer to would read or delete somebody's files."""
+
+from __future__ import annotations
+
+import json
+import ntpath
+import os
+import re
+import tempfile
+
+
+def inside(child: str, parent: str) -> bool:
+    """CHILD is PARENT or below it, by name only (pass real paths)."""
+    try:
+        return os.path.commonpath([child, parent]) == parent
+    except ValueError:     # another drive
+        return False
+
+
+def stays_below(rel: str) -> bool:
+    """REL, written by a stranger, names something below the folder it is joined to on every system: no `..`, no
+    absolute path, no drive (`D:x`) and no network share (`\\\\host\\share`, which makes Windows contact that host).
+    Links on the way are fine: Hugging Face's own cache is made of links."""
+    return bool(rel) and not rel.startswith(("/", "\\")) and ":" not in rel and "\0" not in rel \
+        and not ntpath.splitdrive(rel)[0] and ".." not in re.split(r"[\\/]", rel)
+
+
+def fill(template: str, **parts) -> str:
+    """A path from info.json's data_path or video_path."""
+    try:
+        if re.search(r":[^{}]*\d{3}", template):      # {episode_index:0999999999d} fills the memory
+            raise ValueError("too wide a number")
+        return template.format(**parts)
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError) as e:
+        raise ValueError(f"info.json has an unusable path pattern {template!r} ({e!r})") from e
+
+
+def _ids_up(path: str) -> set[tuple[int, int]]:
+    """The identity (disk, file number) of PATH and of every folder above it. Names can't tell that two paths are one
+    folder: Macs ignore capitals, and Windows has `\\\\?\\` and short names."""
+    out = set()
+    p = os.path.realpath(path)
+    while True:
+        try:
+            st = os.stat(p)
+            if st.st_ino:          # some network disks number nothing
+                out.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass                   # not there yet
+        up = os.path.dirname(p)
+        if up == p:
+            return out
+        p = up
+
+
+def _id(path: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+def same_or_nested(a: str, b: str) -> bool:
+    """A and B are the same place, or one is inside the other."""
+    ra, rb = os.path.realpath(a), os.path.realpath(b)
+    return inside(ra, rb) or inside(rb, ra) or _id(a) in _ids_up(b) or _id(b) in _ids_up(a)
+
+
+def check_writable(folder: str) -> None:
+    """Raise OSError when FOLDER can't be made or written in. Asked before the work, not after hours of it. Nothing
+    is left behind."""
+    p = os.path.abspath(folder)
+    while not os.path.lexists(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)                # the nearest folder that exists is where the rest gets made
+    if os.path.lexists(p) and not os.path.isdir(p):
+        raise NotADirectoryError(f"cannot write to {folder}: {p} is not a folder")
+    try:
+        with tempfile.TemporaryFile(dir=p):
+            pass
+    except OSError as e:
+        raise PermissionError(f"cannot write to {folder}: {e.strerror or e}") from None
+
+
+EPISODE_MAP_MARK = ".lampic_episode_map.json"      # written by a partial download: {file: its number in the whole dataset}
+
+
+def episode_numbers(root: str, files: list[str | None]) -> list[int]:
+    """The episode number of each file: the one a partial download noted, else its place in the list. None stands for
+    an episode that has no file of its own."""
+    noted = {}
+    try:
+        with open(os.path.join(root, EPISODE_MAP_MARK), encoding="utf-8") as f:
+            noted = {str(k): int(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    got = [noted.get(os.path.relpath(f, root).replace(os.sep, "/")) if f else None for f in files]
+    taken, free = {n for n in got if n is not None}, 0
+    out = []
+    for i, n in enumerate(got):
+        if n is None:
+            n = free = max(i, free)
+            while n in taken:
+                n += 1
+            free = n + 1
+        out.append(n)
+    return out

@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import html
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 
 from .. import __version__
 from .html_report import group_holds
+from .quarantine import without_camera_check
 
 WORDMARK_SVG = (
     '<svg class="wm" viewBox="0 0 2788 948" role="img" aria-label="lampic">'
@@ -179,6 +181,7 @@ footer{margin-top:40px;padding-top:14px;border-top:1px solid var(--line);font-si
 }
 """
 
+NOTHING_READ = "the audit read no episodes, so there is nothing to accept or hold back"
 _TRIM_CODES = {"idle.leading", "idle.trailing"}  # the codes checks/stats.py writes
 _SCOPE_LIMITS = [
     "Task success quality (whether the robot actually finished the task)",
@@ -208,6 +211,17 @@ def _fmt_pct(num: int, den: int) -> str:
     return f"{pct:.1f}%"
 
 
+def _rebuild_figure(fig: str) -> str | None:
+    import html as _html
+    m = re.search(r'src="data:image/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)"', fig)
+    if not m:
+        return None
+    c = re.search(r"<figcaption>(.*?)</figcaption>", fig, re.DOTALL)
+    cap = _html.escape(_html.unescape(re.sub(r"<[^>]*>", "", c.group(1))) if c else "")
+    return (f'<figure><img alt="{cap}" src="data:image/{m.group(1)};base64,{m.group(2)}">'
+            f"<figcaption>{cap}</figcaption></figure>")
+
+
 def _extract_autopsy_frames(autopsy_path: str) -> dict[int, list[str]]:
     """Extract per-episode <figure>...</figure> thumbnails from autopsy.html."""
     if not os.path.isfile(autopsy_path):
@@ -229,8 +243,9 @@ def _extract_autopsy_frames(autopsy_path: str) -> dict[int, list[str]]:
         figs = re.findall(r"<figure>.*?</figure>", before_details, re.DOTALL)
         if not figs:
             figs = re.findall(r"<figure>.*?</figure>", part, re.DOTALL)
-        # Keep only self-contained data:image/ thumbnails (never external URLs)
-        clean = [f for f in figs if 'src="data:image/' in f and "http://" not in f.lower() and "https://" not in f.lower()]
+        # The audit folder can come from someone else, so nothing is pasted back as HTML: each thumbnail is
+        # rebuilt from its base64 picture and its caption text only.
+        clean = [r for r in (_rebuild_figure(f) for f in figs) if r]
         if clean:
             out[ep] = clean
     return out
@@ -255,15 +270,27 @@ def _episode_findings_map(doc: dict[str, Any]) -> dict[int, list[dict[str, Any]]
     return ep_map
 
 
+def _held_and_warned(doc: dict[str, Any]) -> tuple[set[int], set[int]]:
+    """The episodes to hold back, and the ones to accept with a note. An audit run with --fail-on warn holds both."""
+    q = {int(x) for x in doc.get("quarantine_episodes") or []}
+    w = {int(x) for x in doc.get("warn_episodes") or []} - q
+    return (q | w, set()) if (doc.get("summary") or {}).get("fail_on") == "warn" else (q, w)
+
+
+def _headline(total: int, held: int, problems: int, where: str = "") -> str:
+    """The verdict in one line. PROBLEMS are the ones of the whole dataset that made the audit fail: accepting its
+    episodes only makes sense once they are fixed."""
+    after = f" after fixing {problems} problem{'s' if problems != 1 else ''} of the whole dataset" if problems else ""
+    if held == 0:
+        return f"Accept all {total} episodes{where}{after}."
+    return f"Accept {total - held} of {total} episodes{where}{after}. Hold back {held}."
+
+
 def _render_batch_bar(doc: dict[str, Any]) -> str:
-    n = int((doc.get("summary") or {}).get("episodes_checked") or 0)
-    if n <= 0:
-        return ""
-    q_set = {int(x) for x in doc.get("quarantine_episodes") or []}
-    w_set = {int(x) for x in doc.get("warn_episodes") or []}
-    ep_ids = sorted({int(k) for k in (doc.get("episodes") or {}) if str(k).isdigit()})
+    q_set, w_set = _held_and_warned(doc)
+    ep_ids = sorted({int(x) for x in doc.get("clean_episodes") or []} | q_set | w_set)
     if not ep_ids:
-        ep_ids = list(range(n))
+        return ""
     # Cap individual bars at 150 so the bar stays legible on large batches
     step = max(1, len(ep_ids) // 150)
     cells = []
@@ -281,7 +308,7 @@ def _render_batch_bar(doc: dict[str, Any]) -> str:
         cells.append(f'<i class="{cls}" title="{_e(label)}"></i>')
     return (
         '<div class="batch-wrap">'
-        f'<div class="batch-label"><span>Episode order (0–{ep_ids[-1]})</span>'
+        f'<div class="batch-label"><span>Episode order ({ep_ids[0]}–{ep_ids[-1]})</span>'
         '<span>green = accept · amber = trim / note · red = hold back</span></div>'
         f'<div class="batch">{"".join(cells)}</div></div>'
     )
@@ -354,11 +381,13 @@ def _render_dataset_sections(
     """Render the hold cards, trim/notes, fixes, and not-checked sections for one dataset."""
     s = doc.get("summary") or {}
     total = int(s.get("episodes_checked") or 0)
-    q_ids = sorted(int(x) for x in doc.get("quarantine_episodes") or [])
-    w_ids = sorted(int(x) for x in doc.get("warn_episodes") or [])
+    q_ids, w_ids = (sorted(x) for x in _held_and_warned(doc))
     kept = max(0, total - len(q_ids))
     ep_map = _episode_findings_map(doc)
     ds_findings = [f for f in (doc.get("dataset_findings") or []) if f.get("severity") in ("error", "warn")]
+    blocking = [f for f in ds_findings if f["severity"] == "error" or s.get("fail_on") == "warn"]
+    blind = without_camera_check(doc)      # accepted or not, nobody looked at their video
+    blind_kept = [i for i in blind if i not in set(q_ids)]
 
     # 1. Grouped hold cards
     groups = group_holds(q_ids, ep_map)
@@ -474,6 +503,13 @@ def _render_dataset_sections(
             ran_items.append(f"<li><strong>{_e(lbl)}</strong> — {ce} held, {cw} warned, {df} dataset-level</li>")
 
     not_checked_lis = [f"<li><strong>{_e(lbl)}</strong> — not checked in this run</li>" for lbl in not_run]
+    if blind:
+        which = ", ".join(str(i) for i in blind_kept[:40]) + (
+            f" and {len(blind_kept) - 40} more" if len(blind_kept) > 40 else "")
+        not_checked_lis.append(
+            f"<li><strong>Camera video of {len(blind)} episodes</strong> — checked on {total - len(blind)} of {total} "
+            f"episodes (run the audit with <code>--full-video</code> to check them all)."
+            + (f" Accepted without a camera check: {which}" if which else "") + "</li>")
     if not doc.get("target"):
         not_checked_lis.append("<li><strong>Gripper convention against your model</strong> — "
                                "the audit was run without <code>--target</code></li>")
@@ -505,7 +541,9 @@ def _render_dataset_sections(
         "held": len(q_ids),
         "trim_eps": trim_ep_count,
         "fixes": len(ds_findings),
-        "not_run": not_run,
+        "blocking": len(blocking),
+        "blind": len(blind),
+        "not_run": not_run + ([f"cameras of {len(blind)} episodes"] if blind else []),
         "hero_html": hero_html,
         "body_html": body,
         "limits_html": limits_html,
@@ -520,6 +558,8 @@ def render_single(
     gpu_cost_per_hour: float | None = None,
     run_hours: float | None = None,
 ) -> str:
+    if not (doc.get("summary") or {}).get("episodes_checked"):
+        raise ValueError(NOTHING_READ + (f": {doc['error']}" if doc.get("error") else ""))
     sec = _render_dataset_sections(doc, frames_by_ep, heading_level="h2")
     total, kept, held = sec["total"], sec["kept"], sec["held"]
     source = str(doc.get("source") or "dataset")
@@ -530,7 +570,7 @@ def render_single(
     created = str(doc.get("created_utc") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     ver = str(doc.get("tool_version") or __version__)
 
-    headline = f"Accept all {total} episodes." if held == 0 else f"Accept {kept} of {total} episodes. Hold back {held}."
+    headline = _headline(total, held, sec["blocking"])
 
     lead_parts = []
     if sec["groups"]:
@@ -540,6 +580,11 @@ def render_single(
         lead_parts.append("No episode-level errors found in the checks that ran.")
     if sec["fixes"]:
         lead_parts.append(f"{sec['fixes']} dataset-level {'item' if sec['fixes'] == 1 else 'items'} to fix before training.")
+    in_source = (doc.get("summary") or {}).get("episodes_in_source")
+    if in_source and in_source > total:
+        lead_parts.append(f"The source has {in_source} episodes; the other {in_source - total} were not checked.")
+    if sec["blind"]:
+        lead_parts.append(f"Camera video was checked on {total - sec['blind']} of {total} episodes.")
 
     cost_html = _render_cost_section(total, held, sec["trim_eps"], sec["fixes"], gpu_cost_per_hour, run_hours)
 
@@ -594,7 +639,8 @@ def render_batch(
     total_held = 0
     total_trim = 0
     total_fixes = 0
-    all_not_run: list[str] = []
+    total_blocking = 0
+    total_blind = 0
     table_rows = []
     dataset_blocks = []
 
@@ -619,9 +665,8 @@ def render_batch(
             total_held += sec["held"]
             total_trim += sec["trim_eps"]
             total_fixes += sec["fixes"]
-            for lbl in sec["not_run"]:
-                if lbl not in all_not_run:
-                    all_not_run.append(lbl)
+            total_blocking += sec["blocking"]
+            total_blind += sec["blind"]
             nc_txt = ", ".join(sec["not_run"]) if sec["not_run"] else "none"
             table_rows.append(
                 f'<tr><td class="mono"><a href="#ds-{_e(slug)}">{_e(src)}</a></td>'
@@ -650,15 +695,16 @@ def render_batch(
             )
 
     n_ds = len(rows)
-    if total_held == 0 and int((summary.get("totals") or {}).get("errors") or 0) == 0:
-        headline = f"Accept all {total_eps} episodes across {n_ds} datasets."
-    else:
-        headline = f"Accept {total_kept} of {total_eps} episodes across {n_ds} datasets. Hold back {total_held}."
+    n_read = len(dataset_blocks)
+    if not total_eps:
+        raise ValueError(NOTHING_READ)
+    headline = _headline(total_eps, total_held, total_blocking, f" across {n_read} dataset{'s' if n_read != 1 else ''}")
 
-    lead_parts = [f"{n_ds} datasets checked."]
-    errs_n = int((summary.get("totals") or {}).get("errors") or 0)
-    if errs_n:
-        lead_parts.append(f"{errs_n} dataset(s) could not be read.")
+    lead_parts = [f"{n_read} of {n_ds} datasets checked."]
+    if n_read < n_ds:
+        lead_parts.append(f"{n_ds - n_read} could not be read.")
+    if total_blind:
+        lead_parts.append(f"Camera video was checked on {total_eps - total_blind} of {total_eps} episodes.")
 
     cost_html = _render_cost_section(total_eps, total_held, total_trim, total_fixes, gpu_cost_per_hour, run_hours)
 
@@ -698,6 +744,18 @@ def render_batch(
 </main></body></html>"""
 
 
+def _newest_audit(folder: str) -> tuple[str, dict[str, Any]] | None:
+    """The audit in FOLDER: one dataset's quarantine.json or a batch's summary.json. A folder that was used for both
+    holds both files, and the newer one is meant."""
+    docs = []
+    for name in ("quarantine.json", "summary.json"):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            doc = json.loads(Path(path).read_text(encoding="utf-8"))
+            docs.append((str(doc.get("created_utc") or ""), os.path.getmtime(path), name, doc))
+    return max(docs, key=lambda d: d[:2])[2:] if docs else None
+
+
 def generate_report(
     audit_out_dir: str,
     out_path: str,
@@ -708,55 +766,28 @@ def generate_report(
     """Read an audit output directory (single or batch) and write a buyer-facing HTML acceptance report."""
     if not os.path.isdir(audit_out_dir):
         raise FileNotFoundError(f"audit output folder does not exist: {audit_out_dir}")
-    if gpu_cost_per_hour is not None and gpu_cost_per_hour < 0:
-        raise ValueError("--gpu-cost-per-hour must be non-negative")
-    if run_hours is not None and run_hours < 0:
-        raise ValueError("--run-hours must be non-negative")
+    for name, v in (("--gpu-cost-per-hour", gpu_cost_per_hour), ("--run-hours", run_hours)):
+        if v is not None and not (math.isfinite(v) and v >= 0):
+            raise ValueError(f"{name} must be a number, 0 or more")
 
-    summary_path = os.path.join(audit_out_dir, "summary.json")
-    quarantine_path = os.path.join(audit_out_dir, "quarantine.json")
-
-    if os.path.isfile(summary_path):
-        summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
-        html_out = render_batch(
-            summary,
-            audit_out_dir,
-            gpu_cost_per_hour=gpu_cost_per_hour,
-            run_hours=run_hours,
-        )
-        mode = "batch"
-        meta = {
-            "mode": mode,
-            "datasets": len(summary.get("datasets") or []),
-            "kept": int((summary.get("totals") or {}).get("kept") or 0),
-            "held": int((summary.get("totals") or {}).get("held") or 0),
-            "out": out_path,
-        }
-    elif os.path.isfile(quarantine_path):
-        doc = json.loads(Path(quarantine_path).read_text(encoding="utf-8"))
-        frames = _extract_autopsy_frames(os.path.join(audit_out_dir, "autopsy.html"))
-        html_out = render_single(
-            doc,
-            frames,
-            gpu_cost_per_hour=gpu_cost_per_hour,
-            run_hours=run_hours,
-        )
-        mode = "single"
-        s = doc.get("summary") or {}
-        total = int(s.get("episodes_checked") or 0)
-        held = int(s.get("quarantined") or 0)
-        meta = {
-            "mode": mode,
-            "source": str(doc.get("source") or ""),
-            "kept": max(0, total - held),
-            "held": held,
-            "out": out_path,
-        }
-    else:
+    found = _newest_audit(audit_out_dir)
+    if found is None:
         raise FileNotFoundError(
             f"no quarantine.json or summary.json found in {audit_out_dir} "
             "(run `lampic audit` first)"
         )
+    name, doc = found
+    if name == "summary.json":
+        html_out = render_batch(doc, audit_out_dir, gpu_cost_per_hour=gpu_cost_per_hour, run_hours=run_hours)
+        totals = doc.get("totals") or {}
+        meta = {"mode": "batch", "datasets": len(doc.get("datasets") or []), "kept": int(totals.get("kept") or 0),
+                "held": int(totals.get("held") or 0), "out": out_path}
+    else:
+        frames = _extract_autopsy_frames(os.path.join(audit_out_dir, "autopsy.html"))
+        html_out = render_single(doc, frames, gpu_cost_per_hour=gpu_cost_per_hour, run_hours=run_hours)
+        held = len(_held_and_warned(doc)[0])
+        meta = {"mode": "single", "source": str(doc.get("source") or ""),
+                "kept": int(doc["summary"]["episodes_checked"]) - held, "held": held, "out": out_path}
 
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:

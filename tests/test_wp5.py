@@ -110,8 +110,7 @@ def test_export_roundtrip_with_real_lerobot(tmp_path):
         last_idx = (ep + 1) * 120 - 1
         item = lr[last_idx]
         assert item["task"] == "pick up the red block and place it"
-        assert tuple(item["next.done"].shape) == (1,)
-        assert float(item["next.done"][0]) == pytest.approx(1.0)
+        assert float(item["next.done"]) == pytest.approx(1.0)      # one value, with or without a dimension
         assert np.allclose(item["action"].numpy(), last_actions[ep], atol=1e-5)
 
 

@@ -2,23 +2,63 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
+import posixpath
+import re
+import shlex
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 from .. import __version__
-from ..checks import gripper, integrity, kinematics, norm, stats, sync
+from ..checks import integrity, norm, sync
 from ..checks import video as video_checks
 from ..config import Thresholds
-from ..context import build_context
-from ..engine import _video_job
+from ..context import Context, build_context
+from ..engine import Checks, _drop_misshapen, _expected_pictures, _video_job, joint_checks
 from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoFeatures
 
 KEEP = "keep"
 RERECORD = "re-record"
 DISCARD = "discard"
+LOCAL_REPO_ID = "local/dataset"
+
+
+class DeleteCommand(NamedTuple):
+    text: str               # to be pasted into a terminal
+    open_in: str | None     # the folder to open that terminal in, None for any
+    result: str             # the folder it writes
+
+
+def delete_command(root: str, repo_id: str, episodes: list[int], windows: bool) -> DeleteCommand:
+    """The lerobot-edit-dataset command that copies the dataset in ROOT without EPISODES to a new folder beside it.
+
+    Never in place: LeRobot would first delete what an earlier edit left in ROOT_old, and move a folder that a terminal
+    may be open in. Without --new_root the copy would end up in LeRobot's cache folder.
+
+    Windows has two shells. Inside double quotes both take a name as it is, except for the characters below: they start
+    a variable or a command in one of them, or end the quotes. A path with those is not made part of the command."""
+    path = ntpath if windows else posixpath
+
+    def unsafe(name: str) -> bool:
+        return windows and re.search('[$`%"\u201c\u201d\u201e]', name) is not None
+
+    open_in = root if unsafe(root) else None
+    result = base = path.join(path.dirname(root), "kept") if open_in else f"{root}_kept"
+    i = 2
+    while os.path.lexists(result):
+        result, i = f"{base}{i}", i + 1
+    source, target = (".", f"../{path.basename(result)}") if open_in else (root, result)
+    words = ["lerobot-edit-dataset", "--repo_id", LOCAL_REPO_ID if unsafe(repo_id) else repo_id, "--root", source,
+             "--new_root", target, "--operation.type", "delete_episodes",
+             "--operation.episode_indices", str(sorted(set(episodes)))]
+    if not windows:
+        return DeleteCommand(shlex.join(words), open_in, result)
+    quoted = [w if re.fullmatch(r"[A-Za-z0-9_./:\\-]+", w) else f'"{w}"' for w in words]
+    return DeleteCommand(" ".join(quoted), open_in, result)
 
 
 def _fmt_ts(sec: float) -> str:
@@ -174,7 +214,7 @@ class LiveSupervisor:
         self._features: dict = {}
         self.records: list[EpisodeSummary] = []
         # Set by the lerobot-record hook: where the takes went, and which saved episodes the
-        # operator discarded (they stay on disk until deleted with lerobot-edit-dataset).
+        # operator discarded (they stay in the dataset: see delete_command).
         self.dataset_root: str | None = None
         self.repo_id: str | None = None
         self.discarded_dataset_episodes: list[int] = []
@@ -220,62 +260,24 @@ class LiveSupervisor:
             robot_type=self._robot_type,
             episode_labels=dict(self._labels),
         )
-        ctx = build_context(ds)
+        # A check that fails is a warning here: a bug in Lampic must not throw an operator's take away.
+        checks = Checks([*ep.load_findings, *(load_findings or ())], severity=WARN)
+        ds, odd = _drop_misshapen(ds)
+        checks.findings += odd
+        ctx = checks.value("schema", build_context, ds, otherwise=Context(fps=ep.fps))
         ctx.all_loaded = False
-
-        # Run existing numeric checks on the rolling shift dataset, then filter to this episode
-        all_f: list[Finding] = list(ep.load_findings)
-        if load_findings:
-            all_f += [f for f in load_findings if f.episode in (None, ep.index)]
-        all_f += integrity.check_schema(ds, ctx)
-        all_f += integrity.check_nan_inf(ds, ctx)
-        all_f += integrity.check_frozen_encoder(ds, ctx)
-        all_f += stats.check_flat(ds, ctx)
-        all_f += norm.check_norm(ds, ctx, self.norm_stats)
-        all_f += stats.check_idle(
-            ds, ctx,
-            deadband=self.th.idle_deadband,
-            min_tail_s=self.th.idle_tail_s,
-            min_tail_frac=self.th.idle_tail_frac,
-        )
-        all_f += kinematics.check_spikes(ds, ctx)
-        all_f += kinematics.check_sign(ds, ctx)
-        all_f += gripper.check_gripper(ds, ctx, self.target, self.grippers)
-
-        # Decode ONLY this episode's videos in-process (no process-pool spawn overhead)
+        checks.run("schema", integrity.check_schema, ds, ctx)
+        ds = integrity.with_filled_clocks(ds)
+        checks.run("integrity", integrity.check_nan_inf, ds, ctx)
+        joint_checks(checks, ds, ctx, self.th, self.target, self.grippers, self.norm_stats)
+        checks.run("flat", norm.check_take, ep, self.norm_stats)
         if self.video and ep.videos:
-            exp = ep.length if self._fmt == "lerobot" else None
-            vfs: list[VideoFeatures] = []
-            for ref in ep.videos:
-                _, vf = _video_job((ep.index, ref, ep.fps, exp, self.th))
-                vfs.append(vf)
-            self._videos[ep.index] = vfs
+            self._camera_checks(checks, ep, ds, ctx)
 
-            sees = video_checks.camera_sees_motion(ctx, self._videos, ds, self.th)
-            # Single-episode fallback: if we only have 1 episode so far, check_video still runs
-            # when the camera moves at least once in this episode
-            for vf in vfs:
-                if vf.camera not in sees and len(vf.diff) > 1 and float((vf.diff > self.th.frozen_diff).mean()) > 0.3:
-                    sees[vf.camera] = True
-            all_f += video_checks.check_video(ds, ctx, self._videos, self.th, sees)
-            if len(self._videos) >= 2:
-                all_f += video_checks.check_camera_swap(self._videos)
-            roles, rf = video_checks.check_camera_roles(self._videos)
-            all_f += rf
-            lf, _ = sync.check_lag(ds, ctx, self._videos, self.th, roles)
-            all_f += lf
-
-        # Keep findings for this episode, plus dataset-level convention/role/load errors that affect it
-        load_set = set(id(f) for f in (load_findings or ()))
-        ep_f = [
-            f for f in all_f
-            if f.episode == ep.index
-            or id(f) in load_set
-            or (f.episode is None and f.severity == ERROR and f.code in (
-                "gripper.convention_mismatch", "schema.camera_role_swap", "flat.quantile_blowup",
-                "flat.norm_stats_stale",
-            ))
-        ]
+        given = {id(f) for f in load_findings or ()}
+        ep_f = [f for f in checks.findings if f.episode == ep.index or f.episode is None and (
+            id(f) in given or f.code.endswith(".check_failed") or f.severity == ERROR and (
+                f.code in ("gripper.convention_mismatch", "schema.camera_role_swap") or ep.index in (f.episodes or ())))]
         # Merge any live streaming findings not already represented by code
         if stream_findings:
             seen_codes = {(f.code, f.camera, f.joint) for f in ep_f}
@@ -313,6 +315,29 @@ class LiveSupervisor:
         self.records.append(summary)
         return summary
 
+    def _camera_checks(self, checks: Checks, ep: Episode, ds: Dataset, ctx: Context) -> None:
+        """Decode this take's videos, in this process (starting workers takes longer), and check them with the ones
+        of the takes before it."""
+        vfs: list[VideoFeatures] = []
+        for ref in ep.videos:
+            got = checks.value("video", _video_job, (ep.index, ref, ep.fps, _expected_pictures(self._fmt, ep), self.th),
+                               otherwise=None)
+            if got is not None:
+                vfs.append(got[1])
+        self._videos[ep.index] = vfs
+        videos = {e.index: self._videos[e.index] for e in ds.episodes if e.index in self._videos}
+        sees = checks.value("video", video_checks.camera_sees_motion, ctx, videos, ds, self.th, otherwise={})
+        # the first takes: one in which the camera's picture changes most of the time is enough
+        for vf in vfs:
+            if vf.camera not in sees and len(vf.diff) > 1 and float((vf.diff > self.th.frozen_diff).mean()) > 0.3:
+                sees[vf.camera] = True
+        checks.run("video", video_checks.check_video, ds, ctx, videos, self.th, sees)
+        if len(videos) >= 2:
+            checks.run("video", video_checks.check_camera_swap, videos)
+        roles, rf = checks.value("video", video_checks.check_camera_roles, videos, otherwise=({}, []))
+        checks.findings += rf
+        checks.findings += checks.value("lag", sync.check_lag, ds, ctx, videos, self.th, roles, otherwise=([], []))[0]
+
     def record_load_failure(
         self,
         episode: int,
@@ -337,21 +362,30 @@ class LiveSupervisor:
         self.records.append(summary)
         return summary
 
+    def record_unchecked(self, episode: int, duration_s: float, fps: float, error: str,
+                         label: str | None = None) -> EpisodeSummary:
+        """Note a take that Lampic itself failed on. It is kept: nothing says that the recording is bad."""
+        reason = f"Lampic could not check this take ({error}). Please report this as a bug"
+        summary = EpisodeSummary(
+            episode=episode, label=label, duration_s=duration_s, fps=fps, audit_s=0.0, verdict="warn", reason=reason,
+            findings=[Finding("schema", "schema.check_failed", WARN, reason, episode=episode)],
+        )
+        self.records.append(summary)
+        return summary
+
     def record_decision(self, summary: EpisodeSummary, decision: str) -> None:
         if decision not in (KEEP, RERECORD, DISCARD):
             raise ValueError(f"invalid decision {decision!r}")
         summary.decision = decision
-
-    def delete_discarded_command(self) -> str | None:
-        """lerobot-edit-dataset command that removes the discarded takes from the dataset."""
-        if not self.discarded_dataset_episodes or not self.dataset_root:
-            return None
-        ids = ", ".join(str(i) for i in sorted(set(self.discarded_dataset_episodes)))
-        repo = self.repo_id or "local/dataset"
-        return (f'lerobot-edit-dataset --repo_id {repo} --root "{os.path.abspath(self.dataset_root)}" '
-                f'--operation.type delete_episodes --operation.episode_indices "[{ids}]"')
+        if decision != KEEP:      # the next takes are compared with the ones that stay
+            self._episodes = [e for e in self._episodes if e.index != summary.episode]
+            self._videos.pop(summary.episode, None)
 
     def shift_stats(self) -> dict:
+        command = None
+        if self.discarded_dataset_episodes and self.dataset_root:
+            command = delete_command(os.path.abspath(self.dataset_root), self.repo_id or LOCAL_REPO_ID,
+                                     self.discarded_dataset_episodes, windows=os.name == "nt")
         total = len(self.records)
         kept = sum(1 for r in self.records if r.decision == KEEP)
         rerecorded = sum(1 for r in self.records if r.decision == RERECORD)
@@ -405,6 +439,8 @@ class LiveSupervisor:
             "ranked_causes": ranked_causes,
             "dataset_root": self.dataset_root,
             "discarded_dataset_episodes": list(self.discarded_dataset_episodes),
-            "delete_discarded_command": self.delete_discarded_command(),
+            "delete_discarded_command": command and command.text,
+            "delete_discarded_in": command and command.open_in,
+            "delete_discarded_to": command and command.result,
             "episodes": [r.to_json() for r in self.records],
         }

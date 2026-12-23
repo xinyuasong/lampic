@@ -11,11 +11,13 @@ How the `--record` hook fits lerobot-record (checked against lerobot 0.7.1):
   checks ``events["rerecord_episode"]`` and before ``save_episode()``. Re-record sets that flag,
   so lerobot-record itself throws the take away and records it again.
 * Discard is not destructive: the take is saved as usual and its dataset index is listed in the
-  shift report with the ``lerobot-edit-dataset`` command that deletes it.
+  shift report with the ``lerobot-edit-dataset`` command that makes a copy
+  without it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import glob
 import json
@@ -26,6 +28,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import cv2
@@ -33,7 +36,7 @@ import numpy as np
 
 from ..loaders.lerobot import NON_SIGNAL, _names, is_lerobot, load_lerobot
 from ..loaders.mcap_loader import load_mcap
-from ..schema import Episode, VideoRef
+from ..schema import Dataset, Episode, VideoRef
 from ..video_decode import THUMB_H, THUMB_W
 from .stream import StreamingMonitor
 from .supervisor import DISCARD, KEEP, RERECORD, EpisodeSummary, LiveSupervisor
@@ -317,8 +320,31 @@ class RecordSession:
             return None
         if events is not None and events.get("rerecord_episode"):
             return None  # the operator already chose re-record on the recorder's own keys
-        ep_idx = _dataset_episode_count(dataset)
-        ep = st.capture.to_episode(ep_idx)
+        exit_early = events.get("exit_early") if events is not None else None
+        noted = len(self.supervisor.records)
+        try:
+            summary, decision = self._judge(st)
+        except Exception as e:  # noqa: BLE001  the operator's recording matters more than its check
+            why = f"{type(e).__name__}: {e}"
+            print(f"lampic watch: a fault in Lampic, so this take is kept ({why})", file=sys.stderr)
+            summary, decision = next(iter(self.supervisor.records[noted:]), None), KEEP
+            if summary is None:
+                summary = self.supervisor.record_unchecked(_dataset_episode_count(dataset), st.capture.n / st.fps,
+                                                           st.fps, why, label=f"take {self.takes}")
+        self.takes += 1
+        if events is not None:
+            # Typing r/n/q at our prompt can also reach lerobot's global key listener; our
+            # prompt's answer wins.
+            events["exit_early"] = exit_early
+            events["rerecord_episode"] = decision == RERECORD
+        st.pending = (summary, decision)
+        if self.on_result is not None:
+            self.on_result(summary, decision)
+        return decision
+
+    def _judge(self, st: _Attached) -> tuple[EpisodeSummary, str]:
+        dataset = st.dataset
+        ep = st.capture.to_episode(_dataset_episode_count(dataset))
         meta = getattr(dataset, "meta", None)
         info = getattr(meta, "info", None)
         version = str(info.get("codebase_version", "live")) if isinstance(info, dict) else "live"
@@ -331,23 +357,13 @@ class RecordSession:
             label=f"take {self.takes}",
             stream_findings=list(st.monitor.findings),
         )
-        self.takes += 1
-        exit_early = events.get("exit_early") if events is not None else None
         if self.ui is not None:
             self.ui.show_episode(self.supervisor, summary)
             decision = self.ui.ask_decision(summary)
         else:
             decision = DISCARD if summary.verdict == "fail" else KEEP
         self.supervisor.record_decision(summary, decision)
-        if events is not None:
-            # Typing r/n/q at our prompt can also reach lerobot's global key listener; our
-            # prompt's answer wins.
-            events["exit_early"] = exit_early
-            events["rerecord_episode"] = decision == RERECORD
-        st.pending = (summary, decision)
-        if self.on_result is not None:
-            self.on_result(summary, decision)
-        return decision
+        return summary, decision
 
 
 def wrap_lerobot_dataset(
@@ -412,59 +428,103 @@ def install_lerobot_record_hooks(session: RecordSession) -> Callable[[], None]:
     return uninstall
 
 
-def _discover_lerobot_episodes(root: str) -> list[int]:
-    """Return sorted episode indices currently present on disk in a LeRobot dataset."""
-    info_path = os.path.join(root, "meta", "info.json")
-    if not os.path.isfile(info_path):
-        return []
+MCAP_END = b"\x89MCAP0\r\n"       # the last bytes of every finished .mcap file
+STALLED_S = 30.0                # an unfinished take that hasn't grown for this long: the recorder died
+STALLED_BEFORE_S = 5.0          # ... and when a newer take is there already
+
+
+@dataclass
+class _Take:
+    """One recording in a watched folder."""
+    key: int | str                          # its episode number (LeRobot) or path (MCAP)
+    files: list[str]
+    finished: Callable[[], bool]            # does it say of itself that it is complete?
+    load: Callable[[], Dataset]
+    label: str | None = None
+
+
+def _finished_mcap(path: str) -> bool:
     try:
-        with open(info_path, encoding="utf-8") as f:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - len(MCAP_END)))
+            return size >= 2 * len(MCAP_END) and f.read() == MCAP_END      # files also begin with these bytes
+    except OSError:
+        return False
+
+
+def _mcap_takes(root: str, **options: Any) -> list[_Take]:
+    return [_Take(key=p, files=[p], label=os.path.basename(p), finished=functools.partial(_finished_mcap, p),
+                  load=functools.partial(load_mcap, p, **options))
+            for p in sorted(glob.glob(os.path.join(root, "**", "*.mcap"), recursive=True))]
+
+
+def _listed_episodes(root: str) -> set[int]:
+    """The episodes in meta/episodes.jsonl. LeRobot 2.x adds a take there last, after its videos are encoded."""
+    out = set()
+    try:
+        with open(os.path.join(root, "meta", "episodes.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                with contextlib.suppress(ValueError, KeyError, TypeError):      # the last line may be half written
+                    out.add(int(json.loads(line)["episode_index"]))
+    except OSError:
+        pass
+    return out
+
+
+def _lerobot_takes(root: str) -> list[_Take]:
+    try:
+        with open(os.path.join(root, "meta", "info.json"), encoding="utf-8") as f:
             info = json.load(f)
-    except Exception:
+    except (OSError, ValueError):           # being rewritten: look again at the next poll
         return []
 
-    # v2.x: one parquet per episode under data/chunk-*/episode_*.parquet
-    ep_files = glob.glob(os.path.join(root, "data", "chunk-*", "episode_*.parquet"))
-    if ep_files:
-        ids = []
-        for p in ep_files:
-            m = _EP_PARQUET_RE.search(os.path.basename(p))
-            if m:
-                ids.append(int(m.group(1)))
-        return sorted(set(ids))
+    def take(i: int, files: list[str], finished: bool) -> _Take:
+        return _Take(key=i, files=files, finished=lambda: finished,
+                     load=functools.partial(load_lerobot, root, episodes=[i]))
 
-    # v3.0: episode count in meta/info.json once meta/episodes parquet exists
-    total = int(info.get("total_episodes") or 0)
-    if total > 0 and glob.glob(os.path.join(root, "meta", "episodes", "*", "*.parquet")):
-        return list(range(total))
+    # v2.x: files of its own for every episode
+    parquet = {int(m[1]): p for p in glob.glob(os.path.join(root, "data", "chunk-*", "episode_*.parquet"))
+               if (m := _EP_PARQUET_RE.search(p))}
+    if parquet:
+        listed = _listed_episodes(root)
+        cameras = sum(isinstance(v, dict) and v.get("dtype") == "video" for v in (info.get("features") or {}).values())
+        videos: dict[int, list[str]] = {}
+        for p in glob.glob(os.path.join(root, "videos", "*", "*", "episode_*.mp4")):
+            if m := re.search(r"episode_(\d+)\.mp4$", p):
+                videos.setdefault(int(m[1]), []).append(p)
+        return [take(i, [p, *videos.get(i, [])], i in listed and len(videos.get(i, [])) >= cameras)
+                for i, p in sorted(parquet.items())]
+
+    # v3.0: many episodes in one file, there to read once their metadata is
+    if glob.glob(os.path.join(root, "meta", "episodes", "*", "*.parquet")):
+        return [take(i, [], True) for i in range(int(info.get("total_episodes") or 0))]
     return []
 
 
-def _lerobot_episode_files(root: str, ep_idx: int) -> list[str]:
-    """Return existing data and video files for a LeRobot episode (for stability checks)."""
-    tag = f"episode_{ep_idx:06d}"
-    files = glob.glob(os.path.join(root, "data", "chunk-*", f"{tag}.parquet"))
-    files.extend(glob.glob(os.path.join(root, "videos", "chunk-*", "*", f"{tag}.mp4")))
-    files.extend(glob.glob(os.path.join(root, "videos", "*", "chunk-*", f"{tag}.mp4")))
-    return files
+class _Patience:
+    """Decides when a take is ready to be read."""
 
+    def __init__(self, settle_s: float) -> None:
+        self.settle_s = settle_s
+        self.last_change = time.monotonic()                          # of any take
+        self._sizes: dict[int | str, tuple[list[int], float]] = {}   # take -> its file sizes, and since when
 
-def _wait_stable(paths: list[str], settle_s: float) -> bool:
-    """Wait until all paths exist and their sizes stop changing for settle_s."""
-    if not paths:
-        return True
-    if settle_s <= 0:
-        return all(os.path.isfile(p) for p in paths)
-    try:
-        s1 = [os.path.getsize(p) for p in paths]
-    except OSError:
-        return False
-    time.sleep(settle_s)
-    try:
-        s2 = [os.path.getsize(p) for p in paths]
-    except OSError:
-        return False
-    return s1 == s2 and all(sz > 0 for sz in s2)
+    def ready(self, take: _Take, newer: bool) -> bool:
+        """NEWER: a later take exists."""
+        now = time.monotonic()
+        try:
+            sizes = [os.path.getsize(p) for p in take.files]
+        except OSError:
+            return False
+        before, since = self._sizes.get(take.key, (None, now))
+        if sizes != before:
+            since = self.last_change = now
+            self._sizes[take.key] = (sizes, since)
+        still = now - since
+        if all(sizes) and take.finished():
+            return still >= self.settle_s
+        return still >= (STALLED_BEFORE_S if newer else STALLED_S)
 
 
 _V3_FOLDER_NOTE = (
@@ -498,162 +558,88 @@ def watch_folder(
     on_result: Callable[[EpisodeSummary, str], None] | None = None,
 ) -> list[EpisodeSummary]:
     """Poll a directory for new LeRobot episodes or .mcap files and audit each live."""
-    seen_lerobot: set[int] = set()
-    seen_mcap: set[str] = set()
-    mcap_idx = 0
-    last_activity = time.monotonic()
+    seen: set[int | str] = set()
+    patience = _Patience(settle_s)
     v3_noted = False
+    n_mcap = 0
 
+    def full() -> bool:
+        return max_episodes is not None and len(supervisor.records) >= max_episodes
+
+    def judge(take: _Take) -> None:
+        nonlocal n_mcap
+        seen.add(take.key)
+        if isinstance(take.key, int):
+            number = take.key
+        else:
+            number, n_mcap = n_mcap, n_mcap + 1       # each .mcap file calls its own episode 0
+        summary = _audit_take(supervisor, take, number)
+        decision = DISCARD if summary.verdict == "fail" else KEEP
+        if ui is not None:
+            ui.show_episode(supervisor, summary)
+            if summary.fps:                           # there is something to keep
+                decision = ui.ask_decision(summary)
+        supervisor.record_decision(summary, decision)
+        if on_result is not None:
+            on_result(summary, decision)
+
+    waiting: list[_Take] = []
     try:
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                break
-            if max_episodes is not None and len(supervisor.records) >= max_episodes:
-                break
-
-            found_new = False
-
+        while not full():
+            ending = stop_event is not None and stop_event.is_set()    # the recorder is done: one last look
+            takes: list[_Take] = []
             if os.path.isdir(root) and is_lerobot(root):
                 if not v3_noted and _lerobot_version(root).startswith("v3"):
                     v3_noted = True
                     print(_V3_FOLDER_NOTE, file=sys.stderr)
-                for ep_idx in _discover_lerobot_episodes(root):
-                    if ep_idx in seen_lerobot:
-                        continue
-                    files = _lerobot_episode_files(root, ep_idx)
-                    if files and not _wait_stable(files, settle_s):
-                        continue
-                    try:
-                        ds = load_lerobot(root, episodes=[ep_idx])
-                    except Exception as ex:
-                        seen_lerobot.add(ep_idx)
-                        found_new = True
-                        last_activity = time.monotonic()
-                        summary = supervisor.record_load_failure(ep_idx, str(ex))
-                        if ui is not None:
-                            ui.show_episode(supervisor, summary)
-                        supervisor.record_decision(summary, DISCARD)
-                        if on_result is not None:
-                            on_result(summary, DISCARD)
-                        continue
-                    if not ds.episodes:
-                        seen_lerobot.add(ep_idx)
-                        if ds.load_findings:
-                            found_new = True
-                            last_activity = time.monotonic()
-                            err_msg = "; ".join(f.message for f in ds.load_findings)
-                            summary = supervisor.record_load_failure(ep_idx, err_msg)
-                            if ui is not None:
-                                ui.show_episode(supervisor, summary)
-                            supervisor.record_decision(summary, DISCARD)
-                            if on_result is not None:
-                                on_result(summary, DISCARD)
-                        continue
-                    seen_lerobot.add(ep_idx)
-                    found_new = True
-                    last_activity = time.monotonic()
-                    summary = supervisor.audit_episode(
-                        ds.episodes[0],
-                        fmt=ds.fmt,
-                        version=ds.version,
-                        robot_type=ds.robot_type,
-                        features=ds.features,
-                        load_findings=ds.load_findings,
-                    )
-                    if ui is not None:
-                        ui.show_episode(supervisor, summary)
-                        decision = ui.ask_decision(summary)
-                    else:
-                        decision = DISCARD if summary.verdict == "fail" else KEEP
-                    supervisor.record_decision(summary, decision)
-                    if on_result is not None:
-                        on_result(summary, decision)
-                    if max_episodes is not None and len(supervisor.records) >= max_episodes:
-                        break
-
+                takes = _lerobot_takes(root)
             elif os.path.isdir(root):
-                mcap_files = sorted(glob.glob(os.path.join(root, "**", "*.mcap"), recursive=True))
-                for p in mcap_files:
-                    if p in seen_mcap:
-                        continue
-                    if not _wait_stable([p], settle_s):
-                        continue
-                    try:
-                        ds = load_mcap(
-                            p,
-                            state_topic=state_topic,
-                            action_topic=action_topic,
-                            time_source=time_source,
-                        )
-                    except Exception as ex:
-                        seen_mcap.add(p)
-                        found_new = True
-                        last_activity = time.monotonic()
-                        summary = supervisor.record_load_failure(mcap_idx, str(ex), label=os.path.basename(p))
-                        mcap_idx += 1
-                        if ui is not None:
-                            ui.show_episode(supervisor, summary)
-                        supervisor.record_decision(summary, DISCARD)
-                        if on_result is not None:
-                            on_result(summary, DISCARD)
-                        continue
-                    if not ds.episodes:
-                        seen_mcap.add(p)
-                        if ds.load_findings:
-                            found_new = True
-                            last_activity = time.monotonic()
-                            err_msg = "; ".join(f.message for f in ds.load_findings)
-                            summary = supervisor.record_load_failure(mcap_idx, err_msg, label=os.path.basename(p))
-                            mcap_idx += 1
-                            if ui is not None:
-                                ui.show_episode(supervisor, summary)
-                            supervisor.record_decision(summary, DISCARD)
-                            if on_result is not None:
-                                on_result(summary, DISCARD)
-                        continue
-                    seen_mcap.add(p)
-                    found_new = True
-                    last_activity = time.monotonic()
-                    ep = ds.episodes[0]
-                    old_idx = ep.index
-                    ep.index = mcap_idx
-                    for f in ep.load_findings:
-                        if f.episode == old_idx:
-                            f.episode = mcap_idx
-                    for f in ds.load_findings:
-                        if f.episode == old_idx:
-                            f.episode = mcap_idx
-                    mcap_idx += 1
-                    summary = supervisor.audit_episode(
-                        ep,
-                        fmt=ds.fmt,
-                        version=ds.version,
-                        robot_type=ds.robot_type,
-                        features=ds.features,
-                        label=os.path.basename(p),
-                        load_findings=ds.load_findings,
-                    )
-                    if ui is not None:
-                        ui.show_episode(supervisor, summary)
-                        decision = ui.ask_decision(summary)
-                    else:
-                        decision = DISCARD if summary.verdict == "fail" else KEEP
-                    supervisor.record_decision(summary, decision)
-                    if on_result is not None:
-                        on_result(summary, decision)
-                    if max_episodes is not None and len(supervisor.records) >= max_episodes:
-                        break
-
-            if max_episodes is not None and len(supervisor.records) >= max_episodes:
+                takes = _mcap_takes(root, state_topic=state_topic, action_topic=action_topic, time_source=time_source)
+            waiting = []
+            for i, take in enumerate(takes):
+                if take.key in seen or full():
+                    continue
+                if ending or patience.ready(take, newer=i + 1 < len(takes)):
+                    judge(take)
+                    patience.last_change = time.monotonic()
+                else:
+                    waiting.append(take)
+            if ending:
                 break
-            if idle_timeout_s is not None and (time.monotonic() - last_activity) >= idle_timeout_s:
+            if idle_timeout_s is not None and time.monotonic() - patience.last_change >= idle_timeout_s:
+                for take in waiting:                  # nothing grew all that time, so these never will
+                    judge(take)
+                waiting = []
                 break
-            if not found_new:
-                time.sleep(poll_s)
+            time.sleep(poll_s)
     except KeyboardInterrupt:
         pass
-
+    if waiting and not full():
+        names = ", ".join(str(t.label or f"episode {t.key}") for t in waiting[:10])
+        print(f"lampic watch: still being written when the watch ended, and not checked: {names}", file=sys.stderr)
     return list(supervisor.records)
+
+
+def _audit_take(supervisor: LiveSupervisor, take: _Take, number: int) -> EpisodeSummary:
+    """Load one take and check it as episode NUMBER. A take that can't be read is a failed one."""
+    try:
+        ds = take.load()
+    except Exception as e:  # noqa: BLE001  whatever is wrong with the file, the shift goes on
+        return supervisor.record_load_failure(number, str(e) or type(e).__name__, label=take.label)
+    if not ds.episodes:
+        why = "; ".join(f.message for f in ds.load_findings) or (
+            "it is empty or was never finished" if not take.finished() else "it holds no episode")
+        return supervisor.record_load_failure(number, why, label=take.label)
+    ep = ds.episodes[0]
+    for f in [*ep.load_findings, *ds.load_findings]:
+        if f.episode == ep.index:
+            f.episode = number
+    ep.index = number
+    try:
+        return supervisor.audit_episode(ep, fmt=ds.fmt, version=ds.version, robot_type=ds.robot_type,
+                                        features=ds.features, label=take.label, load_findings=ds.load_findings)
+    except Exception as e:  # noqa: BLE001
+        return supervisor.record_unchecked(number, ep.length / ep.fps, ep.fps, f"{type(e).__name__}: {e}", take.label)
 
 
 def _extract_record_root(record_args: list[str]) -> str | None:
@@ -707,9 +693,8 @@ def run_lerobot_record_wrapped(
             proc = subprocess.run([executable, *record_args], check=False)
             return int(proc.returncode)
         finally:
-            time.sleep(max(poll_s * 1.5, 0.3))
             stop_ev.set()
-            watcher.join(timeout=5.0)
+            watcher.join()          # it still reads the takes that came last, and may be asking about one
 
     session = RecordSession(supervisor, ui=ui)
     uninstall = install_lerobot_record_hooks(session)

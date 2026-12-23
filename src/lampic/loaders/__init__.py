@@ -118,7 +118,8 @@ def load(path: str, episodes=None, max_episodes=None, **opts) -> Dataset:
         return load_zarr(path, episodes=episodes, max_episodes=max_episodes, fps=opts.get("fps"))
     if is_mcap(path):
         mcap_opts = {k: v for k, v in opts.items() if k in ("state_topic", "action_topic", "time_source") and v is not None}
-        return load_mcap(path, episodes=episodes, max_episodes=max_episodes, **mcap_opts)
+        return load_mcap(path, episodes=episodes, max_episodes=max_episodes,
+                         video=opts.get("video", True), **mcap_opts)
     if is_hdf5(path):
         return load_hdf5(path, episodes=episodes, max_episodes=max_episodes, fps=opts.get("fps"))
     if is_webdataset(path):

@@ -261,7 +261,7 @@ def _mask_base_motion(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFea
             out[ei] = vfs
             continue
         k = max(1, int(round(pad_s * (ep.fps or 30))))
-        wide = np.convolve(b.astype(float), np.ones(2 * k + 1), mode="same") > 0
+        wide = np.convolve(b.astype(float), np.ones(2 * k + 1))[k:k + len(b)] > 0
         new = []
         for vf in vfs:
             if len(vf.t) < 2:
@@ -325,11 +325,11 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
         lags = np.array([e.lag_ms for e in good])
         med = float(np.median(lags))
         spread = float(np.median(np.abs(lags - med))) * 1.4826
+        frame_ms = 1000.0 / float(np.median([eps[e.episode].fps for e in good]))
         out.append(Finding("lag", "lag.typical", WARN if abs(med) >= th.lag_abs_warn_ms else INFO,
                            f"{cam}: video {'lags' if med >= 0 else 'leads'} joint motion by {abs(med):.0f} ms "
-                           f"(median of {len(good)} episodes, spread +/-{spread:.0f} ms; one frame = {1000 / ds.fps:.0f} ms)",
+                           f"(median of {len(good)} episodes, spread +/-{spread:.0f} ms; one frame = {frame_ms:.0f} ms)",
                            camera=cam, value=med))
-        frame_ms = 1000.0 / ds.fps
         if spread > th.lag_max_spread_ms:
             out.append(Finding("lag", "lag.noisy_camera", INFO,
                                f"{cam}: per-episode lag estimates scatter by +/-{spread:.0f} ms (weak image-motion match, "

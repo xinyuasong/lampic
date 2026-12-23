@@ -197,9 +197,10 @@ def parked_sides(ds: Dataset, feat: str = "observation.state", ratio: float = 0.
     names = (eps[0].names.get(feat) or []) if eps else []
     if not names:
         return {}
-    X = np.concatenate([e.signals[feat] for e in eps if e.signals[feat].shape[1] == len(names)])
-    if not len(X):
+    named = [e.signals[feat] for e in eps if e.signals[feat].shape[1] == len(names)]
+    if not named:
         return {}
+    X = np.concatenate(named)
     rng = np.nanpercentile(X, 99, axis=0) - np.nanpercentile(X, 1, axis=0)
     cols: dict[str, list[int]] = {}
     for j, n in enumerate(names):

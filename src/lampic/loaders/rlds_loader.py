@@ -19,7 +19,7 @@ import struct
 
 import numpy as np
 
-from ..schema import INFO, WARN, Dataset, Episode, Finding, VideoRef
+from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoRef, tasks_per_row
 
 # Control rates from each dataset's paper / OXE spreadsheet; RLDS itself does not record them.
 KNOWN_FPS = {"droid": 15.0, "bridge": 5.0, "fractal20220817_data": 3.0, "kuka": 10.0, "taco_play": 15.0,
@@ -32,17 +32,17 @@ SHARD = re.compile(r"\.tfrecord(-\d+-of-\d+)?$")
 # ---------------------------------------------------------------- TFRecord + protobuf wire format
 
 def iter_records(path: str):
-    """Yield the raw bytes of each record in a TFRecord file (CRCs are not checked)."""
+    """Yield the raw bytes of each record in a TFRecord file (CRCs are not checked). ValueError where it is cut."""
+    left = os.path.getsize(path)
     with open(path, "rb") as f:
-        while True:
+        while left:
             head = f.read(12)
-            if len(head) < 12:
-                return
-            (n,) = struct.unpack("<Q", head[:8])
+            n = struct.unpack("<Q", head[:8])[0] if len(head) == 12 else 0
+            left -= 12 + n + 4
+            if len(head) < 12 or left < 0:      # before reading: a damaged length can ask for any amount of memory
+                raise ValueError(f"{os.path.basename(path)} is cut off or damaged")
             data = f.read(n)
-            f.read(4)
-            if len(data) < n:
-                raise ValueError(f"{os.path.basename(path)}: truncated record")
+            f.seek(4, 1)
             yield data
 
 
@@ -74,6 +74,8 @@ def _fields(b: bytes):
             ln, i = _varint(b, i)
             v = mv[i:i + ln]
             i += ln
+            if i > n:
+                raise ValueError("a field runs past the end of its record")
         elif wt == 5:
             v = mv[i:i + 4]
             i += 4
@@ -163,7 +165,7 @@ def _walk_features(d: dict, prefix: str, out: dict[str, dict]) -> None:
 
 
 def read_features(root: str) -> dict[str, dict]:
-    with open(os.path.join(root, "features.json")) as f:
+    with open(os.path.join(root, "features.json"), encoding="utf-8") as f:
         spec = json.load(f)
     out: dict[str, dict] = {}
     _walk_features(spec, "", out)
@@ -178,6 +180,27 @@ def _shards(root: str) -> list[str]:
     files = [p for p in glob.glob(os.path.join(root, "*")) if SHARD.search(p)]
     # train before val/test, then shard number
     return sorted(files, key=lambda p: ("-train." not in os.path.basename(p), os.path.basename(p)))
+
+
+def _shard_plan(root: str, here: list[str]) -> list[tuple[str, int]]:
+    """Every shard that the names of the shards HERE promise (toy-train.tfrecord-00001-of-00003), in order, with the
+    number of episodes that dataset_info.json gives for it (0 when it doesn't say)."""
+    try:
+        with open(os.path.join(root, "dataset_info.json"), encoding="utf-8") as f:
+            lengths = {s["name"]: [int(n) for n in s.get("shardLengths", [])] for s in json.load(f)["splits"]}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        lengths = {}
+    plan: dict[str, int] = {}
+    for p in here:
+        m = re.fullmatch(r"(.*-(\w+)\.tfrecord-)(\d{5})-of-(\d{5})", p)
+        total = int(m[4]) if m else 0
+        if not m or len(here) == 1:      # one shard named on the command line stands alone
+            plan.setdefault(p, 0)
+            continue
+        ns = lengths.get(m[2], [])
+        for k in range(total):
+            plan.setdefault(f"{m[1]}{k:05d}-of-{m[4]}", ns[k] if len(ns) == total else 0)
+    return list(plan.items())
 
 
 def is_rlds(path: str) -> bool:
@@ -213,6 +236,18 @@ def _matrix(kind_vals, T: int) -> np.ndarray | None:
     if a.size == 0 or a.size % T:
         return None
     return a.reshape(T, -1)
+
+
+_TASK_FEATURE = re.compile(r"^steps/(observation/)?(natural_)?language_(instruction|text)$")
+
+
+def _tasks(ex: dict, T: int) -> tuple[list[str], np.ndarray | None]:
+    """The instruction of every step (LeRobot calls it the task)."""
+    for k in sorted(ex, key=len):
+        kind, vals = ex[k]
+        if _TASK_FEATURE.match(k) and kind == "bytes" and len(vals) == T and any(vals):
+            return tasks_per_row([v.decode("utf-8", errors="replace") for v in vals])
+    return [], None
 
 
 def _episode(ex: dict, feats: dict[str, dict], index: int, fps: float, video: bool) -> Episode:
@@ -252,6 +287,11 @@ def _episode(ex: dict, feats: dict[str, dict], index: int, fps: float, video: bo
             continue  # depth maps stored as float tensors, language embeddings: not joint signals
         m = _matrix(ex[k], T)
         if m is None:
+            if ex[k][0] != "bytes" and len(ex[k][1]):
+                width = int(np.prod(shp or [1]))
+                findings.append(Finding("schema", "schema.length_mismatch", ERROR,
+                                        f"{k} has {len(ex[k][1]) / width:g} rows for {T} steps, so its values can't be "
+                                        "matched to the steps", episode=index))
             continue
         if short == "action":
             signals["action"] = m
@@ -288,8 +328,9 @@ def _episode(ex: dict, feats: dict[str, dict], index: int, fps: float, video: bo
         names["action"] = nm
     for k in signals:
         names.setdefault(k, [f"{k}[{i}]" for i in range(signals[k].shape[1])])
+    tasks, task_row = _tasks(ex, T)
     return Episode(index=index, fps=fps, t=t, frame_index=np.arange(T), signals=signals, names=names,
-                   videos=videos, expected_length=T, load_findings=findings)
+                   videos=videos, expected_length=T, load_findings=findings, tasks=tasks, task_row=task_row)
 
 
 def load_rlds(path: str, episodes=None, max_episodes=None, fps: float | None = None, video: bool = True) -> Dataset:
@@ -303,26 +344,43 @@ def load_rlds(path: str, episodes=None, max_episodes=None, fps: float | None = N
                                    "RLDS does not store the control rate and this dataset is not in the known list: "
                                    "assuming 10 Hz. Pass --fps for correct durations, idle times and camera lag"))
     wanted = set(episodes) if episodes is not None else None
+    last = max(wanted, default=-1) if wanted is not None else float("inf")
     eps: list[Episode] = []
-    i = 0
-    shards = _shards(path)
-    for shard in shards:
+
+    def lost(i: int, why) -> None:
+        if wanted is None or i in wanted:
+            ds_findings.append(Finding("schema", "schema.unreadable_episode", ERROR, f"{why}", episode=i))
+
+    first = 0        # number of the shard's first episode
+    missing: list[str] = []
+    for shard, n in _shard_plan(root, _shards(path)):
+        if first > last or (max_episodes is not None and len(eps) >= max_episodes):
+            break
+        i = first
         try:
+            if not os.path.isfile(shard):
+                missing.append(os.path.basename(shard))
+                continue
             for rec in iter_records(shard):
-                if max_episodes is not None and len(eps) >= max_episodes:
+                if i > last or (max_episodes is not None and len(eps) >= max_episodes):
                     break
-                if wanted is not None and i not in wanted:
-                    i += 1
-                    continue
-                eps.append(_episode(parse_example(rec), feats, i, rate, video))
+                if wanted is None or i in wanted:
+                    try:
+                        eps.append(_episode(parse_example(rec), feats, i, rate, video))
+                    except Exception as e:  # noqa: BLE001  one damaged record must not lose the rest
+                        lost(i, f"a record of {os.path.basename(shard)} is damaged ({type(e).__name__}: {e})")
                 i += 1
         except ValueError as e:
-            ds_findings.append(Finding("schema", "schema.unreadable_file", "error", f"{e}"))
-        if max_episodes is not None and len(eps) >= max_episodes:
-            break
-        if wanted is not None and i > max(wanted):
-            break
+            for j in range(i, max(i + 1, first + n)):
+                lost(j, e)
+            i += 1
+        finally:
+            first = max(i, first + n)
+    if missing and episodes is None and max_episodes is None:
+        ds_findings.append(Finding("schema", "schema.missing_file", WARN,
+                                   f"{len(missing)} shard files are not here, for example {missing[0]}: their episodes were "
+                                   "not checked", value=float(len(missing))))
     ds_findings.append(Finding("schema", "schema.rlds", INFO,
-                               f"RLDS / TFRecord: {len(shards)} shard file(s) here, {len(eps)} episodes loaded at {rate:g} Hz"))
+                               f"RLDS / TFRecord: {len(_shards(path))} shard file(s) here, {len(eps)} episodes loaded at {rate:g} Hz"))
     return Dataset(root=root, fmt="rlds", version="tfds", fps=rate, episodes=eps, stats={}, features={},
                    load_findings=ds_findings, robot_type=os.path.basename(os.path.normpath(root)))

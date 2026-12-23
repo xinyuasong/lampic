@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 
+from .._paths import episode_numbers, inside
 from ..schema import ERROR, WARN, Dataset, Episode, Finding, VideoRef
 
 _NAT_RE = re.compile(r"(\d+)")
@@ -54,6 +55,10 @@ _AUX_SIGNALS = (
     ("observations/effort", "observation.effort"),
     ("obs/effort", "observation.effort"),
 )
+
+
+# rates a robot is recorded at; anything else in a file is a mistake or another unit
+_MIN_HZ, _MAX_HZ = 0.5, 2000.0
 
 
 def _natkey(s: str) -> list[Any]:
@@ -109,15 +114,16 @@ def _attr_names(obj, root, dim: int, fallback_prefix: str) -> list[str]:
     return [f"{fallback_prefix}[{i}]" for i in range(dim)]
 
 
-def _attr_fps(group, root, default: float | None = None) -> float | None:
-    for holder in (group, root):
+def _attr_fps(*holders) -> float | None:
+    """The frame rate that the first of HOLDERS (groups of the file) gives."""
+    for holder in holders:
         if holder is None:
             continue
         for key in ("fps", "freq", "frequency", "control_freq"):
             if key in holder.attrs:
                 try:
                     v = float(holder.attrs[key])
-                    if v > 0:
+                    if _MIN_HZ <= v <= _MAX_HZ:
                         return v
                 except (TypeError, ValueError):
                     pass
@@ -128,11 +134,11 @@ def _attr_fps(group, root, default: float | None = None) -> float | None:
                     raw = raw.decode("utf-8", errors="ignore")
                 env_args = json.loads(raw)
                 cf = env_args.get("env_kwargs", {}).get("control_freq")
-                if cf is not None and float(cf) > 0:
+                if cf is not None and _MIN_HZ <= float(cf) <= _MAX_HZ:
                     return float(cf)
             except Exception:
                 pass
-    return default
+    return None
 
 
 def _attr_robot_type(root) -> str | None:
@@ -208,99 +214,118 @@ def _to_2d_float(arr: np.ndarray) -> np.ndarray:
     return a
 
 
-def _extract_timestamps(group, n_rows: int, fallback_fps: float) -> tuple[np.ndarray, float]:
+def _clock_unit(first: float, step: float, expected_fps: float) -> float:
+    """How many of the clock's units make a second: 1, 1e3 (ms), 1e6 (us) or 1e9 (ns)."""
+    for unit in (1.0, 1e3, 1e6, 1e9):
+        if 1e9 <= first / unit <= 4e9:      # seconds since 1970: a date between 2001 and 2096
+            return unit
+    fits = [u for u in (1.0, 1e3, 1e6, 1e9) if _MIN_HZ <= u / step <= _MAX_HZ]
+    # a step of 1000 us is 1 kHz or 1 Hz: robots record at the first, not at the second
+    return min(fits, key=lambda u: abs(np.log(u / step / max(expected_fps, 40.0)))) if fits else 1.0
+
+
+def _extract_timestamps(group, n_rows: int, fallback_fps: float, ep_index: int,
+                        findings: list[Finding]) -> tuple[np.ndarray, float | None]:
+    """Seconds since the start and the frame rate, from the first clock that can be used. NaN and infinite
+    timestamps in it are kept, for the clock check. No clock: the times follow FALLBACK_FPS and the rate is None."""
     import h5py
 
-    for key in _TS_CANDIDATES:
-        if key in group and isinstance(group[key], h5py.Dataset):
-            raw = np.asarray(group[key][()], dtype=np.float64).reshape(-1)
-            if len(raw) == n_rows and n_rows >= 2 and np.all(np.isfinite(raw)):
-                dt = np.diff(raw)
-                med = float(np.median(dt))
-                # Pick the unit (s, ms, us, ns) that gives a plausible robot
-                # rate (0.5 to 2000 Hz), preferring the one nearest 30 Hz.
-                scale = 1.0
-                if med > 0:
-                    ok = [sc for sc in (1.0, 1e3, 1e6, 1e9) if 0.5 <= sc / med <= 2000.0]
-                    if ok:
-                        scale = min(ok, key=lambda sc: abs(np.log(sc / med / 30.0)))
-                t = (raw - raw[0]) / scale
-                dt_s = np.diff(t)
-                med_s = float(np.median(dt_s))
-                fps = (1.0 / med_s) if med_s > 0 else fallback_fps
-                return t, fps
-    t = np.arange(n_rows, dtype=np.float64) / fallback_fps
-    return t, fallback_fps
+    wrong: tuple[str, int] | None = None
+    empty = False
+    for key in _TS_CANDIDATES if n_rows >= 2 else ():
+        obj = group.get(key)
+        if not isinstance(obj, h5py.Dataset) or obj.dtype.kind not in "iuf":
+            continue
+        raw = np.asarray(obj[()]).reshape(-1)
+        if len(raw) != n_rows:
+            if len(raw) > 1:   # a single value is a start time, not a clock
+                wrong = wrong or (key, len(raw))
+            continue
+        if not np.isfinite(raw).any():
+            empty = True
+            continue
+        first = raw[np.isfinite(raw)][0]
+        if raw.dtype.kind == "u":
+            raw, first = raw.astype(np.int64), np.int64(first)
+        with np.errstate(invalid="ignore"):
+            since = (raw - first).astype(np.float64)      # subtract first: nanoseconds since 1970 don't fit a float
+            dt = np.diff(since)
+        dt = dt[np.isfinite(dt)]
+        if first in (0, 1) and len(dt) == n_rows - 1 and (dt == 1).all():
+            continue           # 0, 1, 2, ...: a row number
+        step = float(np.median(dt)) if len(dt) else 0.0
+        unit = _clock_unit(float(first), step, fallback_fps) if step > 0 else 1.0
+        return since / unit, unit / step if step > 0 else None
+    if empty:
+        return np.full(n_rows, np.nan), None
+    if wrong:
+        findings.append(Finding(
+            "schema", "schema.timestamp_length", WARN,
+            f"'{wrong[0]}' holds {wrong[1]} timestamps for {n_rows} rows, so the recorded clock can't be matched to the "
+            f"readings: gaps and jumps in time were not checked", episode=ep_index, value=float(wrong[1] - n_rows)))
+    return np.arange(n_rows, dtype=np.float64) / fallback_fps, None
 
 
-def _collect_cameras(group, fp: str, t: np.ndarray, root=None) -> list[VideoRef]:
+def _collect_cameras(group, t: np.ndarray) -> list[VideoRef]:
     import h5py
 
-    videos: list[VideoRef] = []
-    seen: set[str] = set()
-    compress_len_ds = None
-    for holder in (group, root):
-        if holder is not None and "compress_len" in holder and isinstance(holder["compress_len"], h5py.Dataset):
-            compress_len_ds = np.asarray(holder["compress_len"][()])
-            break
+    videos: dict[str, VideoRef] = {}
+    # images/<camera> first, then pictures that sit directly in obs/ (robomimic: obs/agentview_image)
+    for where in ("observations/images", "obs/images", "images", "obs", "observations"):
+        holder = group.get(where)
+        if not isinstance(holder, h5py.Group):
+            continue
+        for name in sorted(holder):
+            obj = holder.get(name)
+            key = name if name.startswith("observation.images.") else f"observation.images.{name}"
+            if key in videos or not isinstance(obj, h5py.Dataset) or not _is_image_dataset(name, obj):
+                continue
+            # obj.file and not the file we opened: in a merged file each demo can be a link to its own file
+            videos[key] = VideoRef(key=key, kind="hdf5", path=obj.file.filename, dataset_path=obj.name,
+                                   timestamps=t if len(t) == obj.shape[0] else None)
+    return list(videos.values())
 
-    # 1. Explicit images subgroups: observations/images/* or obs/images/*
-    for img_group_path in ("observations/images", "obs/images", "images"):
-        if img_group_path in group and isinstance(group[img_group_path], h5py.Group):
-            ig = group[img_group_path]
-            cam_names = list(ig.keys())
-            for ci, cam in enumerate(cam_names):
-                obj = ig[cam]
-                if not isinstance(obj, h5py.Dataset) or not _is_image_dataset(cam, obj):
-                    continue
-                vkey = cam if cam.startswith("observation.images.") else f"observation.images.{cam}"
-                if vkey in seen:
-                    continue
-                seen.add(vkey)
-                clen = None
-                if compress_len_ds is not None:
-                    if compress_len_ds.ndim == 2 and ci < compress_len_ds.shape[0]:
-                        clen = compress_len_ds[ci].astype(np.int64)
-                    elif compress_len_ds.ndim == 1 and len(cam_names) == 1:
-                        clen = compress_len_ds.astype(np.int64)
-                videos.append(VideoRef(
-                    key=vkey,
-                    kind="hdf5",
-                    path=fp,
-                    dataset_path=obj.name,
-                    compress_len=clen,
-                    timestamps=t if len(t) == obj.shape[0] else None,
-                ))
 
-    # 2. Direct image datasets under obs/ or observations/ (robomimic style: obs/agentview_image)
-    for obs_path in ("obs", "observations"):
-        if obs_path in group and isinstance(group[obs_path], h5py.Group):
-            og = group[obs_path]
-            for k in sorted(og.keys()):
-                obj = og[k]
-                if not isinstance(obj, h5py.Dataset) or not _is_image_dataset(k, obj):
-                    continue
-                vkey = k if k.startswith("observation.images.") else f"observation.images.{k}"
-                if vkey in seen:
-                    continue
-                seen.add(vkey)
-                videos.append(VideoRef(
-                    key=vkey,
-                    kind="hdf5",
-                    path=fp,
-                    dataset_path=obj.name,
-                    timestamps=t if len(t) == obj.shape[0] else None,
-                ))
-    return videos
+_TASK_KEYS = ("language_instruction", "natural_language_instruction", "instruction", "language", "task_description", "task")
+
+
+def _text(val: Any) -> str | None:
+    if isinstance(val, np.ndarray) and val.size == 1:
+        val = val.reshape(-1)[0]
+    if isinstance(val, bytes):
+        val = val.decode("utf-8", errors="replace")
+    return val.strip() or None if isinstance(val, str) else None
+
+
+def _task(group, root) -> list[str]:
+    """What the robot was told to do, or []. LIBERO keeps it in the problem_info attribute of /data."""
+    import h5py
+
+    for holder in (group, root.get("data"), root):
+        if not isinstance(holder, (h5py.Group, h5py.File)):
+            continue
+        for key in _TASK_KEYS:
+            obj = holder.get(key)
+            found = _text(holder.attrs.get(key)) or (
+                _text(obj[()]) if isinstance(obj, h5py.Dataset) and obj.size == 1 else None)
+            if found:
+                return [found]
+        try:
+            info = json.loads(_text(holder.attrs.get("problem_info")) or "{}")
+            if found := _text(info.get("language_instruction")):
+                return [found]
+        except (ValueError, AttributeError):
+            pass
+    return []
 
 
 def _load_episode_group(
     group,
     root,
-    fp: str,
     ep_index: int,
     fps_override: float | None,
     default_fps: float,
+    assumed: list[float],
 ) -> Episode:
     import h5py
 
@@ -397,9 +422,11 @@ def _load_episode_group(
             "no action dataset found; action-vs-state checks skipped", episode=ep_index,
         ))
 
-    ep_fps = fps_override or _attr_fps(group, root, default=default_fps) or default_fps
-    t, ep_fps = _extract_timestamps(group, n_rows, ep_fps)
-    videos = _collect_cameras(group, fp, t, root=root)
+    said = fps_override or _attr_fps(group, root.get("data"), root)
+    t, measured = _extract_timestamps(group, n_rows, said or default_fps, ep_index, findings)
+    ep_fps = measured or said or default_fps
+    if not (measured or said):
+        assumed.append(default_fps)
 
     return Episode(
         index=ep_index,
@@ -408,10 +435,65 @@ def _load_episode_group(
         frame_index=np.arange(n_rows, dtype=np.int64),
         signals=signals,
         names=names,
-        videos=videos,
+        videos=_collect_cameras(group, t),
         expected_length=n_rows,
         load_findings=findings,
+        tasks=_task(group, root),
     )
+
+
+def _linked_file(name: str, linker: str, root: str) -> str:
+    """The file that HDF5 opens for a link to NAME in the file LINKER. Raises when it isn't in the dataset's own
+    folder ROOT: a link can name any file on this computer, and `lampic export` would copy what it holds."""
+    if name.startswith(("//", "\\\\")):
+        raise ValueError(f"it links to {name!r}, on another computer")
+    folder = os.path.dirname(os.path.abspath(linker))
+    # like HDF5: as written, else a file of that name next to the linking file (a folder merged elsewhere)
+    paths = [os.path.normpath(os.path.join(folder, p)) for p in (name, os.path.basename(name))]
+    target = next((p for p in paths if os.path.isfile(p)), None)
+    if target is None:
+        raise ValueError(f"it links to {name!r}, which is not there")
+    if not inside(target, os.path.abspath(root)):
+        raise ValueError(f"it links to {name!r}, outside the dataset's folder, and Lampic does not follow such links")
+    return target
+
+
+def _linked_files(path: str, root: str) -> set[str]:
+    """The files that this HDF5 file takes data from, itself included. Raises if any of it is outside the folder ROOT."""
+    import h5py
+
+    todo, files = [os.path.abspath(path)], set()
+    while todo:
+        fp = todo.pop()
+        if fp in files:
+            continue
+        files.add(fp)
+        with h5py.File(fp, "r") as f:
+            groups, seen = [f["/"]], set()
+            while groups:
+                grp = groups.pop()
+                for name in grp:
+                    link = grp.get(name, getlink=True)
+                    if isinstance(link, h5py.ExternalLink):
+                        todo.append(_linked_file(link.filename, fp, root))
+                    if not isinstance(link, h5py.HardLink):
+                        continue  # a soft link's target in this file is visited by its own hard link
+                    obj = grp[name]
+                    if isinstance(obj, h5py.Group):
+                        addr = h5py.h5o.get_info(obj.id).addr
+                        if addr not in seen:
+                            seen.add(addr)
+                            groups.append(obj)
+                    elif isinstance(obj, h5py.Dataset) and obj.external:
+                        raise ValueError(f"{obj.name} keeps its data in a raw file, and Lampic does not read those")
+                    elif isinstance(obj, h5py.Dataset) and obj.is_virtual:
+                        for src in obj.virtual_sources():
+                            if "%" in src.file_name:
+                                raise ValueError(f"{obj.name} links to files by a pattern ({src.file_name!r}), and "
+                                                 "Lampic does not follow those")
+                            if src.file_name != ".":
+                                todo.append(_linked_file(src.file_name, fp, root))
+    return files
 
 
 def _is_robomimic_file(f) -> bool:
@@ -439,11 +521,14 @@ def load_hdf5(
     entries: list[tuple[str, str | None, str, str]] = []
     robot_type: str | None = None
     kinds_seen: set[str] = set()
+    unreadable: dict[str, str] = {}
+    parts: set[str] = set()     # files that only hold data for another file here: not episodes of their own
     ds_findings: list[Finding] = []
 
     for fp in files:
         rel = os.path.relpath(fp, root_dir)
         try:
+            parts |= _linked_files(fp, root_dir) - {os.path.abspath(fp)}
             with h5py.File(fp, "r") as f:
                 if robot_type is None:
                     robot_type = _attr_robot_type(f)
@@ -464,29 +549,13 @@ def load_hdf5(
                     kinds_seen.add("aloha")
                     entries.append((fp, None, rel, "aloha"))
         except Exception as e:
-            # Keep a placeholder so later files keep their numbers and the
-            # error is reported under this file's own name.
-            idx = len(entries)
+            # a placeholder, so that later files keep their numbers
             entries.append((fp, None, rel, "unreadable"))
-            ds_findings.append(Finding("schema", "schema.unreadable_episode", ERROR,
-                                       f"{rel}: {e}", episode=idx))
+            unreadable[fp] = str(e)
 
-    ep_map_path = os.path.join(root_dir, ".lampic_episode_map.json")
-    ep_map: dict[str, int] = {}
-    if os.path.isfile(ep_map_path):
-        try:
-            import json as _json
-            with open(ep_map_path, encoding="utf-8") as _ef:
-                ep_map = _json.loads(_ef.read())
-        except Exception:
-            ep_map = {}
-
-    indexed_entries = []
-    for i, entry in enumerate(entries):
-        fp, grp_path, lbl, kind = entry
-        rel_key = os.path.relpath(fp, root_dir).replace(os.sep, "/")
-        ep_i = int(ep_map[rel_key]) if (grp_path is None and rel_key in ep_map) else i
-        indexed_entries.append((ep_i, entry))
+    entries = [e for e in entries if os.path.abspath(e[0]) not in parts]
+    numbers = episode_numbers(root_dir, [e[0] if e[1] is None else None for e in entries])
+    indexed_entries = sorted(zip(numbers, entries, strict=True), key=lambda x: x[0])
     if episodes is not None:
         wanted = set(episodes)
         indexed_entries = [(ep_i, e) for ep_i, e in indexed_entries if ep_i in wanted]
@@ -494,22 +563,29 @@ def load_hdf5(
         indexed_entries = indexed_entries[:max_episodes]
 
     eps: list[Episode] = []
+    assumed: list[float] = []       # the rate of each episode whose file gives none
     labels: dict[int, str] = {}
     for ep_i, (fp, grp_path, lbl, kind) in indexed_entries:
         labels[ep_i] = lbl
         if kind == "unreadable":
+            ds_findings.append(Finding("schema", "schema.unreadable_episode", ERROR, f"{lbl}: {unreadable[fp]}",
+                                       episode=ep_i))
             continue
         try:
             with h5py.File(fp, "r") as f:
                 grp = f[grp_path] if grp_path else f
-                parent_meta = f["data"] if (grp_path and "data" in f) else f
-                default_fps = 20.0 if kind == "robomimic" else 30.0
-                ep_default = _attr_fps(parent_meta, f, default=default_fps) or default_fps
-                eps.append(_load_episode_group(grp, f, fp, ep_i, fps_override=fps, default_fps=ep_default))
+                eps.append(_load_episode_group(grp, f, ep_i, fps_override=fps,
+                                               default_fps=20.0 if kind == "robomimic" else 30.0, assumed=assumed))
         except Exception as e:
             ds_findings.append(Finding("schema", "schema.unreadable_episode", ERROR,
                                        f"{lbl}: {e}", episode=ep_i))
 
+    if assumed:
+        ds_findings.append(Finding(
+            "schema", "schema.fps_unknown", WARN,
+            f"{len(assumed)} of {len(eps)} episodes don't say their frame rate: assuming {assumed[0]:g} Hz (the original "
+            f"ALOHA code records at 50). Pass --fps for correct durations, idle times and camera lag",
+            value=assumed[0]))
     ds_fps = float(np.median([e.fps for e in eps])) if eps else float(fps or 30.0)
     version = next(iter(kinds_seen)) if len(kinds_seen) == 1 else ("mixed" if kinds_seen else "hdf5")
     return Dataset(

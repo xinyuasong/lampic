@@ -90,8 +90,8 @@ def test_wp1_03_watch_folder_reports_unloadable_take_once(tmp_path):
 
 def test_wp1_04_mcap_renumber_updates_load_findings(tmp_path, monkeypatch):
     # Create two dummy .mcap files and stub load_mcap so ep.load_findings has episode=0
-    (tmp_path / "a.mcap").write_bytes(b"a")
-    (tmp_path / "b.mcap").write_bytes(b"b")
+    for name in ("a.mcap", "b.mcap"):
+        (tmp_path / name).write_bytes(b"\x89MCAP0\r\n" * 2)
 
     def fake_load_mcap(path, **_kw):
         ep = _simple_episode(0)

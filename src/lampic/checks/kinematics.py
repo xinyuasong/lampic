@@ -327,6 +327,7 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
     sn = eps[0].names["observation.state"]
     if not paired_spaces(sn, eps[0].names["action"]):
         return out
+    steps = action_is_delta(ds)     # a speed or a step is not a place, so "command minus reading" means nothing
     sc = ctx.scales.get("observation.state", [])
     corr = np.full((len(eps), D), np.nan)
     offs = np.full((len(eps), D), np.nan)
@@ -408,7 +409,7 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
                     val = float(worst)
                 out.append(Finding("sign", "sign.inverted", ERROR, msg, episode=e.index, joint=sn[j], value=val))
         # leader-follower calibration drift (skip grippers: load offsets are normal there)
-        if is_gripper(sn[j]) or j >= len(sc):
+        if is_gripper(sn[j]) or j >= len(sc) or steps:
             continue
         o = offs[:, j]
         okk = np.isfinite(o)
@@ -525,10 +526,9 @@ def check_command_lag(ds: Dataset, ctx: Context, lag_s: float = 0.15, min_frames
     if not paired_spaces(sn, eps[0].names["action"]):
         return out
     sc = ctx.scales.get("observation.state", [])
-    fps = float(ds.fps or ctx.fps or 30)
-    lmax = max(min_frames * 3, int(round(0.6 * fps)))
-    lags: dict[int, float] = {}
+    lags: dict[int, float] = {}     # episode -> seconds from a command to its motion
     for e in eps:
+        lmax = max(min_frames * 3, int(round(0.6 * e.fps)))
         ks = []
         for j in range(min(e.state.shape[1], len(sc))):
             if is_gripper(sn[j]) or RATE_LIKE.search(str(sn[j])):
@@ -540,20 +540,18 @@ def check_command_lag(ds: Dataset, ctx: Context, lag_s: float = 0.15, min_frames
             if c >= 0.8 and abs(k) < lmax:
                 ks.append(k)
         if len(ks) >= 2:
-            lags[e.index] = float(np.median(ks))
+            lags[e.index] = float(np.median(ks)) / e.fps
     if len(lags) < 5:
         return out
-    v = np.array(list(lags.values()))
-    med = float(np.median(v))
-    lim = max(min_frames, lag_s * fps)
-    for ei, k in lags.items():
-        dev = k - med
-        if abs(dev) >= lim:
-            ms = abs(dev) / fps * 1000
+    med = float(np.median(list(lags.values())))
+    rate = {e.index: e.fps for e in eps}
+    for ei, lag in lags.items():
+        dev = lag - med
+        if abs(dev) >= max(min_frames / rate[ei], lag_s) - 1e-9:
             out.append(Finding("sign", "sign.command_lag", ERROR,
-                               f"commands are {ms:.0f} ms {'late' if dev < 0 else 'early'} in this episode: the arm "
-                               f"follows its command after {k / fps * 1000:.0f} ms here vs {med / fps * 1000:.0f} ms "
+                               f"commands are {abs(dev) * 1000:.0f} ms {'late' if dev < 0 else 'early'} in this episode: the arm "
+                               f"follows its command after {lag * 1000:.0f} ms here vs {med * 1000:.0f} ms "
                                f"typical. A policy trained on it learns to act {'late' if dev < 0 else 'early'}. "
-                               f"Shift the action column by {abs(int(round(dev)))} frames, or drop the episode",
-                               episode=ei, value=float(dev / fps)))
+                               f"Shift the action column by {abs(int(round(dev * rate[ei])))} frames, or drop the episode",
+                               episode=ei, value=float(dev)))
     return out

@@ -10,10 +10,12 @@ work), and falls back to urllib.
 from __future__ import annotations
 
 import contextlib
+import errno
 import http.client
 import io
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -26,6 +28,24 @@ class HTTPStatusError(Exception):
     def __init__(self, url: str, code: int):
         super().__init__(f"HTTP {code} for {url}")
         self.code = code
+
+
+_NO_ROUTE = {errno.ECONNREFUSED, errno.ENETUNREACH, errno.ENETDOWN, errno.EHOSTUNREACH}
+_NO_ROUTE_NAMES = {"ConnectError", "NewConnectionError", "NameResolutionError", "OfflineModeIsEnabled"}
+
+
+def unreachable(e: BaseException | None) -> bool:
+    """E says that nothing answers at that address (no network, no such name, refused, offline mode), and not that a
+    connection broke or a server is busy. The HTTP clients wrap the plain error, so the whole chain is looked at."""
+    seen: set[int] = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, (ConnectionRefusedError, socket.gaierror)) or getattr(e, "errno", None) in _NO_ROUTE \
+                or type(e).__name__ in _NO_ROUTE_NAMES:
+            return True
+        reason = getattr(e, "reason", None)       # urllib's URLError
+        e = reason if isinstance(reason, BaseException) else e.__cause__ or e.__context__
+    return False
 
 
 @contextlib.contextmanager
@@ -62,7 +82,7 @@ def _open(url: str, headers: dict, timeout: float = 120):
 def download(url: str, dst: str | None = None, expect_size: int | None = None, max_stalls: int = 6) -> bytes | None:
     """GET URL into DST (a file path) or return the bytes when DST is None. A cut connection is
     resumed with a Range request; it gives up only after MAX_STALLS attempts in a row that add
-    no bytes. Raises HTTPStatusError for 4xx answers other than 429."""
+    no bytes, or after two when nothing answers at all. Raises HTTPStatusError for 4xx answers other than 429."""
     buf = None if dst else io.BytesIO()
     part = dst + ".part" if dst else None
     meta_path = part + ".meta" if part else None
@@ -150,9 +170,11 @@ def download(url: str, dst: str | None = None, expect_size: int | None = None, m
             last_err = e
         now = (os.path.getsize(part) if os.path.isfile(part) else 0) if part else buf.tell()
         stalls = 0 if (now > before or restarted) else stalls + 1
+        if stalls > 1 and not now and unreachable(last_err):
+            raise ConnectionError(f"download of {url} failed: {last_err}") from last_err
         time.sleep(min(2 ** stalls, 20) if stalls else 0.2)
     else:
-        raise ConnectionError(f"download of {url} kept failing: {last_err}")
+        raise ConnectionError(f"download of {url} kept failing: {last_err}") from last_err
     size = (os.path.getsize(part) if part else buf.tell())
     if expect_size is not None and size != expect_size:
         raise ConnectionError(f"download of {url} is {size} bytes, expected {expect_size}")
@@ -183,5 +205,36 @@ def fetch_range(url: str, start: int, n: int, tries: int = 7) -> bytes:
             raise
         except Exception as e:  # noqa: BLE001  cut connection, timeout, busy server
             last = e
+        if k and not got and unreachable(last):
+            break
         time.sleep(min(2 ** k, 30))
-    raise ConnectionError(f"reading {url} kept failing: {last}")
+    raise ConnectionError(f"reading {url} kept failing: {last}") from last
+
+
+def hub_file(repo: str, filename: str, kind: str, revision: str | None = None) -> str | None:
+    """The local path of one file of a Hugging Face repo (KIND: model or dataset). None when the repo has no such
+    file. FileNotFoundError when there is no such repo or it is closed to you, and ConnectionError when nobody could
+    look: that says nothing about the repo."""
+    from huggingface_hub import _CACHED_NO_EXIST, hf_hub_download, try_to_load_from_cache
+    from huggingface_hub.errors import (
+        EntryNotFoundError,
+        HfHubHTTPError,
+        LocalEntryNotFoundError,
+        OfflineModeIsEnabled,
+        RepositoryNotFoundError,
+    )
+
+    try:
+        return hf_hub_download(repo_id=repo, filename=filename, repo_type=kind, revision=revision)
+    except (LocalEntryNotFoundError, OfflineModeIsEnabled) as e:
+        if try_to_load_from_cache(repo, filename, revision=revision, repo_type=kind) is _CACHED_NO_EXIST:
+            return None      # an earlier run looked, and it isn't there
+        raise ConnectionError(f"Hugging Face could not be reached to read {filename} of {repo} (is this machine "
+                              f"online?)") from e
+    except EntryNotFoundError:
+        return None
+    except (RepositoryNotFoundError, HfHubHTTPError) as e:
+        code = getattr(e.response, "status_code", None)
+        if code == 429 or (code or 0) >= 500:
+            raise ConnectionError(f"Hugging Face answered {code} for {filename} of {repo}: try again later") from e
+        raise FileNotFoundError(f"cannot read {repo!r} on Hugging Face: {e}") from e

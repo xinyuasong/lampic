@@ -8,32 +8,23 @@ from __future__ import annotations
 import ast
 import json
 import os
-from typing import Any
 
 import numpy as np
 
-from ..checks import gripper as G
-from ..context import build_context
 from ..schema import Dataset
-from .check import SetupResult, _fmt
-from .pyreplay import Module, Replayer, Step, Unsupported
+from .pyreplay import Module, Replayer, Step, Unsupported, find_up, relative
+from .recording import NotTold, closes_line, how_known, read_gripper
+from .result import SetupResult
+from .result import fmt as _fmt
 
-LIBERO_ENV_REL = os.path.join("gr00t", "eval", "sim", "LIBERO", "libero_env.py")
-EMBODIMENT_REL = os.path.join("gr00t", "configs", "data", "embodiment_configs.py")
-LIBERO_MODALITY_REL = os.path.join("examples", "LIBERO", "modality.json")
+LIBERO_ENV_REL = "gr00t/eval/sim/LIBERO/libero_env.py"
+EMBODIMENT_REL = "gr00t/configs/data/embodiment_configs.py"
+LIBERO_MODALITY_REL = "examples/LIBERO/modality.json"
 
 
-def find_groot_repo(start: str, levels: int = 6) -> str | None:
+def find_groot_repo(start: str) -> str | None:
     """Return the Isaac-GR00T checkout containing START (or START itself), or None."""
-    d = os.path.abspath(start)
-    for _ in range(levels):
-        if os.path.isfile(os.path.join(d, LIBERO_ENV_REL)) or os.path.isfile(os.path.join(d, EMBODIMENT_REL)):
-            return d
-        parent = os.path.dirname(d)
-        if parent == d:
-            break
-        d = parent
-    return None
+    return find_up(start, lambda d: any(os.path.isfile(os.path.join(d, rel)) for rel in (LIBERO_ENV_REL, EMBODIMENT_REL)))
 
 
 class GR00T:
@@ -42,25 +33,28 @@ class GR00T:
         self.libero_env_path = os.path.join(self.repo, LIBERO_ENV_REL)
         if not os.path.isfile(self.libero_env_path):
             raise FileNotFoundError(f"not a GR00T checkout (missing {LIBERO_ENV_REL}): {self.repo}")
-        self.env_mod = Module.parse(self.libero_env_path)
+        self.env_mod = Module.parse(self.libero_env_path, self.repo)
 
     def rel(self, path: str) -> str:
-        try:
-            return os.path.relpath(path, self.repo)
-        except ValueError:
-            return path
+        return relative(path, self.repo)
 
-    def read_modality(self, dataset_root: str) -> tuple[dict[str, Any] | None, str]:
-        """Read meta/modality.json from dataset_root, or fall back to repo's examples/LIBERO/modality.json."""
-        ds_mod = os.path.join(dataset_root, "meta", "modality.json")
-        if os.path.isfile(ds_mod):
-            with open(ds_mod, encoding="utf-8") as f:
-                return json.load(f), ds_mod
-        repo_mod = os.path.join(self.repo, LIBERO_MODALITY_REL)
-        if os.path.isfile(repo_mod):
-            with open(repo_mod, encoding="utf-8") as f:
-                return json.load(f), self.rel(repo_mod)
-        return None, ""
+    def gripper_slice(self, dataset_root: str) -> tuple[int, int, str] | None:
+        """(first, last + 1, where it says so): the action columns of the gripper, from the dataset's
+        meta/modality.json or, without one, the checkout's examples/LIBERO/modality.json."""
+        for path, shown in ((os.path.join(dataset_root, "meta", "modality.json"), None),
+                            (os.path.join(self.repo, LIBERO_MODALITY_REL), LIBERO_MODALITY_REL)):
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    spec = json.load(f)["action"]["gripper"]
+                start = int(spec["start"])
+                return start, int(spec.get("end", start + 1)), shown or path
+            except KeyError:
+                return None
+            except (ValueError, TypeError, AttributeError) as ex:
+                raise Unsupported(f"this file: {ex}", shown or path, 1) from None
+        return None
 
     def replay_libero_deploy(self, close_val: float, open_val: float) -> tuple[float, float, list[Step]]:
         """Replay the action_vector transforms inside LiberoEnv.step() before self._env.step()."""
@@ -74,35 +68,31 @@ class GR00T:
         if step_fn is None:
             raise Unsupported("LiberoEnv.step() not found", self.rel(self.libero_env_path), 1)
 
-        # Collect statements in LiberoEnv.step() between `action_vector = np.concatenate(...)` and `self._env.step(...)`
-        body_stmts: list[ast.stmt] = []
-        started = False
-        for st in step_fn.body:
-            src_line = self.env_mod.src(st)
-            if not started:
-                if "action_vector" in src_line and "concatenate" in src_line:
-                    started = True
+        # what step() does between `action_vector = np.concatenate(...)` and `self._env.step(...)`
+        first = sent = None
+        for i, st in enumerate(step_fn.body):
+            line = ast.unparse(st)
+            if first is None:
+                if "action_vector" in line and "concatenate" in line:
+                    first = i + 1
                 continue
-            if "self._env.step" in src_line:
+            sent = next((c for c in ast.walk(st) if isinstance(c, ast.Call) and c.args
+                         and ast.unparse(c.func) == "self._env.step"), None)
+            if sent is not None:
+                body = step_fn.body[first:i]
                 break
-            body_stmts.append(st)
-
-        if not started:
+        if first is None:
             raise Unsupported("action_vector assembly in LiberoEnv.step()", self.rel(self.libero_env_path), step_fn.lineno)
+        if sent is None:
+            raise Unsupported("LiberoEnv.step(): no self._env.step(...)", self.rel(self.libero_env_path), step_fn.lineno)
 
-        rep = Replayer([self.env_mod])
-        out_vals = []
-        steps: list[Step] = []
+        out, rep = [], Replayer([self.env_mod])
         for v in (close_val, open_val):
             rep.steps = []
-            vec = np.zeros(7, dtype=np.float64)
-            vec[-1] = v
-            env = {"action_vector": vec}
-            rep.block(self.env_mod, body_stmts, env)
-            out_vec = np.asarray(env["action_vector"], dtype=np.float64)
-            out_vals.append(float(out_vec[-1]))
-            steps = list(rep.steps)
-        return out_vals[0], out_vals[1], steps
+            env = {"action_vector": np.array([0.0] * 6 + [v])}
+            rep.block(self.env_mod, body, env)
+            out.append(float(np.ravel(rep.value(self.env_mod, sent.args[0], env))[-1]))
+        return out[0], out[1], rep.steps
 
 
 def check_groot(
@@ -115,90 +105,56 @@ def check_groot(
     """Check GR00T LIBERO deploy-side gripper handling + modality.json slice."""
     r = SetupResult("unknown")
     try:
-        gr = GR00T(repo)
-    except FileNotFoundError as ex:
-        msg = ex.args[0] if ex.args else str(ex)
-        r.lines.append(msg)
-        r.lines.append(f"verdict    CANNOT TELL: {msg}")
-        return r
+        return _check(ds, r, GR00T(repo), explicit_gripper, closes_at, ask)
+    except (FileNotFoundError, NotTold, Unsupported) as ex:
+        return r.cannot_tell(ex)
 
-    modality, mod_src = gr.read_modality(ds.root)
-    g_idx: int | None = None
-    if modality and isinstance(modality.get("action"), dict) and isinstance(modality["action"].get("gripper"), dict):
-        g_spec = modality["action"]["gripper"]
-        start = int(g_spec.get("start", 6))
-        end = int(g_spec.get("end", start + 1))
-        g_idx = start
-        r.lines.append(f"setup      GR00T LIBERO ({gr.rel(gr.libero_env_path)}), modality action.gripper=[{start}:{end}] ({mod_src})")
-    else:
-        r.lines.append(f"setup      GR00T LIBERO ({gr.rel(gr.libero_env_path)}), no modality.json found")
 
-    eps = [e for e in ds.episodes if e.action is not None and e.length > 20]
-    if not eps:
-        r.lines.append("verdict    CANNOT TELL: no episodes with actions.")
-        return r
-
-    act_dim = eps[0].action.shape[1]
-    if g_idx is None or g_idx >= act_dim:
-        g_idx = act_dim - 1
-
-    info = G.infer(ds, build_context(ds), explicit_gripper)
-    g = next((v for v in info.values() if v.get("action_joint") == g_idx), None) or (next(iter(info.values())) if info else None)
-    measured = g is not None and bool(g.get("closing"))
-    if g is not None:
-        lo, hi, name = g["lo"], g["hi"], g["action_name"]
-    else:
-        a = np.concatenate([e.action[:, g_idx] for e in eps])
-        lo, hi = float(np.nanmin(a)), float(np.nanmax(a))
-        name = (eps[0].names.get("action") or [f"action[{g_idx}]"] * act_dim)[g_idx]
-
-    if not measured and closes_at is None and ask is not None and hi > lo:
-        closes_at = ask(name, lo, hi)
-    if not measured and closes_at is None:
-        why = "no gripper joint found" if g is None else f"not enough clear grasps ({g['up']} vs {g['down']} votes)"
-        r.lines.append(f"recording  cannot tell which way this recording closes the gripper: {why}.")
-        r.lines.append(f"verdict    CANNOT TELL: {why}. Pass --closes-at VALUE.")
-        return r
-
-    mid = (lo + hi) / 2.0
-    closing = (1 if closes_at >= mid else -1) if closes_at is not None else int(g["closing"])
-    close_val = hi if closing > 0 else lo
-    open_val = lo if closing > 0 else hi
-    r.lines.append(f"recording  gripper '{name}' (dim {g_idx}) closes at {_fmt(close_val)} and opens at {_fmt(open_val)}")
+def _check(ds: Dataset, r: SetupResult, gr: GR00T, explicit: list[str] | None, closes_at: float | None,
+           ask) -> SetupResult:
+    where = gr.rel(gr.libero_env_path)
+    found = gr.gripper_slice(ds.root)
+    r.lines.append(f"setup      GR00T LIBERO ({where}), " + (
+        f"modality action.gripper=[{found[0]}:{found[1]}] ({found[2]})" if found else "no gripper in a modality.json"))
+    example = found is None or found[2] == LIBERO_MODALITY_REL     # the dataset itself doesn't name its gripper
+    g = read_gripper(ds, r, lambda width: found[0] if found and found[0] < width else width - 1, explicit,
+                     others=(lambda by: by[min(by)] if by else None) if example else None)
+    if example and found and g.column != found[0]:
+        r.warnings.append(f"the dataset has no meta/modality.json, and the checkout's example reads the gripper from action "
+                          f"[{found[0]}:{found[1]}]. This recording has it in column {g.column}, so its modality.json needs "
+                          f"[{g.column}:{g.column + 1}]")
+    closes_at = g.settle(closes_at, ask)
+    if not g.closing:
+        r.lines.append(f"recording  cannot tell which way this recording closes the gripper: {g.why}.")
+        raise NotTold(f"{g.why}. Pass --closes-at VALUE")
+    r.lines.append(closes_line(g, how_known(g, closes_at)))
     r.lines.append("train      not checked (GR00T training transforms require torch)")
 
-    # Replay deploy wrapper on recording's close/open values
-    try:
-        dc, do, steps = gr.replay_libero_deploy(close_val, open_val)
-    except Unsupported as ex:
-        r.lines.append(f"deploy     could not replay {gr.rel(gr.libero_env_path)}: {ex}")
-        r.lines.append(f"verdict    CANNOT TELL: {ex}")
-        return r
-
-    step_str = "; ".join(f"line {s.line}: {s.text}" for s in steps) or "(pass-through)"
-    r.lines.append(f"deploy     {gr.rel(gr.libero_env_path)}: {step_str}")
-    r.lines.append(f"           -> LIBERO env.step receives {_fmt(dc)} for close, {_fmt(do)} for open (expects +1 close, -1 open)")
-
+    dc, do, steps = gr.replay_libero_deploy(g.close, g.open)
+    r.lines.append(f"deploy     {where}: " + ("; ".join(dict.fromkeys(f"line {s.line}: {s.text}" for s in steps)) or "(pass-through)"))
+    r.lines.append(f"           -> LIBERO env.step receives {_fmt(dc)} for close, {_fmt(do)} for open "
+                   f"(expects +1 close, -1 open)")
     r.data.update({
         "stack": "groot",
         "train_checked": False,
-        "close_val": close_val,
-        "open_val": open_val,
+        "close_val": g.close,
+        "open_val": g.open,
         "deploy_close": dc,
         "deploy_open": do,
     })
+    if dc > 0 > do:
+        return r.end("ok", "OK (deploy side): LIBERO receives the gripper the right way round (train side not checked).")
+    flips = [s for s in steps if "invert_gripper_action" in s.text]
+    loc = f"{where}:{flips[-1].line}" if flips else where
+    r.fixes.append(f"check {loc} (deploy sends {_fmt(dc)} for close and {_fmt(do)} for open)")
+    return r.end("mismatch", libero_fault(dc, do, f"at deploy ({loc})") + " (train side not checked).")
 
-    if dc < do:
-        r.status = "mismatch"
-        inv_steps = [s for s in steps if "invert_gripper_action" in s.text]
-        loc = f"{gr.rel(gr.libero_env_path)}:{inv_steps[-1].line}" if inv_steps else gr.rel(gr.libero_env_path)
-        r.fixes.append(f"check {loc} (deploy sends {_fmt(dc)} for close and {_fmt(do)} for open)")
-        r.lines.append(
-            f"verdict    GRIPPER FLIPPED at deploy ({loc}): LIBERO receives {_fmt(dc)} for close and {_fmt(do)} "
-            f"for open, backwards for LIBERO (-1 open, +1 close) (train side not checked)."
-        )
-        return r
 
-    r.status = "ok"
-    r.lines.append("verdict    OK (deploy side): LIBERO receives the gripper the right way round (train side not checked).")
-    return r
+def libero_fault(close: float, open_: float, where: str) -> str:
+    """What is wrong when LIBERO gets CLOSE and OPEN: it opens below 0, closes above 0 and does nothing at 0."""
+    got = f"LIBERO receives {_fmt(close)} for close and {_fmt(open_)} for open"
+    if abs(close - open_) < 0.05:
+        return f"GRIPPER LOST {where}: {got}, so it can't tell them apart"
+    if close < 0 < open_:
+        return f"GRIPPER FLIPPED {where}: {got}, backwards for LIBERO (-1 open, +1 close)"
+    return f"GRIPPER WRONG {where}: {got}, but it opens below 0 and closes above 0"
