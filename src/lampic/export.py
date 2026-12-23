@@ -176,6 +176,11 @@ class _PixelStats:
         self.hist = np.zeros((3, 256), dtype=np.int64)
         self.pictures = 0
 
+    def __iadd__(self, other: _PixelStats) -> _PixelStats:
+        self.hist += other.hist
+        self.pictures += other.pictures
+        return self
+
     def add(self, rgb: np.ndarray) -> None:
         small = rgb[::4, ::4]
         for ch in range(3):
@@ -208,7 +213,8 @@ class _VideoPacker:
         self.tick = Fraction(1, int(fps)) if self.whole_fps else Fraction(1, 90000)
         self.chunk_size = chunk_size
         self.max_frames_per_file = max_frames_per_file
-        self.stats = _PixelStats()
+        self.stats = _PixelStats()              # of all episodes
+        self.episode_stats = _PixelStats()      # of the last one
 
         self.chunk_index = 0
         self.file_index = 0
@@ -248,11 +254,12 @@ class _VideoPacker:
                 self.file_index = 0
         start = self.frame_offset if self.container is not None else 0
         written = 0
+        self.episode_stats = _PixelStats()
         for fr in frames:
             if self.container is None:
                 self._open_new(fr.shape[1], fr.shape[0])
             if written % max(1, n // 50) == 0:
-                self.stats.add(fr)
+                self.episode_stats.add(fr)
             if fr.shape[:2] != (self.height, self.width):
                 fr = cv2.resize(fr, (self.width, self.height), interpolation=cv2.INTER_AREA)
             vf = av.VideoFrame.from_ndarray(np.ascontiguousarray(fr), format="rgb24")
@@ -263,6 +270,7 @@ class _VideoPacker:
             written += 1
         if not written:
             raise ValueError(f"no decodable frames for camera {self.video_key}")
+        self.stats += self.episode_stats
         self.frame_offset = start + written
         return {
             "chunk_index": self.chunk_index,
@@ -312,20 +320,17 @@ def _signal_column(mat: np.ndarray) -> pa.Array:
     return pa.ListArray.from_arrays(pa.array(offsets), pa.array(x.reshape(-1)))
 
 
-def _compute_stats(episodes: list[Episode], signal_keys: list[str]) -> dict[str, dict[str, Any]]:
-    stats: dict[str, dict[str, Any]] = {}
-    for feat in signal_keys:
-        arr = np.concatenate([ep.signals[feat] for ep in episodes], axis=0).astype(np.float64)
-        out: dict[str, list[float]] = {k: [] for k in ("min", "max", "mean", "std", *_QUANTILES)}
-        for col in arr.T:
-            fin = col[np.isfinite(col)]
-            if not fin.size:
-                fin = np.zeros(1)
-            for k, v in (("min", fin.min()), ("max", fin.max()), ("mean", fin.mean()), ("std", fin.std()),
-                         *zip(_QUANTILES, np.quantile(fin, list(_QUANTILES.values())), strict=True)):
-                out[k].append(float(v))
-        stats[feat] = {**out, "count": [len(arr)]}
-    return stats
+def _stats(rows: np.ndarray) -> dict[str, list]:
+    """Statistics of every column of ROWS in LeRobot's layout, without the values that aren't numbers."""
+    out: dict[str, list] = {k: [] for k in ("min", "max", "mean", "std", *_QUANTILES)}
+    for col in rows.astype(np.float64).T:
+        fin = col[np.isfinite(col)]
+        if not fin.size:
+            fin = np.zeros(1)
+        for k, v in (("min", fin.min()), ("max", fin.max()), ("mean", fin.mean()), ("std", fin.std()),
+                     *zip(_QUANTILES, np.quantile(fin, list(_QUANTILES.values())), strict=True)):
+            out[k].append(float(v))
+    return {**out, "count": [len(rows)]}
 
 
 def _write_json(path: str, doc: dict) -> None:
@@ -522,6 +527,7 @@ def _write_v3(ds: Dataset, kept: list[Episode], out_dir: str, *, source: str, ch
     video_fixes: list[dict[str, Any]] = []
     ep_rows: list[dict[str, Any]] = []
     tables: list[pa.Table] = []
+    counters: list[dict[str, np.ndarray]] = []        # LeRobot's own columns, per episode
     file_no = global_idx = 0
 
     def flush() -> None:
@@ -538,13 +544,16 @@ def _write_v3(ds: Dataset, kept: list[Episode], out_dir: str, *, source: str, ch
             if tables and sum(map(len, tables)) + n > max_rows_per_file:
                 flush()
             frame = np.arange(n, dtype=np.int64)
+            counters.append({
+                "timestamp": (frame / fps).astype(np.float32),
+                "frame_index": frame,
+                "episode_index": np.full(n, new_idx, dtype=np.int64),
+                "index": global_idx + frame,
+                "task_index": np.asarray(task_rows[new_idx]),
+            })
             tables.append(pa.table({
                 **{feat: _signal_column(ep.signals[feat]) for feat in signals},
-                "timestamp": pa.array((frame / fps).astype(np.float32)),
-                "frame_index": pa.array(frame),
-                "episode_index": pa.array(np.full(n, new_idx, dtype=np.int64)),
-                "index": pa.array(global_idx + frame),
-                "task_index": pa.array(task_rows[new_idx]),
+                **{k: pa.array(v) for k, v in counters[-1].items()},
             }))
             row = {
                 "episode_index": new_idx, "tasks": ep.tasks or ["default"], "length": n,
@@ -552,6 +561,8 @@ def _write_v3(ds: Dataset, kept: list[Episode], out_dir: str, *, source: str, ch
                 "dataset_from_index": global_idx, "dataset_to_index": global_idx + n,
             }
             global_idx += n
+            stats = {**{feat: _stats(ep.signals[feat]) for feat in signals},
+                     **{k: _stats(v[:, None]) for k, v in counters[-1].items()}}
             for vk in cams:
                 ref = refs[new_idx][vk]
                 row_t, count = _row_times(ref, ep, ep.fps or fps)
@@ -560,6 +571,11 @@ def _write_v3(ds: Dataset, kept: list[Episode], out_dir: str, *, source: str, ch
                 with contextlib.closing(_pictures(ref, ep.fps or fps)) as pictures:
                     where = packers[vk].append_episode(_one_per_row(pictures, row_t), n)
                 row.update({f"videos/{vk}/{k}": v for k, v in where.items()})
+                stats[vk] = packers[vk].episode_stats.doc()
+            # LeRobot's tools look an episode up by the metadata file it is in, and add up the statistics of
+            # the episodes they keep. Without these columns they stop, or write a dataset without statistics.
+            row.update({f"stats/{feat}/{k}": v for feat, st in stats.items() for k, v in st.items()})
+            row.update({"meta/episodes/chunk_index": 0, "meta/episodes/file_index": 0})
             ep_rows.append(row)
         flush()
     finally:
@@ -568,8 +584,11 @@ def _write_v3(ds: Dataset, kept: list[Episode], out_dir: str, *, source: str, ch
 
     pq.write_table(pa.Table.from_pylist(ep_rows), os.path.join(out_dir, "meta", "episodes", "chunk-000", "file-000.parquet"))
     pq.write_table(_tasks_table(tasks), os.path.join(out_dir, "meta", "tasks.parquet"))
-    _write_json(os.path.join(out_dir, "meta", "stats.json"),
-                {**_compute_stats(kept, signals), **{vk: packers[vk].stats.doc() for vk in cams}})
+    _write_json(os.path.join(out_dir, "meta", "stats.json"), {
+        **{feat: _stats(np.concatenate([ep.signals[feat] for ep in kept])) for feat in signals},
+        **{k: _stats(np.concatenate([c[k] for c in counters])[:, None]) for k in counters[0]},
+        **{vk: packers[vk].stats.doc() for vk in cams},
+    })
     _write_json(os.path.join(out_dir, "meta", "info.json"), {
         "codebase_version": "v3.0",
         "robot_type": ds.robot_type or "unknown",
