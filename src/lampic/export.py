@@ -85,11 +85,11 @@ def _mp4_window(ref: VideoRef, fps: float) -> tuple[float, float]:
 
 def _mp4_times(ref: VideoRef, fps: float) -> list[float]:
     """When each picture of this episode is shown (seconds on the episode clock), without decoding any."""
-    import av
+    from .loaders.webdataset_loader import open_video
 
     start, end = _mp4_window(ref, fps)
     out = []
-    with av.open(ref.path) as c:
+    with open_video(ref.path) as c:
         s = c.streams.video[0]
         tb = float(s.time_base)
         c.seek(max(0, int((ref.from_ts - 1.0) / tb)), stream=s, backward=True, any_frame=False)
@@ -112,10 +112,10 @@ def _pictures(ref: VideoRef, fps: float) -> Iterator[tuple[float, np.ndarray]]:
     from . import video_decode as vd
 
     if ref.kind == "mp4":
-        import av
+        from .loaders.webdataset_loader import open_video
 
         start, end = _mp4_window(ref, fps)
-        with av.open(ref.path) as c:
+        with open_video(ref.path) as c:
             s = c.streams.video[0]
             s.codec_context.thread_type = "AUTO"
             tb = float(s.time_base)

@@ -359,6 +359,8 @@ model trains on it, and the finding gives the formula.
 - Once a day Lampic asks pypi.org for its latest version number (1 s timeout, in the background) and
   says so when a newer one is out. Nothing about your data is sent. It is off in CI, when output is
   piped, with `--quiet`, and with `LAMPIC_NO_UPDATE_CHECK=1`.
+- A name such as `team/run7` that is no folder here is looked up on Hugging Face. Set `HF_HUB_OFFLINE=1` on a computer
+  where even a mistyped folder name should stay private.
 
 ## Tests
 

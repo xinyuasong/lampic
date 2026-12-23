@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from .._paths import on_another_computer, stays_below
 from ..net import hub_file
 from ..setupcheck.lerobot import (
     LeRobotPolicy,
@@ -54,6 +55,7 @@ class TaskText:
     source: str = "not provided"
     prompts: list[str] | None = None            # None: the run file doesn't say
     training: list[str] | None = None           # None: could not be read
+    why: str = ""
 
 
 @dataclass
@@ -156,7 +158,7 @@ def _processors(policy: str, revision: str | None) -> tuple[list[dict[str, Any]]
                 config.pop("device", None)              # where it ran, not what it did
             steps.append({"stage": stage, "name": kind, "config": config})
             state = st.get("state_file")
-            if isinstance(state, str) and state.endswith(".safetensors") and "normalizer" in state:
+            if isinstance(state, str) and state.endswith(".safetensors") and "normalizer" in state and stays_below(state):
                 files.setdefault(stage, []).append(state)
     return steps if sources else None, ", ".join(sources) or f"{_UNREAD} (no processor JSON)", files
 
@@ -232,13 +234,12 @@ def _tasks(run: RunFile, policy: LeRobotPolicy, dataset: str | None) -> TaskText
         out = TaskText(f"eval_dataset ({run.get('eval_dataset')})", load_tasks(where))
     else:
         return TaskText()
-    trained_on = policy.train_dataset_id
     try:
-        if trained_on or dataset:
-            out.training = load_tasks(trained_on or dataset,
-                                      revision=policy.train_dataset_revision if trained_on else run.get("revision"))
-    except (OSError, ValueError, KeyError, RuntimeError):
-        out.training = None
+        trained_on, revision = policy.training_set(dataset, run.get("revision"))
+        if trained_on:
+            out.training = load_tasks(trained_on, revision=revision)
+    except (OSError, ValueError, KeyError, RuntimeError) as ex:
+        out.training, out.why = None, ": " + (str(ex).splitlines() or [type(ex).__name__])[0]
     return out
 
 
@@ -300,7 +301,9 @@ def resolve(run: RunFile) -> LeRobotRun:
     name, revision = run.path_of("policy"), run.get("policy_revision")
     policy = _open_policy(name, revision)
     sha, weights = _checkpoint(name, revision)
-    dataset = run.path_of("dataset") or (run.here(policy.train_dataset_id) if policy.train_dataset_id else None)
+    dataset = run.path_of("dataset")
+    if not dataset and policy.train_dataset_id and not on_another_computer(policy.train_dataset_id):
+        dataset = run.here(policy.train_dataset_id)
     keys: list[str] = []
     if run.get("dataset"):
         info = _load_info_json(dataset, revision=run.get("revision"))
@@ -395,7 +398,7 @@ def _task_row(g: LeRobotRun, b: LeRobotRun) -> Row:
 
         def one(p: str) -> str:
             if known is None:
-                return f"{p!r} (training tasks not read)"
+                return f"{p!r} (training tasks not read{r.task.why})"
             if _norm_task(p) in known:
                 return f"{p!r} (matches training task {known[_norm_task(p)]!r})"
             near = f", closest training task: {closest_task(p, r.task.training)[0]!r}" if known else ""

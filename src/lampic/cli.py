@@ -167,6 +167,9 @@ def _plain_hf_error(e: Exception, source: str) -> Exception:
     if not os.path.exists(source) and (unreachable(e) or isinstance(e, LocalEntryNotFoundError)):
         if "://" in source and not source.startswith("hf://"):
             return FileNotFoundError(f"{source} could not be reached: {e}")
+        if os.environ.get("HF_HUB_OFFLINE", "").upper() in ("1", "ON", "YES", "TRUE"):
+            return FileNotFoundError(f"no folder {source} here (HF_HUB_OFFLINE is set, so it was not looked up on "
+                                     f"Hugging Face)")
         return FileNotFoundError(f"no folder {source} here, and Hugging Face could not be reached to look for a "
                                  f"dataset with that name (is this machine online?)")
     return e

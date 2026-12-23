@@ -396,9 +396,9 @@ def _video_sizes(eps: list[Episode], features: dict) -> list[Finding]:
             else:
                 h, w = shape[0], shape[1]
             try:
-                import av
+                from .webdataset_loader import open_video
 
-                with av.open(v.path) as c:
+                with open_video(v.path) as c:
                     cc = c.streams.video[0].codec_context
                     fh, fw = int(cc.height), int(cc.width)
             except Exception:

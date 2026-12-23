@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .._paths import on_another_computer
 from ..net import hub_file
 from .check import SetupResult
 
@@ -29,8 +30,20 @@ class LeRobotPolicy:
     input_features: dict[str, dict]
     output_features: dict[str, dict]
     embedded_rename_map: dict[str, str] = field(default_factory=dict)
-    train_dataset_id: str | None = None
+    train_dataset_id: str | None = None         # as the checkpoint says it: open it through training_set() only
     train_dataset_revision: str | None = None
+
+    def training_set(self, typed: str | None, revision: str | None) -> tuple[str | None, str | None]:
+        """What to read the training data from, and its revision: TYPED, the dataset the user gave, when the checkpoint
+        names none. A checkpoint can come from anybody, so a name on another computer is only opened if the user gave
+        it too. ValueError otherwise, never TYPED: that would compare the user's dataset with itself."""
+        name = self.train_dataset_id
+        if not name:
+            return typed, revision
+        if on_another_computer(name) and name != typed:
+            raise ValueError(f"the checkpoint says it was trained on {name!r}, which is on another computer, so it was "
+                             f"not opened")
+        return name, self.train_dataset_revision
 
 
 def _is_local(path: str) -> bool:
@@ -395,10 +408,10 @@ def check_lerobot(
 
     # 2. Task text check
     train_ds_for_tasks = policy.train_dataset_id or dataset
-    train_rev = policy.train_dataset_revision if policy.train_dataset_id else revision
     if eval_prompt is not None or eval_dataset is not None:
         try:
-            train_tasks = load_tasks(train_ds_for_tasks, revision=train_rev)
+            name, train_rev = policy.training_set(dataset, revision)
+            train_tasks = load_tasks(name, revision=train_rev)
         except (FileNotFoundError, OSError, ValueError, KeyError, RuntimeError) as ex:
             r.lines.append(f"tasks      could not read training tasks from {train_ds_for_tasks!r}: {ex}")
             unknowns.append(f"could not read training tasks from {train_ds_for_tasks!r}")
@@ -503,10 +516,8 @@ def check_lerobot(
             r.lines.append('cameras    not checked: needs the video extra (pip install "lampic[video]"), '
                            'or --no-video was passed')
         else:
-            train_ds_cam = policy.train_dataset_id or dataset
-            train_cam_rev = policy.train_dataset_revision if policy.train_dataset_id else revision
-
             try:
+                train_ds_cam, train_cam_rev = policy.training_set(dataset, revision)
                 total_eps = int(ds_info.get("total_episodes") or n_episodes)
                 if train_ds_cam == dataset:
                     n_use = min(max(n_episodes, 2), total_eps)
