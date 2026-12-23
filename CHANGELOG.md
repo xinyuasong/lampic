@@ -20,6 +20,9 @@
 - MCAP: a take whose commands are missing for more than half of its length fails. Commands or joint readings that stop
   while the robot moves on are named, and when one arm stops reporting, what the other arm did is kept. Two arms
   called `arm_l` and `arm_r` get their own joint names.
+- A few black pictures at the start or end of an episode, less than a second, are a warning that says how much to cut.
+  They used to fail the episode, and `watch` called the take bad while the camera was still waking up.
+- A joint stream faster than 50 Hz that is a few hundredths of a second late now and then gets a warning. It used to fail.
 - RLDS: episodes that a shard lacks are named, by the counts in `dataset_info.json`.
 - Zarr: a store that leaves out its all-zero chunks, as zarr 3 does, is no longer called incomplete.
 - A cut-off `.mkv` or `.webm` video is an error, like a cut-off `.mp4`.

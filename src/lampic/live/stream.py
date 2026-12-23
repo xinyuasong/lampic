@@ -40,6 +40,7 @@ class _CamState:
     frozen_emitted: bool = False
     black_count: int = 0
     black_emitted: bool = False
+    awake: bool = False          # it has shown a picture in this take
     fps_drops: int = 0
     fps_drop_emitted: bool = False
 
@@ -381,7 +382,8 @@ class StreamingMonitor:
         luma = float(small.mean())
         if lstd < self.th.uniform_std:
             cs.black_count += 1
-            if cs.black_count >= 2 and not cs.black_emitted:
+            # a camera may need a moment at the start of a take
+            if cs.black_count >= (2 if cs.awake else max(2, self.fps)) and not cs.black_emitted:
                 cs.black_emitted = True
                 kind = "black" if luma < self.th.black_luma else "blank"
                 out.append(Finding(
@@ -390,7 +392,7 @@ class StreamingMonitor:
                     episode=self.episode_index, frames=(idx, idx), camera=cam_key, value=luma,
                 ))
         else:
-            cs.black_count = 0
+            cs.black_count, cs.awake = 0, True
 
         if cs.last_gray is not None:
             diff = float(np.abs(small.astype(np.float32) - cs.last_gray.astype(np.float32)).mean())

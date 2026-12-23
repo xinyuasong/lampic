@@ -90,7 +90,9 @@ def check_schema(ds: Dataset, ctx: Context) -> list[Finding]:
             if len(gaps):
                 lost = int(np.sum(np.round(step[gaps] / period) - rows[gaps]))
                 first = int(known[gaps[0]])
-                out.append(Finding("schema", "schema.timestamp_gap", WARN if lost < 5 else ERROR,
+                # a fast stream that is late by a few hundredths of a second here and there still shows every move
+                small = period < 1 / 50 and float((step - (rows - 1) * period).max()) < 0.1 and lost < 0.05 * n
+                out.append(Finding("schema", "schema.timestamp_gap", WARN if lost < 5 or small else ERROR,
                                    f"{len(gaps)} gaps in the joint stream (~{lost} samples missing; largest {step.max() * 1000:.0f} ms)",
                                    episode=ep.index, frames=(first, first + int(rows[gaps[0]])), value=float(lost)))
             if ds.fmt == "lerobot":
