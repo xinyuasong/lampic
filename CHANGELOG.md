@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.4
+
+- `export`: LeRobot's own tools now work on an exported dataset. `lerobot-edit-dataset` stopped with
+  `KeyError: 'meta/episodes/chunk_index'` when it deleted, split or merged episodes, and recording could not continue
+  in one. Every episode now also has its own statistics, which these tools add up for the new dataset. Export again to
+  get a dataset they can edit. Older exports still open and read as before.
+- `watch` on Windows: a recorder that replaces `meta/info.json` or `meta/episodes.jsonl` could be refused, because
+  `watch` opened those files several times a second. It now opens them once after each change. LeRobot writes these
+  files in place, so its recordings were not affected.
+
 ## 0.7.3
 
 A review of all of Lampic's code, with over 400 new tests. Please update if you run Lampic on datasets or training

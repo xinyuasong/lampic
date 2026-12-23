@@ -459,24 +459,73 @@ def _mcap_takes(root: str, **options: Any) -> list[_Take]:
             for p in sorted(glob.glob(os.path.join(root, "**", "*.mcap"), recursive=True))]
 
 
-def _listed_episodes(root: str) -> set[int]:
-    """The episodes in meta/episodes.jsonl. LeRobot 2.x adds a take there last, after its videos are encoded."""
+class _MetaFolder:
+    """What a LeRobot dataset that is still being recorded says about itself, in meta/.
+
+    Windows refuses to replace a file that anyone has open, so a look at the wrong moment could stop a recorder
+    that writes a new copy and swaps it in. A file is opened only after it has changed and then stayed as it is for
+    SETTLE_S. Whether it changed is read from the folder's listing, which opens nothing.
+    """
+
+    def __init__(self, root: str, settle_s: float) -> None:
+        self.folder = os.path.join(root, "meta")
+        self.settle_s = settle_s
+        self._seen: dict[str, tuple[tuple[int, int], float]] = {}     # file -> its time and size, and since when
+        self._read: dict[str, tuple[tuple[int, int], Any]] = {}       # file -> the same of what was read, and that
+
+    def info(self) -> dict:
+        """meta/info.json, or {} while there is none to read."""
+        found = self._load("info.json", json.loads, {})
+        return found if isinstance(found, dict) else {}
+
+    def listed(self) -> set[int]:
+        """The episodes in meta/episodes.jsonl. LeRobot 2.x adds a take there last, after its videos are encoded."""
+        return self._load("episodes.jsonl", _episode_numbers, set())
+
+    def _load(self, name: str, parse: Callable[[str], Any], nothing: Any) -> Any:
+        stamp, value = self._read.get(name, (None, nothing))
+        now = self._stamp(name)
+        if now is None or now == stamp:
+            return value
+        before, since = self._seen.get(name, (None, 0.0))
+        if now != before:
+            since = time.monotonic()
+            self._seen[name] = (now, since)
+        if time.monotonic() - since < self.settle_s:
+            return value
+        try:
+            with open(os.path.join(self.folder, name), encoding="utf-8") as f:
+                value = parse(f.read())
+        except OSError:                               # look again at the next poll
+            return value
+        except ValueError:                            # half written: it will change once more
+            pass
+        self._read[name] = (now, value)
+        return value
+
+    def _stamp(self, name: str) -> tuple[int, int] | None:
+        try:
+            with os.scandir(self.folder) as entries:
+                for e in entries:
+                    if e.name == name:
+                        st = e.stat()
+                        return st.st_mtime_ns, st.st_size
+        except OSError:
+            pass
+        return None
+
+
+def _episode_numbers(text: str) -> set[int]:
     out = set()
-    try:
-        with open(os.path.join(root, "meta", "episodes.jsonl"), encoding="utf-8") as f:
-            for line in f:
-                with contextlib.suppress(ValueError, KeyError, TypeError):      # the last line may be half written
-                    out.add(int(json.loads(line)["episode_index"]))
-    except OSError:
-        pass
+    for line in text.splitlines():
+        with contextlib.suppress(ValueError, KeyError, TypeError):      # the last line may be half written
+            out.add(int(json.loads(line)["episode_index"]))
     return out
 
 
-def _lerobot_takes(root: str) -> list[_Take]:
-    try:
-        with open(os.path.join(root, "meta", "info.json"), encoding="utf-8") as f:
-            info = json.load(f)
-    except (OSError, ValueError):           # being rewritten: look again at the next poll
+def _lerobot_takes(root: str, meta: _MetaFolder) -> list[_Take]:
+    info = meta.info()
+    if not info:
         return []
 
     def take(i: int, files: list[str], finished: bool) -> _Take:
@@ -487,7 +536,7 @@ def _lerobot_takes(root: str) -> list[_Take]:
     parquet = {int(m[1]): p for p in glob.glob(os.path.join(root, "data", "chunk-*", "episode_*.parquet"))
                if (m := _EP_PARQUET_RE.search(p))}
     if parquet:
-        listed = _listed_episodes(root)
+        listed = meta.listed()
         cameras = sum(isinstance(v, dict) and v.get("dtype") == "video" for v in (info.get("features") or {}).values())
         videos: dict[int, list[str]] = {}
         for p in glob.glob(os.path.join(root, "videos", "*", "*", "episode_*.mp4")):
@@ -535,14 +584,6 @@ _V3_FOLDER_NOTE = (
 )
 
 
-def _lerobot_version(root: str) -> str:
-    try:
-        with open(os.path.join(root, "meta", "info.json"), encoding="utf-8") as f:
-            return str(json.load(f).get("codebase_version", ""))
-    except Exception:
-        return ""
-
-
 def watch_folder(
     root: str,
     supervisor: LiveSupervisor,
@@ -560,6 +601,7 @@ def watch_folder(
     """Poll a directory for new LeRobot episodes or .mcap files and audit each live."""
     seen: set[int | str] = set()
     patience = _Patience(settle_s)
+    meta: _MetaFolder | None = None                   # set once the folder holds a LeRobot dataset
     v3_noted = False
     n_mcap = 0
 
@@ -588,11 +630,15 @@ def watch_folder(
         while not full():
             ending = stop_event is not None and stop_event.is_set()    # the recorder is done: one last look
             takes: list[_Take] = []
-            if os.path.isdir(root) and is_lerobot(root):
-                if not v3_noted and _lerobot_version(root).startswith("v3"):
+            if meta is None and is_lerobot(root):
+                meta = _MetaFolder(root, settle_s)
+            if meta is not None:
+                if ending:
+                    meta.settle_s = 0.0               # nobody writes any more
+                if not v3_noted and str(meta.info().get("codebase_version", "")).startswith("v3"):
                     v3_noted = True
                     print(_V3_FOLDER_NOTE, file=sys.stderr)
-                takes = _lerobot_takes(root)
+                takes = _lerobot_takes(root, meta)
             elif os.path.isdir(root):
                 takes = _mcap_takes(root, state_topic=state_topic, action_topic=action_topic, time_source=time_source)
             waiting = []
