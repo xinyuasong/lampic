@@ -42,6 +42,22 @@ def stays_below(rel: str) -> bool:
         and not ntpath.splitdrive(rel)[0] and ".." not in re.split(r"[\\/]", rel)
 
 
+def on_another_computer(name: str) -> bool:
+    """NAME, written by a stranger, is a place outside this computer: a web address, or what Windows reads as a network
+    share (`\\\\host\\share`, with either slash or one of each) or a device path (`\\??\\UNC\\host\\share`). Even asking
+    whether a file on a share is there makes Windows contact that host."""
+    return "://" in name or re.match(r"[\\/]([\\/]|\?\?)", name) is not None
+
+
+def repo_name(name: str) -> str:
+    """NAME, a file in somebody's online repo, when it stays inside the folder it gets downloaded to. The newest
+    huggingface_hub refuses the others as well, and older ones don't."""
+    parts = re.split(r"[\\/]", name)
+    if not parts[0] or ".." in parts or "\0" in name or any(ntpath.splitdrive(p)[0] for p in parts):
+        raise ValueError(f"refusing a remote file with an unsafe name: {name!r}")
+    return name
+
+
 def fill(template: str, **parts) -> str:
     """A path from info.json's data_path or video_path."""
     try:

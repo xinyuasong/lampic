@@ -15,7 +15,7 @@ import glob
 import json
 import os
 
-from .._paths import EPISODE_MAP_MARK, fill
+from .._paths import EPISODE_MAP_MARK, fill, repo_name
 
 MCAP_EXT = (".mcap",)
 HDF5_EXT = (".hdf5", ".h5")
@@ -114,6 +114,8 @@ def _fetch(repo_id: str, paths: list[str], local: str, revision) -> None:
 
     from . import _say
 
+    for name in paths:         # some come from info.json, which anyone can write
+        repo_name(name)
     _say(f"Hugging Face: downloading {len(paths)} file{'s' if len(paths) != 1 else ''}...")
     with ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(one, paths))
@@ -210,7 +212,7 @@ def hf_rlds_download(repo_id: str, files: list[str], local: str, revision, episo
                     key=lambda f: ("-train." not in f.rsplit("/", 1)[-1], f.rsplit("/", 1)[-1]))
 
     def fetch(name: str) -> str:
-        return hf_hub_download(repo_id, name, repo_type="dataset", revision=revision, local_dir=local)
+        return hf_hub_download(repo_id, repo_name(name), repo_type="dataset", revision=revision, local_dir=local)
 
     for n in ("features.json", "dataset_info.json"):
         if pre(n) in files:
@@ -235,7 +237,7 @@ def partial_download(repo_id: str, local: str, revision, episodes, max_episodes,
     from huggingface_hub import HfApi, hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 
-    sub = sub.strip("/")
+    sub = repo_name(sub.strip("/")) if sub.strip("/") else ""
     pre = (lambda p: f"{sub}/{p}") if sub else (lambda p: p)  # noqa: E731
     root = os.path.join(local, sub) if sub else local
     api = HfApi()

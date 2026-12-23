@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 
+from .._paths import repo_name
 from ..schema import Dataset
 from .hdf5_loader import is_hdf5, load_hdf5
 from .lerobot import is_lerobot, load_lerobot
@@ -85,6 +86,8 @@ def _webdataset_from_hub(repo: str, local: str, revision, episodes, max_episodes
         names = [s.rfilename for s in HfApi().dataset_info(repo, revision=revision).siblings or []]
     except Exception:  # noqa: BLE001  the normal path reports a missing or gated repo in plain words
         return None
+    for n in names:            # everything of this repo gets downloaded from here on
+        repo_name(n)
     names = [n for n in names if not sub or n == sub or n.startswith(sub + "/")]
     other = (".hdf5", ".h5", ".mcap", ".zarray", "meta/info.json")
     if not any(n.lower().endswith(".tar") for n in names) or any(n.endswith(other) or ".tfrecord" in n for n in names):

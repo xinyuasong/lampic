@@ -59,15 +59,13 @@ def close_videos() -> None:
 
 
 def _open(path: str):
-    import av
-
-    from .loaders.webdataset_loader import open_media
+    from .loaders.webdataset_loader import open_video
 
     c = _containers.get(path)
     if c is None:
         if len(_containers) > 8:
             close_videos()
-        c = av.open(open_media(path))
+        c = open_video(path)
         c.streams.video[0].codec_context.thread_type = "AUTO"
         _containers[path] = c
     return c

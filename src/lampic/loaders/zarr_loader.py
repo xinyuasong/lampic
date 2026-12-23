@@ -157,6 +157,8 @@ def _read(store: _Store, key: str, rows: tuple[int, int] | None = None, missing:
     shape, chunks = list(meta["shape"]), list(meta["chunks"])
     dtype = np.dtype(meta["dtype"])
     sep = meta.get("dimension_separator", ".")
+    if sep not in (".", "/"):        # it goes into file names, so anything else could name a file somewhere else
+        raise ValueError(f"{key}: dimension_separator {sep!r} is not one that Zarr has")
     comp = _codec(meta["compressor"], key) if meta.get("compressor") else None
     filters = [_codec(f, key) for f in (meta.get("filters") or [])]
     if dtype.kind == "O":

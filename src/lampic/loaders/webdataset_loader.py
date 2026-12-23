@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .._paths import repo_name
 from ..schema import ERROR, WARN, Dataset, Episode, Finding, VideoRef
 
 VIDEO_EXT = ("mp4", "mov", "mkv", "webm", "avi", "m4v")
@@ -150,6 +151,20 @@ def open_media(path: str):
     return _Slice(m.group(1), int(m.group(2)), int(m.group(3))) if m else path
 
 
+# The containers that hold pictures themselves. The rest of what FFmpeg reads includes lists of other files and streams
+# (HLS, DASH, SDP, concat): opening one of those makes it look at an address that the dataset picked, such as a network
+# share, which on Windows also tells that computer who is signed in here.
+_CONTAINERS = ("mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mpegvideo,h264,hevc,ivf,obu,flv,ogg,mjpeg,gif,asf,"
+               "mxf")
+
+
+def open_video(path: str):
+    """av.open() for a video file of a dataset."""
+    import av
+
+    return av.open(open_media(path), options={"format_whitelist": _CONTAINERS})
+
+
 def _bytes(shard: str, span: tuple[int, int]) -> bytes:
     with open(shard, "rb") as f:
         f.seek(span[0])
@@ -169,9 +184,7 @@ def _fingerprint(shard: str, span: tuple[int, int], block: int = 1 << 16) -> str
 
 def probe_video(path: str) -> dict:
     """Frame count, length, rate and size from the file's own header, without decoding."""
-    import av
-
-    with av.open(open_media(path)) as c:
+    with open_video(path) as c:
         s = c.streams.video[0]
         tb = float(s.time_base) if s.time_base else 0.0
         dur = s.duration * tb if s.duration else (c.duration / 1e6 if c.duration else 0.0)
@@ -454,7 +467,7 @@ def fetch_samples(remote_shards: list[tuple[str, int]], local: str, read, episod
         if taken >= limit or i > last:
             break
         src = _Remote(read, name, size)
-        dst = os.path.join(local, *name.split("/"))
+        dst = os.path.join(local, *repo_name(name).split("/"))
         picked: list[Sample] = []
         with contextlib.suppress(tarfile.TarError):     # a cut-off shard still gives its complete samples
             for s in iter_samples(src, name):

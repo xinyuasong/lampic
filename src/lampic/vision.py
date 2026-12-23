@@ -156,9 +156,9 @@ def interpolate(t: dict) -> tuple[list[int], list[list[float]]]:
 
 def read_frames(path: str, from_ts: float, to_ts: float | None, fps: float):
     """(t on the episode clock, RGB frame) for one episode segment of an mp4."""
-    import av
+    from .loaders.webdataset_loader import open_video
 
-    c = av.open(path)
+    c = open_video(path)
     try:
         s = c.streams.video[0]
         tb = float(s.time_base)

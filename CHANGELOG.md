@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.6
+
+A security release. Please update if you check data or policies that somebody else made.
+
+- A video file that is really a playlist or a stream description could make Lampic open a file, a port or, on Windows,
+  a network share that the dataset picked. Lampic now opens only video containers. A Zarr array's `dimension_separator`
+  could do the same, and only `.` and `/` are accepted now.
+- `setup-check` and `diff-runs` contacted the web address or network share that a LeRobot policy gave as the name of its
+  training set. The name is shown now but not opened, and `setup-check` says CANNOT TELL for what it needs that data
+  for. If the training set really is there, give it as the dataset yourself. `diff-runs` could also read a stats file
+  outside the policy folder, and ignores it now.
+- Files of a Hugging Face dataset whose names lead out of the download folder are refused with every version of
+  `huggingface_hub`. The newest ones already did this.
+- With `HF_HUB_OFFLINE=1`, a folder name that is not here says that it was not looked up on Hugging Face.
+- New tests watch every connection and every written file while Lampic checks a local folder. It makes no connection, and
+  writes only where `--out` says.
+
 ## 0.7.5
 
 - `watch <folder>` beside `lerobot-record`: good takes of a LeRobot v3 dataset were marked FAIL with "Parquet magic
