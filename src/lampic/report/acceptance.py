@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from .._paths import stays_below
 from .html_report import group_holds
 from .quarantine import without_camera_check
 
@@ -648,10 +649,9 @@ def render_batch(
         slug = str(r.get("slug") or "dataset")
         src = str(r.get("source") or slug)
         rc = int(r.get("exit_code") or 0)
-        q_rel = r.get("quarantine")
-        q_path = os.path.join(batch_dir, q_rel) if q_rel else ""
-        a_rel = r.get("report")
-        a_path = os.path.join(batch_dir, a_rel) if a_rel else ""
+        # the folder may come from someone else: no file outside it may end up in the report
+        q_path, a_path = (os.path.join(batch_dir, rel) if isinstance(rel, str) and stays_below(rel) else ""
+                          for rel in (r.get("quarantine"), r.get("report")))
 
         cls = "pass" if rc == 0 else ("fail" if rc == 1 else "err")
         verdict = "ACCEPT" if rc == 0 else ("HOLD" if rc == 1 else "ERROR")

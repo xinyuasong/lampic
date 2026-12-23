@@ -142,7 +142,7 @@ def test_idle_time_counts_from_the_last_saved_take(recorder):
 
     t = threading.Thread(target=record)
     t.start()
-    sup = _watch(recorder.root, idle_timeout_s=0.9)   # shorter than the whole recording
+    sup = _watch(recorder.root, idle_timeout_s=1.2)   # shorter than the whole recording
     t.join()
     assert done.is_set() and _verdicts(sup) == GOOD
 

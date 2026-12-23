@@ -516,6 +516,14 @@ def _have_video() -> bool:
 def _run_audit_cmd(args, log) -> int:
     def fail(msg: str) -> int:
         _err(f"lampic: {msg}")
+        before = os.path.join(args.out, "quarantine.json")
+        if os.path.isfile(before):          # not the result of this audit, so `lampic report` must not find it
+            kept = os.path.join(args.out, "quarantine.previous.json")
+            try:
+                os.replace(before, kept)
+                _err(f"lampic: the verdicts of an earlier audit are now in {kept}")
+            except OSError as e:
+                _err(f"lampic: warning: {before} is from an earlier audit ({e.strerror})")
         if args.json:  # a CI script always gets JSON back
             print(_json.dumps({"tool": "lampic", "tool_version": __version__, "source": args.source,
                                "error": msg, "summary": {"passed": False}}, indent=None))
@@ -868,13 +876,16 @@ def _run_export_cmd(args, log) -> int:
                 and same_or_nested(args.quarantine, args.out):
             raise ValueError(f"--overwrite would delete {args.quarantine}, which this export reads. Move it out of "
                              f"{args.out} first.")
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         print(f"lampic: {e}", file=sys.stderr)
         return 2
 
     try:
         if args.quarantine:
-            qd = quarantine.check_same_dataset(args.quarantine, ds)
+            qd = quarantine.check_same_dataset(args.quarantine, ds, args.source)
+            if not qd.get("episode_fingerprints"):
+                print("lampic: warning: that audit is from an older Lampic, so it can't be told whether the data changed "
+                      "since. Audit again to be sure.", file=sys.stderr)
             keep, _ = quarantine.load_clean_episodes(args.quarantine, exclude_warn=args.exclude_warn)
             if not args.no_video and _camera_names(ds) and not (qd.get("summary", {}).get("checks", {}).get("video") or {}).get("ran"):
                 print("lampic: warning: that audit did not check the cameras. For a clean export, audit without "

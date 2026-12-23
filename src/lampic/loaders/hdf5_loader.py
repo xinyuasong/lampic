@@ -25,7 +25,7 @@ from typing import Any
 import numpy as np
 
 from .._paths import episode_numbers, inside
-from ..schema import ERROR, WARN, Dataset, Episode, Finding, VideoRef
+from ..schema import ERROR, WARN, Dataset, Episode, Finding, VideoRef, tasks_per_row
 
 _NAT_RE = re.compile(r"(\d+)")
 _IMG_NAME_HINT = re.compile(r"(image|img|rgb|cam|camera)", re.I)
@@ -297,8 +297,9 @@ def _text(val: Any) -> str | None:
     return val.strip() or None if isinstance(val, str) else None
 
 
-def _task(group, root) -> list[str]:
-    """What the robot was told to do, or []. LIBERO keeps it in the problem_info attribute of /data."""
+def _task(group, root, n_rows: int) -> tuple[list[str], np.ndarray | None]:
+    """What the robot was told to do, or [], and which of these texts each row has when there is one per row. LIBERO
+    keeps the text in the problem_info attribute of /data."""
     import h5py
 
     for holder in (group, root.get("data"), root):
@@ -309,14 +310,18 @@ def _task(group, root) -> list[str]:
             found = _text(holder.attrs.get(key)) or (
                 _text(obj[()]) if isinstance(obj, h5py.Dataset) and obj.size == 1 else None)
             if found:
-                return [found]
+                return [found], None
+            if isinstance(obj, h5py.Dataset) and obj.size == n_rows and obj.dtype.kind in "SO":
+                texts = [_text(v) for v in np.asarray(obj[()]).reshape(-1)]
+                if any(texts):
+                    return tasks_per_row([t or "default" for t in texts])
         try:
             info = json.loads(_text(holder.attrs.get("problem_info")) or "{}")
             if found := _text(info.get("language_instruction")):
-                return [found]
+                return [found], None
         except (ValueError, AttributeError):
             pass
-    return []
+    return [], None
 
 
 def _load_episode_group(
@@ -422,6 +427,7 @@ def _load_episode_group(
             "no action dataset found; action-vs-state checks skipped", episode=ep_index,
         ))
 
+    tasks, task_row = _task(group, root, n_rows)
     said = fps_override or _attr_fps(group, root.get("data"), root)
     t, measured = _extract_timestamps(group, n_rows, said or default_fps, ep_index, findings)
     ep_fps = measured or said or default_fps
@@ -438,7 +444,8 @@ def _load_episode_group(
         videos=_collect_cameras(group, t),
         expected_length=n_rows,
         load_findings=findings,
-        tasks=_task(group, root),
+        tasks=tasks,
+        task_row=task_row,
     )
 
 

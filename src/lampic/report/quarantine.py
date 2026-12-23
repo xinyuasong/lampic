@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import os
+import re
 from collections import Counter
 from dataclasses import asdict
 
@@ -168,14 +170,21 @@ def load_clean_episodes(path: str, exclude_warn: bool = False) -> tuple[list[int
     return [int(i) for i in doc.get("clean_episodes", []) if i not in drop], sorted(int(i) for i in drop)
 
 
-def check_same_dataset(path: str, ds) -> dict:
-    """The verdicts in PATH, or ValueError when they were given to other recordings than the ones in DS."""
+def _last_name(source: str) -> str:
+    return re.split(r"[\\/]", str(source).rstrip("\\/"))[-1]
+
+
+def check_same_dataset(path: str, ds, source: str) -> dict:
+    """The verdicts in PATH, or ValueError when they were given to other recordings than the ones in DS, which was
+    loaded from SOURCE."""
     with open(path, encoding="utf-8") as f:
         doc = json.load(f)
     said = doc.get("episode_fingerprints") or {}      # audits before 0.7.3 have none
     known = [e for e in ds.episodes if str(e.index) in said]
     changed = [e.index for e in known if said[str(e.index)] != fingerprint(e)]
-    if said and len(changed) == len(known):
+    audited = _last_name(doc.get("source") or "")
+    renamed = audited not in ("", ".", "..", _last_name(os.path.abspath(source)))
+    if (renamed and not said) or (said and len(changed) == len(known)):
         raise ValueError(f"{path} is the audit of another dataset ({doc.get('source')}): run `lampic audit` on this one")
     if changed:
         raise ValueError(f"episodes {changed[:20]} changed since the audit in {path}: run `lampic audit` again")

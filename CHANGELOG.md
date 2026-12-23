@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.5
+
+- `watch <folder>` beside `lerobot-record`: good takes of a LeRobot v3 dataset were marked FAIL with "Parquet magic
+  bytes not found in footer", because LeRobot keeps its files open until the recording ends. They are now checked
+  after that, and a watch that ends before the recorder says which takes it did not check. If you threw takes away
+  because of this message, please check them again with `lampic audit`. `watch --record` was not affected.
+- `export`: an episode whose timestamps don't start at 0, with a video that has one picture more or less than rows, got
+  its last picture in every row. An export that was stopped half way can be replaced with `--overwrite` again, and the
+  next export names the folder that a stopped `--overwrite` left behind.
+- `export --quarantine` refuses verdicts of another dataset from audits before 0.7.3 too, by the name of the dataset.
+- `audit`: when nothing could be read, verdicts of an earlier audit in the same folder are renamed to
+  `quarantine.previous.json`, so that `lampic report` no longer accepts episodes because of them.
+- `report` on a batch reads no file outside the audit folder.
+- HDF5: one task text per row is kept. It used to become "default".
+
 ## 0.7.4
 
 - `export`: LeRobot's own tools now work on an exported dataset. `lerobot-edit-dataset` stopped with

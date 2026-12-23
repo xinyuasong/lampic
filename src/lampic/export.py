@@ -148,7 +148,9 @@ def _row_times(ref: VideoRef, ep: Episode, fps: float) -> tuple[np.ndarray, int]
         shown = _mp4_times(ref, fps)
         if len(shown) == ep.length:      # one picture was recorded with each row
             return np.asarray(shown), len(shown)
-        return ep.t, len(shown)
+        since = ep.t - ep.t[0]           # some datasets keep one clock running through all episodes
+        own_clock = shown and abs(since[-1] - shown[-1]) < abs(ep.t[-1] - shown[-1])
+        return since if own_clock else ep.t, len(shown)
     if ref.kind == "hdf5":
         import h5py
 
@@ -392,6 +394,13 @@ def _free_sibling(path: str, label: str) -> str:
     return p
 
 
+def _left_behind(path: str) -> list[str]:
+    """What exports to `path` that were killed left next to it, see _free_sibling."""
+    parent, name = os.path.split(path)
+    return sorted(os.path.join(parent, f) for f in os.listdir(parent) if f.startswith(f".{name}.lampic-")) \
+        if os.path.isdir(parent) else []
+
+
 def _delete(folder: str) -> bool:
     """Delete a folder with everything in it, read-only files too (Windows refuses those at first). False when
     something is left."""
@@ -453,6 +462,9 @@ def export_lerobot_v3(
     if not kept:
         raise ValueError("no episodes remain to export")
     out = os.path.realpath(out_dir)
+    if left := _left_behind(out):
+        _note(f"an earlier export was stopped before it was done and left {', '.join(left)}. Delete that when no other "
+              "export is running")
     target = _free_sibling(out, "new") if replacing else out
     try:
         manifest = _write_v3(ds, kept, target, source=source, chunk_size=chunk_size,
@@ -523,6 +535,7 @@ def _write_v3(ds: Dataset, kept: list[Episode], out_dir: str, *, source: str, ch
         _note("the source names no task for these episodes, so their task text is 'default'")
 
     os.makedirs(os.path.join(out_dir, "meta", "episodes", "chunk-000"), exist_ok=True)
+    _write_json(os.path.join(out_dir, "meta", MANIFEST), {"finished": False})    # should it stop now, it can be replaced
     packers = {vk: _VideoPacker(out_dir, vk, fps, chunk_size, max_frames_per_video) for vk in cams}
     video_fixes: list[dict[str, Any]] = []
     ep_rows: list[dict[str, Any]] = []
