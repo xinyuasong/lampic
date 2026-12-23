@@ -31,12 +31,24 @@ def _codes(ds):
     (1_790_000_000, 1), (1_790_000_000 * 1000, 1000), (1_790_000_000 * 10**6, 10**6), (1_790_000_000 * 10**9, 10**9),   # a date
     (0, 1), (5, 1000), (0, 10**6), (7 * 10**9, 10**9),
 ])
-@pytest.mark.parametrize("hz", [10, 30, 200])
+@pytest.mark.parametrize("hz", [5, 10, 30, 200, 500, 1000])
 def test_a_clock_is_read_in_its_own_unit(tmp_path, first, second, hz):
+    if (first, second) == (20 * DAY * 1000, 1000) and hz >= 500:
+        pytest.skip("these numbers are also a date in seconds, one reading per second")
     clock = first + np.arange(300) * second / hz if second == 1 else first + (np.arange(300) * second // hz)
     ds = load(_aloha(str(tmp_path / "ds"), 1, lambda ep, f: f.create_dataset("timestamps", data=clock)))
     assert ds.episodes[0].fps == pytest.approx(hz, rel=0.02)
     assert ds.episodes[0].t[-1] == pytest.approx(299 / hz, rel=0.02)
+
+
+@pytest.mark.parametrize("first, second, attrs", [(1_790_000_000, 1, {}), (1_790_000_000 * 10**9, 10**9, {}),
+                                                  (1_790_000_000 * 10**6, 10**6, {"fps": 1})])
+def test_a_slow_clock_with_a_date_is_still_slow(tmp_path, first, second, attrs):
+    def edit(ep, f):
+        f.create_dataset("timestamps", data=first + np.arange(300) * second)
+        f.attrs.update(attrs)
+
+    assert load(_aloha(str(tmp_path / "ds"), 1, edit)).episodes[0].fps == pytest.approx(1)
 
 
 # ---- links between the files of one dataset
@@ -50,9 +62,12 @@ def test_an_index_file_costs_no_episode_and_is_none(tmp_path):
     assert [ds.episode_labels[i] for i in range(3)] == [f"episode_{i}.hdf5" for i in range(3)]
 
 
-@pytest.mark.parametrize("shared", ["calibration", "language_instruction", "observations/images/reference"])
-def test_an_episode_that_others_link_to_is_an_episode(tmp_path, shared):
+@pytest.mark.parametrize("second_name", [None, "soft", "hard"])
+@pytest.mark.parametrize("shared", ["calibration", "language_instruction", "observations/images/reference", "observations/before"])
+def test_an_episode_that_others_link_to_is_an_episode(tmp_path, shared, second_name):
     def edit(ep, f):
+        if second_name:
+            f["joints"] = h5py.SoftLink("/observations/qpos") if second_name == "soft" else f["observations/qpos"]
         f[shared] = h5py.ExternalLink("episode_0.hdf5", f"/{shared}") if ep else np.zeros(6)
 
     ds = load(_aloha(str(tmp_path / "ds"), 3, edit))
@@ -89,13 +104,74 @@ def test_a_dead_link_costs_the_episode_only_where_lampic_reads(tmp_path, where, 
     assert [f.message for f in ds.load_findings if f.episode == 1 and "not_shipped.h5" in f.message] or not needed
 
 
-def test_a_dead_link_behind_another_name_is_not_overlooked(tmp_path):
+def _behind(how, f, link):
+    """The velocities are LINK, but in the file it sits at raw/qvel, which Lampic doesn't read by that name."""
+    f["raw/qvel"] = link
+    if how == "soft":
+        f["observations/qvel"] = h5py.SoftLink("/raw/qvel")
+    elif how == "relative":
+        f["observations/qvel"] = h5py.SoftLink("again/qvel")
+        f["observations/again"] = h5py.SoftLink("/raw")
+    elif how == "two steps":
+        f["other"] = h5py.SoftLink("/raw")
+        f["observations/qvel"] = h5py.SoftLink("/other/qvel")
+    elif how == "hard":
+        f["obs"] = f["raw"]
+    elif how == "through it":
+        del f["raw/qvel"]
+        f["raw/all"] = h5py.ExternalLink(link.filename, "/")
+        f["observations/qvel"] = h5py.SoftLink("/raw/all/x")
+
+
+@pytest.mark.parametrize("how", ["soft", "relative", "two steps", "hard", "through it"])
+def test_a_dead_link_behind_another_name_is_not_overlooked(tmp_path, how):
     def edit(ep, f):
         if ep == 1:
-            f["raw/qvel"] = h5py.ExternalLink("not_shipped.h5", "/x")
-            f["observations/qvel"] = h5py.SoftLink("/raw/qvel")
+            _behind(how, f, h5py.ExternalLink("not_shipped.h5", "/x"))
 
     assert _index(load(_aloha(str(tmp_path / "ds"), 3, edit))) == [0, 2]
+
+
+def test_the_joints_behind_another_name_are_a_part_and_no_episode(tmp_path):
+    root = str(tmp_path / "ds")
+
+    def edit(ep, f):
+        with h5py.File(os.path.join(root, f"part_{ep}.h5"), "w") as g:
+            g["qpos"] = f["observations/qpos"][()]
+        del f["observations/qpos"]
+        f["raw/joints"] = h5py.ExternalLink(f"part_{ep}.h5", "/qpos")
+        f["observations/qpos"] = h5py.SoftLink("/raw/joints")
+
+    ds = load(_aloha(root, 3, edit))
+    assert _index(ds) == [0, 1, 2] and all("observation.state" in e.signals for e in ds.episodes)
+
+
+def test_a_file_that_was_checked_is_the_file_that_is_read(tmp_path, monkeypatch):
+    """private/x.h5 is not in the dataset, an x.h5 is, and HDF5 finds private/x.h5 where the program was started."""
+    (tmp_path / "home" / "private").mkdir(parents=True)
+    root = tmp_path / "ds"
+
+    def edit(ep, f):
+        for path, value in ((tmp_path / "home" / "private" / "x.h5", 777.0), (root / "x.h5", 1.0)):
+            with h5py.File(path, "w") as g:
+                g["x"] = np.full((300, 6), value)
+        del f["action"]
+        f["action"] = h5py.ExternalLink("private/x.h5", "/x")
+
+    _aloha(str(root), 1, edit)
+    monkeypatch.chdir(tmp_path / "home")
+    assert _index(load(str(root))) == []
+
+
+def test_a_full_path_from_before_the_folder_was_moved_still_works(tmp_path):
+    def edit(ep, f):
+        with h5py.File(tmp_path / "ds" / "part.h5", "w") as g:
+            g["x"] = np.full((300, 6), 2.0)
+        del f["action"]
+        f["action"] = h5py.ExternalLink(str(tmp_path / "old place" / "part.h5"), "/x")
+
+    (e,) = load(_aloha(str(tmp_path / "ds"), 1, edit)).episodes
+    assert (e.action == 2.0).all()
 
 
 def test_a_dead_link_that_the_current_folder_would_bring_to_life_is_refused(tmp_path, monkeypatch):

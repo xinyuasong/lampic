@@ -19,6 +19,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import posixpath
 import re
 from typing import Any
 
@@ -228,10 +229,11 @@ def _clock_unit(first: float, step: float, expected_fps: float) -> float:
     # seconds since 1970: a date between 2001 and 2096. A clock that counts from when the computer was switched on
     # can look like one in the wrong unit, but then its rate is no robot's
     dates = [u for u in (1.0, 1e3, 1e6, 1e9) if 1e9 <= first / u <= 4e9]
-    if dates and (dates[0] in fits or not fits):
+    if dates and (not fits or dates[0] == fits[0] == 1.0 or fits == dates):
         return dates[0]
-    # a step of 1000 us is 1 kHz or 1 Hz: robots record at the first, not at the second
-    return min(fits, key=lambda u: abs(np.log(u / step / max(expected_fps, 40.0)))) if fits else 1.0
+    # a step of 1000 us is 1 kHz or 1 Hz: robots record at the first, not at the second, unless the file says so
+    near = expected_fps if expected_fps < 5 else max(expected_fps, 40.0)
+    return min(fits, key=lambda u: abs(np.log(u / step / near))) if fits else 1.0
 
 
 def _extract_timestamps(group, n_rows: int, fallback_fps: float, ep_index: int,
@@ -457,18 +459,33 @@ _SIDE, _READ, _ROWS = 0, 1, 2       # nothing Lampic reads; pictures, clock or t
 _READ_NAMES = {c.split("/")[0] for c in (*_STATE_CANDIDATES, *_ACTION_CANDIDATES, *_TS_CANDIDATES)} | {"images", *_TASK_KEYS}
 
 
-def _link_use(where: str) -> int:
-    """_SIDE, _READ or _ROWS for a link at the path WHERE ('observations/qpos', 'data/demo_0/actions')."""
-    parts = where.strip("/").split("/")
+def _link_use(where: str, known: set[str]) -> int:
+    """_SIDE, _READ or _ROWS for a link at the path WHERE ('/observations/qpos', '/data/demo_0/actions') in a file
+    that holds something at the paths KNOWN."""
+    parts, demo = where.strip("/").split("/"), "/"
     if parts[0] == "data":
-        parts = parts[2:]
+        parts, demo = parts[2:], "/".join(["", *parts[:2], ""])
     path = "/".join(parts)
     if not path or any(f"{c}/".startswith(f"{path}/") for c in (*_STATE_CANDIDATES, *_ACTION_CANDIDATES)):
         return _ROWS
     if parts[0] in ("obs", "observations") and len(parts) == 2 and not _IMG_NAME_HINT.search(parts[1]) \
-            and path not in _TS_CANDIDATES:
+            and path not in _TS_CANDIDATES and not any(demo + c in known for c in _STATE_CANDIDATES):
         return _ROWS        # robomimic: the state is put together from what is in obs/
     return _READ if parts[0] in _READ_NAMES else _SIDE
+
+
+def _other_names(where: str, aliases: list[tuple[str, str]]) -> set[str]:
+    """Every path that leads to or through WHERE, given what has a second name in the file: (that name, the path it
+    stands for)."""
+    names, todo = {where}, [where]
+    while todo and len(names) < 1000:
+        n = todo.pop()
+        for alias, target in aliases:
+            new = alias if f"{target}/".startswith(f"{n}/") else alias + n[len(target):] if n.startswith(f"{target}/") else n
+            if new not in names:
+                names.add(new)
+                todo.append(new)
+    return names
 
 
 def _linked_file(name: str, linker: str, root: str, needed: bool = True) -> str | None:
@@ -480,12 +497,15 @@ def _linked_file(name: str, linker: str, root: str, needed: bool = True) -> str 
     if re.match(r"[A-Za-z]:(?![\\/])", name):       # C:x.h5 is x.h5 in whatever folder Lampic was started from
         raise ValueError(f"it links to {name!r}, outside the dataset's folder, and Lampic does not follow such links")
     folder = os.path.dirname(os.path.abspath(linker))
-    # like HDF5: as written, else a file of that name next to the linking file (a folder merged elsewhere)
-    names = (name, os.path.basename(name))
+    # like HDF5: as written, and for a full path that is not there a file of that name next to the linking file (a
+    # folder that was moved). Not for `sub/x.h5`: HDF5 then goes on to other folders, and the check would be of another file
+    last = os.path.basename(name)
+    names = [name, last] if name.startswith(("/", os.sep)) or os.path.isabs(name) else [name]
     target = next((p for p in (os.path.normpath(os.path.join(folder, n)) for n in names) if os.path.isfile(p)), None)
     if target is None:
-        # HDF5 also looks in the folder that Lampic was started from
-        if needed or any(os.path.isfile(n) for n in names):
+        # where HDF5 looks next: the folder that Lampic was started from, and the one that the linking file is really in
+        real = os.path.dirname(os.path.realpath(linker))
+        if needed or any(os.path.isfile(os.path.join(d, names[-1])) for d in (os.curdir, real)):
             raise ValueError(f"it links to {name!r}, which is not there")
         return None
     found = below(target, os.path.abspath(root))
@@ -494,29 +514,35 @@ def _linked_file(name: str, linker: str, root: str, needed: bool = True) -> str 
     return found
 
 
-def _links(f) -> list[tuple[str, str, bool]]:
-    """Every link from the open HDF5 file F to another file: (its path in F, the file's name, is it a virtual dataset)."""
+def _links(f) -> list[tuple[int, str, bool]]:
+    """Every link from the open HDF5 file F to another file: (what it is good for, the file's name, is it a virtual
+    dataset)."""
     import h5py
 
-    out: list[tuple[str, str, bool]] = []
-    groups, seen, aliases = [("", f["/"])], set(), False
+    found: list[tuple[str, str, bool]] = []
+    aliases: list[tuple[str, str]] = []
+    known: set[str] = set()
+    groups, first_name = [("", f["/"])], {}
     while groups:
         at, grp = groups.pop()
         for name in grp:
             where = f"{at}/{name}"
+            known.add(where)
             link = grp.get(name, getlink=True)
             if isinstance(link, h5py.ExternalLink):
-                out.append((where, link.filename, False))
+                found.append((where, link.filename, False))
+            elif isinstance(link, h5py.SoftLink):
+                aliases.append((where, posixpath.normpath(posixpath.join(at or "/", link.path))))
             if not isinstance(link, h5py.HardLink):
-                aliases |= isinstance(link, h5py.SoftLink)
                 continue  # a soft link's target in this file is visited by its own hard link
             obj = grp[name]
+            if isinstance(obj, (h5py.Group, h5py.Dataset)):
+                same = first_name.setdefault(h5py.h5o.get_info(obj.id).addr, where)
+                if same != where:
+                    aliases.append((where, same))
+                    continue
             if isinstance(obj, h5py.Group):
-                info = h5py.h5o.get_info(obj.id)
-                aliases |= info.rc > 1
-                if info.addr not in seen:
-                    seen.add(info.addr)
-                    groups.append((where, obj))
+                groups.append((where, obj))
             elif isinstance(obj, h5py.Dataset) and obj.external:
                 raise ValueError(f"{obj.name} keeps its data in a raw file, and Lampic does not read those")
             elif isinstance(obj, h5py.Dataset) and obj.is_virtual:
@@ -525,9 +551,9 @@ def _links(f) -> list[tuple[str, str, bool]]:
                         raise ValueError(f"{obj.name} links to files by a pattern ({src.file_name!r}), and "
                                          "Lampic does not follow those")
                     if src.file_name != ".":
-                        out.append((where, src.file_name, True))
-    # something has two names in here, so a link may be reached by a path that isn't the one found
-    return [("", name, virtual) for _, name, virtual in out] if aliases else out
+                        found.append((where, src.file_name, True))
+    known.update(*(_other_names(k, aliases) for k in sorted(known) if aliases and k.endswith(_STATE_CANDIDATES)))
+    return [(max(_link_use(w, known) for w in _other_names(where, aliases)), name, virtual) for where, name, virtual in found]
 
 
 def _linked_files(path: str, root: str) -> dict[str, int]:
@@ -542,8 +568,8 @@ def _linked_files(path: str, root: str) -> dict[str, int]:
             continue
         files[fp] = use
         with h5py.File(fp, "r") as f:
-            for where, name, virtual in _links(f):
-                here = _link_use(where) if fp == first else use
+            for own, name, virtual in _links(f):
+                here = own if fp == first else use
                 target = _linked_file(name, fp, root, needed=virtual or fp != first or here != _SIDE)
                 if target is not None:
                     todo.append((target, here))
