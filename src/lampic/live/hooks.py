@@ -28,7 +28,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import cv2
@@ -37,7 +37,7 @@ import numpy as np
 from ..loaders.lerobot import NON_SIGNAL, _names, is_lerobot, load_lerobot
 from ..loaders.mcap_loader import load_mcap
 from ..schema import Dataset, Episode, VideoRef
-from ..video_decode import THUMB_H, THUMB_W
+from ..video_decode import THUMB_H, THUMB_W, close_videos
 from .stream import StreamingMonitor
 from .supervisor import DISCARD, KEEP, RERECORD, EpisodeSummary, LiveSupervisor
 from .ui import OperatorUI
@@ -429,6 +429,7 @@ def install_lerobot_record_hooks(session: RecordSession) -> Callable[[], None]:
 
 
 MCAP_END = b"\x89MCAP0\r\n"       # the last bytes of every finished .mcap file
+PARQUET_END = b"PAR1"
 STALLED_S = 30.0                # an unfinished take that hasn't grown for this long: the recorder died
 STALLED_BEFORE_S = 5.0          # ... and when a newer take is there already
 
@@ -441,20 +442,21 @@ class _Take:
     finished: Callable[[], bool]            # does it say of itself that it is complete?
     load: Callable[[], Dataset]
     label: str | None = None
+    pauses: bool = False                    # its files may stay open and unchanged for as long as someone records
 
 
-def _finished_mcap(path: str) -> bool:
+def _ends_with(path: str, mark: bytes) -> bool:
     try:
         with open(path, "rb") as f:
             size = f.seek(0, os.SEEK_END)
-            f.seek(max(0, size - len(MCAP_END)))
-            return size >= 2 * len(MCAP_END) and f.read() == MCAP_END      # files also begin with these bytes
+            f.seek(max(0, size - len(mark)))
+            return size >= 2 * len(mark) and f.read() == mark              # files also begin with these bytes
     except OSError:
         return False
 
 
 def _mcap_takes(root: str, **options: Any) -> list[_Take]:
-    return [_Take(key=p, files=[p], label=os.path.basename(p), finished=functools.partial(_finished_mcap, p),
+    return [_Take(key=p, files=[p], label=os.path.basename(p), finished=functools.partial(_ends_with, p, MCAP_END),
                   load=functools.partial(load_mcap, p, **options))
             for p in sorted(glob.glob(os.path.join(root, "**", "*.mcap"), recursive=True))]
 
@@ -472,6 +474,7 @@ class _MetaFolder:
         self.settle_s = settle_s
         self._seen: dict[str, tuple[tuple[int, int], float]] = {}     # file -> its time and size, and since when
         self._read: dict[str, tuple[tuple[int, int], Any]] = {}       # file -> the same of what was read, and that
+        self.shared = _SharedFiles(root)
 
     def info(self) -> dict:
         """meta/info.json, or {} while there is none to read."""
@@ -515,6 +518,39 @@ class _MetaFolder:
         return None
 
 
+class _SharedFiles:
+    """The parquet files of a LeRobot v3 dataset, which hold many episodes each.
+
+    A recorder keeps them open until the recording ends. Before that they have no footer, so nobody can read them.
+    """
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self.changed = time.monotonic()               # when a take was last added
+        self._files: dict[str, tuple[int, int]] = {}
+        self._closed: dict[str, tuple[int, int]] = {}
+
+    def closed(self, settle_s: float) -> bool:
+        """Is the recorder done with all of them?"""
+        episodes = glob.glob(os.path.join(self.root, "meta", "episodes", "*", "*.parquet"))
+        files = {}
+        with contextlib.suppress(OSError):
+            for p in [os.path.join(self.root, "meta", "info.json"), *episodes,
+                      *glob.glob(os.path.join(self.root, "data", "*", "*.parquet"))]:
+                st = os.stat(p)
+                files[p] = st.st_mtime_ns, st.st_size
+        if files != self._files:
+            self._files, self.changed = files, time.monotonic()
+        if not episodes or time.monotonic() - self.changed < settle_s:
+            return False
+        for p, stamp in files.items():
+            if p.endswith(".parquet") and self._closed.get(p) != stamp:
+                if not _ends_with(p, PARQUET_END):
+                    return False
+                self._closed[p] = stamp
+        return True
+
+
 def _episode_numbers(text: str) -> set[int]:
     out = set()
     for line in text.splitlines():
@@ -545,9 +581,10 @@ def _lerobot_takes(root: str, meta: _MetaFolder) -> list[_Take]:
         return [take(i, [p, *videos.get(i, [])], i in listed and len(videos.get(i, [])) >= cameras)
                 for i, p in sorted(parquet.items())]
 
-    # v3.0: many episodes in one file, there to read once their metadata is
-    if glob.glob(os.path.join(root, "meta", "episodes", "*", "*.parquet")):
-        return [take(i, [], True) for i in range(int(info.get("total_episodes") or 0))]
+    # v3.0: many episodes in one file, there to read once the recorder has closed it
+    if str(info.get("codebase_version", "")).startswith("v3"):
+        closed = meta.shared.closed(meta.settle_s)
+        return [replace(take(i, [], closed), pauses=True) for i in range(int(info.get("total_episodes") or 0))]
     return []
 
 
@@ -573,13 +610,12 @@ class _Patience:
         still = now - since
         if all(sizes) and take.finished():
             return still >= self.settle_s
-        return still >= (STALLED_BEFORE_S if newer else STALLED_S)
+        return not take.pauses and still >= (STALLED_BEFORE_S if newer else STALLED_S)
 
 
 _V3_FOLDER_NOTE = (
-    "lampic watch: this is a LeRobot v3 dataset. While lerobot-record is writing it, the data file "
-    "stays open and episode metadata is flushed in batches (10 episodes by default), so folder mode "
-    "only sees episodes in batches or after the recorder finishes, and cannot ask for a re-record. "
+    "lampic watch: this is a LeRobot v3 dataset. lerobot-record keeps its files open until the recording "
+    "ends, so folder mode checks the takes after that, and cannot ask for a re-record. "
     "For a decision after every take, run `lampic watch --record -- <lerobot-record args>`."
 )
 
@@ -616,6 +652,7 @@ def watch_folder(
         else:
             number, n_mcap = n_mcap, n_mcap + 1       # each .mcap file calls its own episode 0
         summary = _audit_take(supervisor, take, number)
+        close_videos()                                # a bad take can be deleted or recorded again right away
         decision = DISCARD if summary.verdict == "fail" else KEEP
         if ui is not None:
             ui.show_episode(supervisor, summary)
@@ -639,6 +676,7 @@ def watch_folder(
                     v3_noted = True
                     print(_V3_FOLDER_NOTE, file=sys.stderr)
                 takes = _lerobot_takes(root, meta)
+                patience.last_change = max(patience.last_change, meta.shared.changed)
             elif os.path.isdir(root):
                 takes = _mcap_takes(root, state_topic=state_topic, action_topic=action_topic, time_source=time_source)
             waiting = []
@@ -654,15 +692,19 @@ def watch_folder(
                 break
             if idle_timeout_s is not None and time.monotonic() - patience.last_change >= idle_timeout_s:
                 for take in waiting:                  # nothing grew all that time, so these never will
-                    judge(take)
-                waiting = []
+                    if not take.pauses:
+                        judge(take)
+                waiting = [t for t in waiting if t.pauses]
                 break
             time.sleep(poll_s)
     except KeyboardInterrupt:
         pass
     if waiting and not full():
         names = ", ".join(str(t.label or f"episode {t.key}") for t in waiting[:10])
-        print(f"lampic watch: still being written when the watch ended, and not checked: {names}", file=sys.stderr)
+        more = f" and {len(waiting) - 10} more" if len(waiting) > 10 else ""
+        then = f". Once the recorder is done, run `lampic audit {root}`" if waiting[0].pauses else ""
+        print(f"lampic watch: still being written when the watch ended, and not checked: {names}{more}{then}",
+              file=sys.stderr)
     return list(supervisor.records)
 
 
@@ -671,7 +713,9 @@ def _audit_take(supervisor: LiveSupervisor, take: _Take, number: int) -> Episode
     try:
         ds = take.load()
     except Exception as e:  # noqa: BLE001  whatever is wrong with the file, the shift goes on
-        return supervisor.record_load_failure(number, str(e) or type(e).__name__, label=take.label)
+        why = str(e) or type(e).__name__
+        return supervisor.record_load_failure(number, why if take.finished() else f"it was never finished ({why})",
+                                              label=take.label)
     if not ds.episodes:
         why = "; ".join(f.message for f in ds.load_findings) or (
             "it is empty or was never finished" if not take.finished() else "it holds no episode")
@@ -724,7 +768,7 @@ def run_lerobot_record_wrapped(
         print(
             "lampic watch: lerobot is not importable here, so lerobot-record runs as a subprocess and "
             "lampic can only watch its folder. Keep/re-record cannot reach the recorder in this mode, "
-            "and LeRobot v3 datasets only show episodes once their metadata is flushed. Install lampic "
+            "and the takes of a LeRobot v3 dataset are only checked after the recording ends. Install lampic "
             "into the same environment as lerobot for per-take decisions.",
             file=sys.stderr,
         )

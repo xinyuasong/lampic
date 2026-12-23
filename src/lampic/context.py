@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from .checks._util import explained_rows, marked_missing
+from .checks._util import _runs, explained_rows, marked_missing
 from .schema import Dataset, Episode
 
 GRIPPER = re.compile(r"(gripper|grip|claw|finger|hand)", re.I)
 # readings that are not a position: they flicker with sensor noise and jump when a move starts, so
 # they say nothing about *whether* the arm moves (torque, velocity, motor current, temperature, force)
 RATE_LIKE = re.compile(r"(torq|effort|current|load|vel|speed|temp|force|wrench|accel)", re.I)
+_CURRENT = re.compile(r"current", re.I)
+_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+")
+_POSITION_WORDS = {"q", "qpos", "pos", "position", "positions", "pose", "poses", "angle", "angles", "xyz", "rpy", "quat"}
+_MOTOR_WORDS = {"motor", "axis", "phase"}     # 'q_axis_current' is amperes
 # commands that drive a mobile base (LeKiwi/Innate Mars 'x.vel'/'theta.vel', 'base_vx', 'cmd_vel.linear_x',
 # ALOHA mobile 'linear_vel'/'angular_vel'): when they are non-zero the whole robot moves and so does
 # every camera on it, even while the arm joints stand still
 BASE_CMD = re.compile(r"(^|[._\s])(x|y|z|theta|yaw|omega)[._]?vel(ocity)?$|^base[._]|[._]base[._]|cmd_vel|"
                       r"(linear|angular)[._]?vel|^(vx|vy|wz)$", re.I)
+# the parts of a ROS Twist. An arm can be driven by one too, so see base_columns
+_TWIST = re.compile(r"^(linear|angular)[._]?([xyz])$", re.I)
 
 
 @dataclass
@@ -122,12 +129,24 @@ def is_gripper(name: str) -> bool:
     return bool(GRIPPER.search(name))
 
 
+def is_rate(name: str) -> bool:
+    """A torque, velocity or motor-current reading, by name. "current" next to a position word means the
+    present position ('robot_q_current', 'current_pose'), not amperes ('motor_current', 'current.q_0')."""
+    for part in re.split(r"[./\s]", name):
+        words = {w.lower() for w in _WORD.findall(part)}
+        if words & _POSITION_WORDS and not words & _MOTOR_WORDS:
+            part = _CURRENT.sub("", part)
+        if RATE_LIKE.search(part) or "tau" in words:
+            return True
+    return False
+
+
 def position_columns(names: list[str] | None, width: int) -> np.ndarray:
     """Columns that are positions, not torque/velocity/current readings. All of them when the names
     don't say, or when every column looks rate-like."""
     keep = np.ones(width, dtype=bool)
     if names and len(names) >= width:
-        keep = np.array([not RATE_LIKE.search(str(n)) for n in names[:width]], dtype=bool)
+        keep = np.array([not is_rate(str(n)) for n in names[:width]], dtype=bool)
         if not keep.any():
             keep[:] = True
     return keep
@@ -156,9 +175,67 @@ def motion_signal(ep: Episode, ctx: Context, peak: bool = False) -> np.ndarray:
     return np.concatenate([[0.0], m])
 
 
+def travelling(ds: Dataset, ctx: Context, feat: str, min_steps: float = 5.0) -> np.ndarray:
+    """Columns that go somewhere: in at least one episode they cover MIN_STEPS of their own typical steps, and more
+    than a trace of what the robot's other joints cover. A joint that never does (a locked head, an unused arm) only
+    shows sensor noise, and its "typical step" is that noise, so a locked waist that sags by a few ticks covers many."""
+    sc = ctx.scales.get(feat, [])
+    far = np.zeros(len(sc))
+    for ep in ds.episodes:
+        x = ctx.readings(ep, feat)
+        if x is None or len(x) < 2:
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)     # a column with no reading at all
+            lo, hi = np.nanpercentile(x, [1, 99], axis=0)
+        w = min(len(far), x.shape[1])
+        far[:w] = np.maximum(far[:w], np.nan_to_num((hi - lo)[:w], nan=0.0, posinf=0.0))
+    goes = far >= min_steps * np.array([max(s.step, 1e-9) for s in sc])
+    return goes & (far > 0.003 * np.median(far[goes])) if goes.any() else goes
+
+
+def lone_motion(ep: Episode, ctx: Context, travels: dict[str, np.ndarray], deadband: float = 0.05,
+                win_s: float = 0.2, min_s: float = 0.3) -> np.ndarray:
+    """Per frame: at least one joint, measured or commanded, moves at 6 x DEADBAND (0.3) of its typical step
+    or faster, one way, for MIN_S or longer. TRAVELS: feature -> its travelling() columns.
+
+    The motion signal is a mean over all joints, so the more joints a robot has, the less one of them
+    counts: a lift that moves on its own is 1/6 on a small arm and 1/21 on a two-armed robot, which is under
+    the idle deadband (0.05). Six times the deadband is what it asks of one joint out of six, so the answer
+    for arms of up to six joints does not change. The move is net travel over WIN_S, so a reading that
+    flickers in place does not count, and a twitch or a glitch is over before MIN_S."""
+    k = max(1, int(round(win_s * ep.fps)))
+    ahead = (k - 1) // 2
+    out = np.zeros(ep.length, dtype=bool)
+    for feat, ok in travels.items():
+        x = ctx.readings(ep, feat)
+        if x is None or len(x) < 2 or len(x) != ep.length:
+            continue
+        w = min(len(ok), x.shape[1])
+        cols = np.nonzero(ok[:w] & position_columns(ep.names.get(feat), x.shape[1])[:w])[0]
+        if not len(cols):
+            continue
+        step = np.array([max(ctx.scales[feat][j].step, 1e-9) for j in cols])
+        i = np.arange(len(x)) + ahead
+        gone = x[np.clip(i, 0, len(x) - 1)][:, cols] - x[np.clip(i - k, 0, len(x) - 1)][:, cols]
+        gone = np.nan_to_num(gone, nan=0.0, posinf=0.0, neginf=0.0) / step
+        for way in (gone >= 6 * deadband * k, gone <= -6 * deadband * k):
+            for j in np.nonzero(way.any(axis=0))[0]:
+                for a, b in _runs(way[:, j]):
+                    if b - a + 1 >= min_s * ep.fps:
+                        out[a:b + 1] = True
+    return out
+
+
 def base_columns(names: list[str] | None) -> list[int]:
-    """Action columns that command a mobile base (velocities), by name."""
-    return [j for j, n in enumerate(names or []) if BASE_CMD.search(str(n))]
+    """Action columns that command a mobile base (velocities), by name. A plain 'linear_x' or 'angular_z' is
+    one as long as the command stays on the floor: with a 'linear_z', 'angular_x' or 'angular_y' beside it,
+    it moves an arm's tool as well as it could a base."""
+    names = [str(n) for n in names or []]
+    twist = {j: (m.group(1) + m.group(2)).lower() for j, n in enumerate(names) if (m := _TWIST.search(n))}
+    if not set(twist.values()) <= {"linearx", "lineary", "angularz"}:
+        twist = {}
+    return [j for j, n in enumerate(names) if j in twist or BASE_CMD.search(n)]
 
 
 def base_moving(ep: Episode, ctx: Context, level: float = 0.05) -> np.ndarray:
@@ -253,6 +330,9 @@ def build_context(ds: Dataset) -> Context:
         D = max(m.shape[1] for m in mats)
         ctx.scales[f] = [_scale([m[:, j] for m in mats if m.shape[1] > j]) for j in range(D)]
     parked = [j for v in parked_sides(ds).values() for j in v]
+    if "observation.state" in ctx.scales:     # a joint this dataset never uses only flickers, by all of its range
+        # by 2.5 steps: a wrist that shakes 3 times a second covers its whole range in 3, flickering in under 2
+        parked += np.nonzero(~travelling(ds, ctx, "observation.state", min_steps=2.5))[0].tolist()
     for ep in ds.episodes:
         ctx.motion[ep.index] = motion_signal(ep, ctx)
         ctx.motion_peak[ep.index] = motion_signal(ep, ctx, peak=True)

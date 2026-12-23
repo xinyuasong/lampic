@@ -219,11 +219,19 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                 kind = "black" if black else "blank (uniform colour)"
                 sev = ERROR if (k >= 3 or k >= 0.01 * n) else WARN
                 runs = _runs(uni)
+                # a camera that was still waking up, or was already closed: cut that off and the rest is fine
+                last = len(uni) - 1
+                edges = [(a, b) for a, b in runs if (a == 0) != (b == last) and vf.t[b] - vf.t[a] < 1.0]
+                advice = ""
+                if len(edges) == len(runs) and k <= 0.1 * len(uni):
+                    sev = WARN
+                    advice = ": cut " + " and ".join(
+                        f"the {'first' if a == 0 else 'last'} {(b - a + 1) / cam_fps:.2f} s" for a, b in edges)
                 if capture and k < 0.01 * n and max(b - a + 1 for a, b in runs) < cam_fps:
                     sev = WARN
                 ev = [a for a, _ in runs[:3]]
                 out.append(Finding("video", "video.black" if black else "video.uniform", sev,
-                                   f"{cam}: {k} {kind} frames ({len(runs)} stretches, first at frame {first})",
+                                   f"{cam}: {k} {kind} frames ({len(runs)} stretches, first at frame {first}){advice}",
                                    episode=ei, camera=cam, frames=(first, runs[0][1]), value=float(k),
                                    thumbs=_thumbs(vf, ev)))
             # frozen while the robot moves

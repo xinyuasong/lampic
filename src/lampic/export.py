@@ -21,6 +21,7 @@ import os
 import re
 import stat
 import sys
+import time
 from collections.abc import Iterable, Iterator
 from fractions import Fraction
 from typing import Any
@@ -148,7 +149,9 @@ def _row_times(ref: VideoRef, ep: Episode, fps: float) -> tuple[np.ndarray, int]
         shown = _mp4_times(ref, fps)
         if len(shown) == ep.length:      # one picture was recorded with each row
             return np.asarray(shown), len(shown)
-        return ep.t, len(shown)
+        since = ep.t - ep.t[0]           # some datasets keep one clock running through all episodes
+        own_clock = shown and abs(since[-1] - shown[-1]) < abs(ep.t[-1] - shown[-1])
+        return since if own_clock else ep.t, len(shown)
     if ref.kind == "hdf5":
         import h5py
 
@@ -202,12 +205,41 @@ class _PixelStats:
         return {**{k: [[[float(v)]] for v in vals] for k, vals in out.items()}, "count": [self.pictures]}
 
 
+# AV1 with the settings of LeRobot's own recorder
+_ENCODERS = {"h264": ("libx264", {"crf": "23", "g": "2"}), "av1": ("libsvtav1", {"crf": "30", "g": "2", "preset": "12"})}
+
+
+def _keeps_av1(ds: Dataset, video_key: str) -> bool:
+    """Is this camera's video AV1 in the LeRobot dataset DS? Then the export stays AV1, because LeRobot merges only
+    datasets whose videos have the same codec. All others become H.264, which every player reads."""
+    info = (ds.features or {}).get(video_key)
+    said = {**(info.get("info") or {}), **(info.get("video_info") or {})} if isinstance(info, dict) else {}
+    if ds.fmt != "lerobot" or str(said.get("video.codec")).lower() != "av1":
+        return False
+    import av
+
+    try:
+        av.codec.Codec(_ENCODERS["av1"][0], "w")
+    except ValueError:       # av.codec.UnknownCodecError: this build of PyAV can't write it
+        return False
+    if "SVT_LOG" not in os.environ:            # errors only: it prints its settings for every file
+        os.environ["SVT_LOG"] = "1"
+        if os.name == "nt":                    # there it reads the settings of an older C library, which Python doesn't fill
+            import ctypes
+
+            with contextlib.suppress(OSError, AttributeError):
+                ctypes.CDLL("msvcrt")._putenv(b"SVT_LOG=1")
+    return True
+
+
 class _VideoPacker:
     """Packs multiple episodes' frames for one camera into chunked LeRobot v3 MP4 files."""
 
-    def __init__(self, out_dir: str, video_key: str, fps: float, chunk_size: int, max_frames_per_file: int):
+    def __init__(self, out_dir: str, video_key: str, fps: float, chunk_size: int, max_frames_per_file: int,
+                 av1: bool = False):
         self.out_dir = out_dir
         self.video_key = video_key
+        self.codec = "av1" if av1 else "h264"
         self.fps = fps
         self.whole_fps = float(fps).is_integer()
         self.tick = Fraction(1, int(fps)) if self.whole_fps else Fraction(1, 90000)
@@ -233,12 +265,15 @@ class _VideoPacker:
         if not inside(os.path.realpath(path), os.path.realpath(self.out_dir)):
             raise ValueError(f"camera name {self.video_key!r} points outside the export folder")
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        if min(self.width, self.height) < 64:      # the AV1 encoder takes no smaller picture
+            self.codec = "h264"
+        encoder, options = _ENCODERS[self.codec]
         self.container = av.open(path, "w")
         self.stream = s = self.container.add_stream(
-            "libx264", rate=int(self.fps) if self.whole_fps else Fraction(self.fps).limit_denominator(10000))
+            encoder, rate=int(self.fps) if self.whole_fps else Fraction(self.fps).limit_denominator(10000))
         s.time_base = self.tick
         s.width, s.height, s.pix_fmt = self.width, self.height, "yuv420p"
-        s.options = {"crf": "23", "g": "2"}
+        s.options = dict(options)
         self.frame_offset = 0
 
     def append_episode(self, frames: Iterator[np.ndarray], n: int) -> dict[str, Any]:
@@ -392,6 +427,13 @@ def _free_sibling(path: str, label: str) -> str:
     return p
 
 
+def _left_behind(path: str) -> list[str]:
+    """What exports to `path` that were killed left next to it, see _free_sibling."""
+    parent, name = os.path.split(path)
+    return sorted(os.path.join(parent, f) for f in os.listdir(parent) if f.startswith(f".{name}.lampic-")) \
+        if os.path.isdir(parent) else []
+
+
 def _delete(folder: str) -> bool:
     """Delete a folder with everything in it, read-only files too (Windows refuses those at first). False when
     something is left."""
@@ -409,22 +451,37 @@ def _delete(folder: str) -> bool:
     return not os.path.lexists(folder)
 
 
+def _move(src: str, dst: str, patience_s: float = 2.0) -> None:
+    """Rename a folder. Windows refuses while another program has a file in it open, and a virus scanner opens every
+    new file for a moment, so try again for a while."""
+    until = time.monotonic() + patience_s
+    while True:
+        try:
+            return os.rename(src, dst)
+        except PermissionError:
+            if time.monotonic() >= until:
+                raise
+            time.sleep(0.05)
+
+
 def _swap_in(new: str, out: str) -> None:
     """Put the finished export NEW in the place of OUT, then delete what OUT held."""
     old = _free_sibling(out, "old")
+    held = "Another program may have a file in it open. Close it and export again. The old export is unchanged"
     try:
-        os.rename(out, old)
+        _move(out, old)
     except PermissionError as e:
-        raise PermissionError(f"could not replace {out} ({e.strerror}). Another program may have a file in it open. "
-                              "Close it and export again. The old export is unchanged") from e
+        raise PermissionError(f"could not replace {out} ({e.strerror}). {held}") from e
     try:
-        os.rename(new, out)
+        _move(new, out)
     except BaseException as e:
         try:
-            os.rename(old, out)
+            _move(old, out)
         except OSError as e2:
             raise OSError(f"could not move the new export into place ({e}), and could not move the old one back "
                           f"({e2}). Nothing is lost: the old export is in {old}") from e
+        if isinstance(e, PermissionError):
+            raise PermissionError(f"could not move the new export to {out} ({e.strerror}). {held}") from e
         raise
     if not _delete(old):
         _note(f"the new export is in place, but part of the old one could not be deleted. It is in {old}")
@@ -453,6 +510,9 @@ def export_lerobot_v3(
     if not kept:
         raise ValueError("no episodes remain to export")
     out = os.path.realpath(out_dir)
+    if left := _left_behind(out):
+        _note(f"an earlier export was stopped before it was done and left {', '.join(left)}. Delete that when no other "
+              "export is running")
     target = _free_sibling(out, "new") if replacing else out
     try:
         manifest = _write_v3(ds, kept, target, source=source, chunk_size=chunk_size,
@@ -523,7 +583,8 @@ def _write_v3(ds: Dataset, kept: list[Episode], out_dir: str, *, source: str, ch
         _note("the source names no task for these episodes, so their task text is 'default'")
 
     os.makedirs(os.path.join(out_dir, "meta", "episodes", "chunk-000"), exist_ok=True)
-    packers = {vk: _VideoPacker(out_dir, vk, fps, chunk_size, max_frames_per_video) for vk in cams}
+    _write_json(os.path.join(out_dir, "meta", MANIFEST), {"finished": False})    # should it stop now, it can be replaced
+    packers = {vk: _VideoPacker(out_dir, vk, fps, chunk_size, max_frames_per_video, _keeps_av1(ds, vk)) for vk in cams}
     video_fixes: list[dict[str, Any]] = []
     ep_rows: list[dict[str, Any]] = []
     tables: list[pa.Table] = []
@@ -644,7 +705,7 @@ def _features(ep: Episode, signals: list[str], packers: dict[str, _VideoPacker],
                 "video.height": pk.height,
                 "video.width": pk.width,
                 "video.channels": 3,
-                "video.codec": "h264",
+                "video.codec": pk.codec,
                 "video.pix_fmt": "yuv420p",
                 "has_audio": False,
             },

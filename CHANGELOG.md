@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.7.5
+
+- `watch <folder>` beside `lerobot-record`: good takes of a LeRobot v3 dataset were marked FAIL with "Parquet magic
+  bytes not found in footer", because LeRobot keeps its files open until the recording ends. They are now checked
+  after that, and a watch that ends before the recorder says which takes it did not check. If you threw takes away
+  because of this message, please check them again with `lampic audit`. `watch --record` was not affected.
+- Robots that move are no longer called "not moving" because of a joint name such as `robot_q_current`, or because only
+  one joint of many (a lift, say) is moving. If an audit called a humanoid or a robot with a lift still, run it again.
+  Sudden jumps in joints named like `robot_q_current` are now reported. They were skipped before.
+- `export`: an episode whose timestamps don't start at 0, with a video that has one picture more or less than rows, got
+  its last picture in every row. An export that was stopped half way can be replaced with `--overwrite` again, and the
+  next export names the folder that a stopped `--overwrite` left behind.
+- `export` keeps AV1 video as AV1. It used to write H.264, and LeRobot then refused to merge the export with a new
+  recording of the same robot. Other videos are still written as H.264.
+- `export --quarantine` refuses verdicts of another dataset from audits before 0.7.3 too, by the name of the dataset.
+- `audit`: when nothing could be read, verdicts of an earlier audit in the same folder are renamed to
+  `quarantine.previous.json`, so that `lampic report` no longer accepts episodes because of them.
+- `report` on a batch reads no file outside the audit folder.
+- HDF5: one task text per row is kept. It used to become "default".
+- HDF5: a clock that counts from when the computer or camera was switched on could be read 1000 times too slow or more,
+  and good takes were then called "not moving". A folder can be typed in any capitals, or reached through a link, when
+  its files link to each other by full path. An index file, an episode that others link to, or a dead link that
+  Lampic doesn't need no longer costs episodes. Two more spellings of a link to a file elsewhere are refused.
+- MCAP: a take whose commands are missing for more than half of its length fails. Commands or joint readings that stop
+  while the robot moves on are named, and when one arm stops reporting, what the other arm did is kept. Two arms
+  called `arm_l` and `arm_r` get their own joint names.
+- Four faults that 0.7.3 and 0.7.4 missed are found again: an arm that never moves, in a dataset where a joint that is
+  never used flickers a little; a frozen encoder when the arm follows its commands 0.2 seconds late or more, or when
+  the commands have names of their own such as `elbow.cmd`; and a gripper that rests on another scale in one episode.
+- A gripper with a name like `left_joint_6` that closes on an object is no longer called a frozen sensor. Lampic now
+  tells such a joint by what it does, stopping at the same width in several episodes while its command goes on, and
+  `--gripper NAME` counts for this check too. A gripper that rests closed is not called another scale any more.
+- Fewer good episodes are held back. If `audit` failed a dataset because of one of these, run it again:
+  - Columns that hold a table per frame, such as a 3x1x1 or 5x3 shape, could be called unreadable. A shape of `[-1]`
+    in `info.json` was called a wrong size.
+  - A torque of 0 is a reading, not a dead sensor. Hand positions of 0 are no lost message when a column such as
+    `observation.hand_valid` says that the hand was not found.
+  - A walking command that hops around 0 at the edge of a joystick's dead zone, or a short push on that stick, is no fault.
+  - A joint that stops while its command goes on, and later moves on from the same place, gets a warning that it was
+    blocked. A sensor that comes back somewhere else is still called frozen.
+  - Two quaternions in one column are read one by one. `gripper` and `gripper_cmd` count as one joint.
+- A label or log column without values, such as `complementary_info.progress`, is a warning. It used to fail every episode.
+- A few black pictures at the start or end of an episode, less than a second, are a warning that says how much to cut.
+  They used to fail the episode, and `watch` called the take bad while the camera was still waking up.
+- A joint stream faster than 50 Hz that is a few hundredths of a second late now and then gets a warning. It used to fail.
+- RLDS: episodes that a shard lacks are named, by the counts in `dataset_info.json`.
+- Zarr: a store that leaves out its all-zero chunks, as zarr 3 does, is no longer called incomplete. A missing chunk is
+  still an error when the rows right next to it are not zeros.
+- A cut-off `.mkv` or `.webm` video is an error, like a cut-off `.mp4`.
+- Windows: an export waits up to 2 seconds when another program, such as a virus scanner, holds one of its files, and
+  `watch` lets go of a take's video once the take is checked, so the take can be deleted right away.
+
 ## 0.7.4
 
 - `export`: LeRobot's own tools now work on an exported dataset. `lerobot-edit-dataset` stopped with

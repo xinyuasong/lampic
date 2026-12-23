@@ -173,19 +173,48 @@ def _table(topic: str, msgs: list, index: int, findings: list[Finding]) -> tuple
     return np.array([m[0] for m in msgs], dtype=np.int64), x, list(names)
 
 
+def _to_the_end(t: np.ndarray, end: int) -> np.ndarray:
+    """The times T, continued at their own pace to END when they stop over a second before it."""
+    step = int(np.median(np.diff(t))) if len(t) > 1 else 0
+    return np.r_[t, np.arange(t[-1] + step, end + 1, step)] if step > 0 and end - t[-1] > 1e9 else t
+
+
 def _side_by_side(topics: list[str], joints: dict[str, list], at: np.ndarray | None, index: int,
                   findings: list[Finding]) -> tuple[np.ndarray, np.ndarray, list[str], int]:
-    """The columns of TOPICS next to each other, at the times AT (None: those of the first topic). A row holds the
-    latest message of each topic at that time. Returns (times, rows, names, time from which every topic has one)."""
+    """The columns of TOPICS next to each other, at the times AT (None: those of the first topic, to the end of the
+    last one). A row holds the latest message of each topic at that time. Returns (times, rows, names, time from
+    which every topic has one)."""
     tables = [_table(t, joints[t], index, findings) for t in topics]
-    at = tables[0][0] if at is None else at
+    at = _to_the_end(tables[0][0], max(int(t[-1]) for t, _, _ in tables)) if at is None else at
+    plain = [c for _, _, n in tables for c in n]
+    repeated = len(set(plain)) < len(plain)
     cols, names = [], []
     for topic, (t, x, n) in zip(topics, tables, strict=True):
         i = np.searchsorted(t, at, side="right") - 1
         cols.append(np.where((i >= 0)[:, None], x[np.maximum(i, 0)], np.nan))
         side = "_".join(m[0].strip("_") for m in _SIDE.finditer(topic))
-        names += [f"{side}_{c}" for c in n] if len(topics) > 1 and side.lower() not in str(n[0]).lower() else n
+        names += [f"{side}_{c}" for c in n] if repeated or (len(topics) > 1 and side.lower() not in str(n[0]).lower()) else n
     return at, np.concatenate(cols, axis=1), names, max(int(t[0]) for t, _, _ in tables)
+
+
+def _stops_early(topic: str, times: np.ndarray, t_ns: np.ndarray, state: np.ndarray, what: str, index: int) -> Finding | None:
+    """A joint or command topic (message times TIMES) that falls silent while the robot moves on. A topic that also
+    paused in the middle may only send changes, so its last message still holds."""
+    gaps = np.diff(times)
+    quiet = int(t_ns[-1] - times[-1])
+    if len(gaps) < 3 or quiet <= max(1e9, 5 * np.median(gaps), 2 * gaps.max()):
+        return None
+    if len(gaps) < 10 and not (5e6 <= np.median(gaps) <= 2e8 and gaps.max() < 2 * np.median(gaps)):
+        return None          # a few messages: a stream that died at once, or goals sent one by one?
+    after = state[t_ns > times[-1] + 0.5e9]        # an arm needs a moment to reach its last command
+    if not len(after) or not (np.ptp(after, axis=0) > 0.1 * np.ptp(state, axis=0)).any():
+        return None
+    late, span = max(0, int(times[0] - t_ns[0])), max(1, int(t_ns[-1] - t_ns[0]))
+    most = late + quiet > span / 2
+    return Finding("schema", "schema.topic_stops_early", ERROR if most else WARN,
+                   f"{topic}: the {what} stop {quiet / 1e9:.1f} s before the end while the robot moves on, so those rows "
+                   "repeat the last one" + (f". They also start {late / 1e9:.1f} s late" if late > 1e9 else "")
+                   + (f", so more than half of the recording has no {what}" if most else ""), episode=index, value=quiet / 1e9)
 
 
 def _coverage(topic: str, times: np.ndarray, span: float, index: int) -> Finding | None:
@@ -283,15 +312,22 @@ def load_mcap_file(path: str, index: int, state_topic=None, action_topic=None,
             A, action_names = A[:, [action_names.index(c) for c in state_names]], state_names
         signals["action"], columns["action"] = A, list(action_names)
         begin = max(begin, first)
-    else:
+    for topic in [*states, *actions]:
+        times = np.sort(np.array([m[0] for m in joints[topic]], dtype=np.int64))
+        silent = _stops_early(topic, times, t_ns, S, "commands" if topic in actions else "joint readings", index)
+        if silent:
+            findings.append(silent)
+    if not actions:
         note("schema.no_action_topic", WARN, "no action/command topic found; action-vs-state checks skipped")
 
     # the first readings come before the first command (or before the other arm's first reading): no row to train on
     skip = int(np.searchsorted(t_ns, begin))
     if 0 < skip < len(t_ns):
         late = (begin - t_ns[0]) / 1e9
-        note("schema.rows_before_command", WARN if late > 1.0 else INFO,
-             f"the first {skip} readings ({late:.2f} s) came before every topic had started, so they were left out")
+        most = skip > len(t_ns) / 2
+        note("schema.rows_before_command", ERROR if most else WARN if late > 1.0 else INFO,
+             f"the first {skip} readings ({late:.2f} s) came before every topic had started, so they were left out"
+             + (". That is more than half of the recording" if most else ""))
         t_ns, signals = t_ns[skip:], {k: x[skip:] for k, x in signals.items()}
     t = (t_ns - t_ns[0]) / 1e9
     dt = np.diff(t)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..context import Context
+from ..context import Context, lone_motion, travelling
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
 from ._util import model_input
 
@@ -120,6 +120,7 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
                min_tail_frac: float = 0.25, max_idle_share: float = 0.5) -> list[Finding]:
     out = []
     n_idle = n_all = 0
+    travels = {f: travelling(ds, ctx, f) for f in ("observation.state", "action") if f in ctx.scales}
     for ep in ds.episodes:
         m = ctx.motion.get(ep.index)
         if m is None or ep.length < 5 or (ep.state is None and ep.action is None):
@@ -137,6 +138,7 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
         base = getattr(ctx, "base", {}).get(ep.index)
         if base is not None and len(base) == len(idle):
             idle &= ~base   # a mobile base driving (constant velocity command) is not waiting
+        idle &= ~lone_motion(ep, ctx, travels, deadband)   # one joint moving on its own, which the mean over many joints hides
         n = ep.length
         frac_idle = float(idle.mean())
         n_idle += int(idle.sum())

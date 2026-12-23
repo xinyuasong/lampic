@@ -39,6 +39,12 @@ def _strip(name: str) -> str:
     return name.lower()
 
 
+def same_joints(state_names, action_names) -> bool:
+    """Do both sides name the same joints in the same order? 'gripper' and 'gripper_cmd' are one joint."""
+    s, a = ([_ROLE.sub("", _strip(x)) for x in names] for names in (state_names, action_names))
+    return all(s) and s == a
+
+
 def paired_spaces(state_names, action_names) -> bool:
     """Is action[j] meant to drive state[j]? False when both sides carry real names and share
     almost none of them (end-effector deltas vs joint state, as in Bridge/RT-1): then pairing
@@ -52,9 +58,13 @@ def paired_spaces(state_names, action_names) -> bool:
         # one side unnamed: paired unless the named side says it is a delta / velocity / end-effector command
         named = action_names if generic(s) else state_names
         return not any(DELTA_NAME.search(x) or "terminate" in x.lower() for x in named)
-    return len(set(s) & set(a)) >= len(a) / 2
+    if len(set(s) & set(a)) >= len(a) / 2:
+        return True
+    # 'elbow.pos' and 'elbow.cmd' (or 'elbow_goal') in the same order: the reading and the command of one joint
+    return same_joints(state_names, action_names)
 
 
+_ROLE = re.compile(r"([._\s-](pos|position|state|meas|measured|actual|cmd|command|commanded|goal|target|des|desired|ref))+$")
 DELTA_NAME = re.compile(r"(delta|vel|velocity|twist|world_vector|rel_)", re.I)
 # orientation channels: quaternion parts flip sign as a whole (q and -q are the same rotation) and
 # rotation-matrix / axis-angle parts are coupled by geometry, so jumps and cross-correlations there
@@ -82,6 +92,23 @@ def discrete_channel(x: np.ndarray, max_levels: int = 3) -> bool:
     return top >= 0.98 * len(fx)
 
 
+def _reached_later(ds, within_s: float = 0.6, close: float = 0.25) -> bool:
+    """Do the readings arrive where the command pointed, up to WITHIN_S later? A target position that a slow arm
+    follows also fits the change of the reading better than the reading itself, like a speed, but it has the size
+    of the reading and leaves almost nothing over (under CLOSE of the joint's spread) at the right delay."""
+    left = []
+    for e in ds.episodes[:: max(1, len(ds.episodes) // 50)]:
+        S, A = e.state, e.action
+        if S is None or A is None or S.shape[1] != A.shape[1] or e.length < 30:
+            continue
+        spread = np.nanstd(S, axis=0)
+        ok = spread > 1e-9
+        delays = range(0, min(int(within_s * e.fps) + 1, e.length // 3))
+        off = np.min([np.nanstd(S[k:] - A[:len(A) - k], axis=0) for k in delays], axis=0)
+        left += (off[ok] / spread[ok]).tolist()
+    return bool(left) and float(np.median(left)) < close
+
+
 def action_is_delta(ds) -> bool:
     """True when the action is a velocity or step command rather than a target position: across
     the dataset, action[j] follows the change of state[j] much better than state[j] itself.
@@ -105,7 +132,8 @@ def action_is_delta(ds) -> bool:
             if np.isfinite(cp) and np.isfinite(cv):
                 pos.append(cp)
                 vel.append(cv)
-    out = bool(vel) and float(np.median(vel)) > 0.5 and float(np.median(vel)) > float(np.median(pos)) + 0.2
+    out = bool(vel) and float(np.median(vel)) > 0.5 and float(np.median(vel)) > float(np.median(pos)) + 0.2 \
+        and not _reached_later(ds)
     with contextlib.suppress(AttributeError):
         ds._action_is_delta = out
     return out
@@ -196,6 +224,7 @@ def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str
     that is out of view, next to a 0/1 column such as 'observation.hands.valid').
 
     Returns ({episode: (T, D) bool mask of such zeros}, [(side or 'all', flag column, share of frames)]).
+    The flag may also be a confidence between 0 and 1, where 0 means "not found".
     A flag counts only when it lines up with the zeros over the whole dataset: at least 90% of the flagged
     frames are zeros for that side, and it explains at least half of that side's zeros. The flag may be
     read at the same frame or one later (an action that is the next frame's pose). Zeros the flag does
@@ -228,7 +257,7 @@ def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str
     if not groups:
         return cache[feat]
 
-    # 0/1 columns named like a "found" flag, by the side they speak for
+    # columns from 0 to 1 named like a "found" flag, by the side they speak for
     flags: list[tuple[str, str, int]] = []
     for key in sorted({k for e in eps for k in e.signals}):
         cn = next((e.names.get(key) for e in eps if e.names.get(key)), None) or []
@@ -238,7 +267,7 @@ def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str
                 continue
             cols = [e.signals[key][:, c] for e in eps
                     if key in e.signals and e.signals[key].ndim == 2 and e.signals[key].shape[1] > c]
-            if len(cols) == len(eps) and all(np.isin(x, (0.0, 1.0)).all() for x in cols):
+            if len(cols) == len(eps) and all(((x >= 0) & (x <= 1)).all() for x in cols):
                 flags.append((side_of(str(n)) or side_of(key) or "all", key, c))
 
     for g, cols in groups.items():

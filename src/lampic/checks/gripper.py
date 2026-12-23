@@ -134,6 +134,7 @@ SPLIT_LAYOUTS = {"libero": (8, 6, 7, 6)}
 
 
 def gripper_joints(ds: Dataset, names: list[str], explicit: list[str] | None = None) -> list[int]:
+    explicit = explicit or ds.grippers
     if explicit:
         return [i for i, n in enumerate(names) if n in explicit or str(i) in explicit]
     named = [i for i, n in enumerate(names) if is_gripper(n)]
@@ -325,7 +326,11 @@ def _cmd_still(g: dict, k) -> bool:
     gripper span there means 'unused', not 'other units' (a command logged in other units still
     moves through the grasp, just over a smaller range)."""
     cs = g.get("cmd_spans") or {}
-    return k in cs and cs[k][2] < 0.01
+    if k not in cs:
+        return False
+    # no unit is 2000 times another: that is a command at rest whose last digit flickers
+    usual = float(np.median([hi - lo for lo, hi, _ in cs.values()]))
+    return cs[k][2] < 0.01 or cs[k][1] - cs[k][0] < usual / 2000
 
 
 def _cmd_full_range(g: dict, k, meas_ratio: float) -> bool:
@@ -396,8 +401,15 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
         typical = float(np.median([w for k, w in widths.items() if w > 0 and not _cmd_still(g, k)]
                                   or [w for w in widths.values() if w > 0] or [0.0]))
         mags = {k: max(abs(lo), abs(hi)) for k, (lo, hi) in g["spans"].items()}
+        used = [mags[k] for k in widths if not _cmd_still(g, k)]
         if typical > 0 and len(widths) >= 4:
             for k, w in widths.items():
+                if len(used) >= 2 and _cmd_still(g, k) and mags[k] > 10 * float(np.median(used)):
+                    out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
+                                       f"gripper '{label_name}' rests at {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here, "
+                                       f"while it stays under {max(used):.3g} in the episodes that use it: this episode uses a "
+                                       "different scale", episode=k, joint=name, value=mags[k] / float(np.median(used))))
+                    continue
                 # unit mix-ups are 57x (rad/deg) to 100x (0..1/0..100), in the values as well as in the span
                 if w > 0 and w / typical > 10 and mags[k] > 10 * float(np.median([m for i, m in mags.items() if i != k])):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,

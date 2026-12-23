@@ -259,14 +259,68 @@ def load_zarr(path: str, episodes=None, max_episodes=None, fps: float | None = N
     if max_episodes is not None:
         ids = ids[:max_episodes]
 
+    whole: dict[str, tuple[np.ndarray, set[tuple[int, ...]]]] = {}
+    zeros: dict[tuple, bool] = {}
+
+    def look(k: str) -> tuple[np.ndarray, set[tuple[int, ...]]]:
+        """Which values of array K are the fill value, and the chunks that aren't there."""
+        if k not in whole:
+            gone: list[str] = []
+            x = _read(store, f"data/{k}", missing=gone)
+            absent = {tuple(map(int, c.split("."))) for c in gone}
+            blank = np.isclose(x.astype(np.float64), float(metas[k]["fill_value"]), rtol=0, atol=0, equal_nan=True)
+            whole[k] = blank, absent
+        return whole[k]
+
+    def was_lost(k: str, name: str, i: int) -> bool:
+        """Was the chunk NAME of array K lost, for episode I? A store may leave out a chunk that holds only the fill
+        value. Such a stretch of zeros hardly ever starts and ends right at the edges of a chunk, so the rows next to
+        it in the episode are zeros as well. Where the episode has no such rows, it depends on whether these columns
+        have rows of zeros at all, as a reward has and joint positions don't."""
+        if metas[k].get("fill_value") is None:           # nothing says what a chunk that isn't there would hold
+            return True
+        blank, absent = look(k)
+        at, chunks = tuple(map(int, name.split("."))), [int(c) for c in metas[k]["chunks"]]
+        columns = tuple(slice(c * w, (c + 1) * w) for c, w in zip(at[1:], chunks[1:], strict=True))
+        beside = []
+        for way in (-1, 1):
+            c = at[0]
+            while (c, *at[1:]) in absent and 0 <= c * chunks[0] < len(blank):
+                c += way
+            row = c * chunks[0] if way > 0 else (c + 1) * chunks[0] - 1
+            if starts[i] <= row < ends[i]:
+                beside.append(bool(blank[(row, *columns)].all()))
+        if beside:
+            return not any(beside)
+        if (k, at[1:]) not in zeros:
+            here = ~np.isin(np.arange(len(blank)) // chunks[0], [c[0] for c in absent if c[1:] == at[1:]])
+            zeros[k, at[1:]] = bool(blank[(here, *columns)].all(axis=tuple(range(1, blank.ndim))).any())
+        return not zeros[k, at[1:]]
+
+    def never_written(k: str) -> bool:
+        """An array beside the joints and commands without a single chunk: all zeros, or not recorded."""
+        if k == "action" or k in state_keys or metas[k].get("fill_value") is None:
+            return False
+        return len(look(k)[1]) == int(np.prod([-(-n // c) for n, c in zip(metas[k]["shape"], metas[k]["chunks"], strict=True)]))
+
+    empty: set[str] = set()
+
     def signal(k: str, i: int) -> np.ndarray:
         a, b = int(starts[i]), int(ends[i])
         gone: list[str] = []
         x = _read(store, f"data/{k}", (a, b), gone).reshape(b - a, -1).astype(np.float64)
-        if gone:
-            findings.append(Finding("schema", "schema.missing_file", ERROR,
-                                    f"data/{k}: {len(gone)} of its files are missing (chunk {gone[0]}), so part of this "
-                                    "episode reads as zeros", episode=i))
+        if gone and never_written(k):
+            if k not in empty:
+                findings.append(Finding("schema", "schema.zarr", INFO,
+                                        f"data/{k} has no file with values, so it reads as {metas[k]['fill_value']} everywhere"))
+            empty.add(k)
+        elif gone:
+            lost = [c for c in gone if was_lost(k, c, i)]
+            if lost or k == "action" or k in state_keys:
+                findings.append(Finding("schema", "schema.missing_file", ERROR if lost else WARN,
+                                        f"data/{k}: {len(lost or gone)} of its files are missing (chunk {(lost or gone)[0]}), so "
+                                        "part of this episode reads as zeros"
+                                        f"{'' if lost else '. That is fine if they held only zeros'}", episode=i))
         return x
 
     def column_names(k: str, width: int) -> list[str]:

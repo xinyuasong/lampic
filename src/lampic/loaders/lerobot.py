@@ -124,17 +124,24 @@ def _load_stats(root: str) -> dict[str, dict[str, np.ndarray]]:
 
 
 def _to_matrix(col) -> np.ndarray:
-    """Turn a parquet column of fixed-size lists (or scalars) into a float (T, D) array."""
+    """Turn a parquet column of numbers, lists or tables (lists of lists, shape [5, 3]) into a float (T, D) array."""
     import pyarrow as pa
+    import pyarrow.compute as pc
 
     if isinstance(col, pa.ChunkedArray):
         col = col.combine_chunks()
     n = len(col)
-    if n and pa.types.is_fixed_size_list(col.type) and pa.types.is_fixed_size_list(col.type.value_type):
-        flat = col  # nested fixed-size lists, e.g. shape [24, 3]: flatten to (T, 72)
-        while pa.types.is_fixed_size_list(flat.type):
-            flat = flat.flatten()
-        return np.asarray(flat.to_numpy(zero_copy_only=False), dtype=np.float64).reshape(n, -1)
+
+    def is_list(t) -> bool:
+        return pa.types.is_fixed_size_list(t) or pa.types.is_list(t) or pa.types.is_large_list(t)
+
+    if n and is_list(col.type) and is_list(col.type.value_type):
+        while is_list(col.type):
+            sizes = pc.unique(pc.list_value_length(col))
+            if col.null_count or len(sizes) != 1:
+                raise ValueError("its rows are not all of one shape")
+            col = col.flatten()
+        return np.asarray(col.to_numpy(zero_copy_only=False), dtype=np.float64).reshape(n, -1)
     arr = col.to_numpy(zero_copy_only=False)
     if len(arr) == 0:
         return np.zeros((0, 0))
@@ -213,8 +220,8 @@ def _episode_from_table(
                 episode=ep_index))
             continue
         shape = spec.get("shape") or [m.shape[1]]
-        # variable-size feature (shape like [null]): nothing to compare
-        want = m.shape[1] if any(not isinstance(d, (int, float)) for d in shape) else int(np.prod(shape))
+        # variable-size feature (shape like [null] or [-1]): nothing to compare
+        want = m.shape[1] if any(not isinstance(d, (int, float)) or d < 0 for d in shape) else int(np.prod(shape))
         if m.shape[1] != want:
             findings.append(Finding(
                 "schema", "schema.shape_mismatch", ERROR,
