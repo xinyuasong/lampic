@@ -186,8 +186,26 @@ def check_pose_targets(ds: Dataset, ctx: Context) -> list[Finding]:
     return out
 
 
+def _stick_commands(ds: Dataset, min_frames: int = 200) -> dict[int, tuple[float, float]]:
+    """{action channel: (edge, step)} for commands that rest at exactly 0, like a stick that drives a base.
+    EDGE is where the stick's dead zone ends: near it the command hops between 0 and that value without a message
+    being lost. STEP is a large change per frame while the stick is held (0 if that is too rare)."""
+    mats = [(e.fps, e.action) for e in ds.episodes if e.action is not None and e.action.ndim == 2 and len(e.action)]
+    out = {}
+    for j in range(min((a.shape[1] for _, a in mats), default=0)):
+        x = np.concatenate([a[:, j] for _, a in mats])
+        size = np.abs(x[np.isfinite(x) & (x != 0)])
+        rests = sum(b - a + 1 for fps, m in mats for a, b in _runs(m[:, j] == 0) if b - a + 1 >= fps)
+        if len(size) and rests >= 0.2 * len(x):
+            held = np.concatenate([np.abs(np.diff(m[:, j]))[(m[1:, j] != 0) | (m[:-1, j] != 0)] for _, m in mats])
+            held = held[np.isfinite(held)]
+            out[j] = float(np.percentile(size, 1)), float(np.percentile(held, 95)) if len(held) >= min_frames else 0.0
+    return out
+
+
 def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
+    sticks = _stick_commands(ds)
     # frames where a pose target sits at exactly (0, 0, 0): check_pose_targets explains them, so the
     # jump onto or off that placeholder is not also called a teleport
     zero_runs = {feat: _pose_zero_runs(ds, feat) for feat in ("action", "observation.state")}
@@ -235,6 +253,8 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 # a normal step is judged while the robot moves: a robot that waits between moves
                 # (a policy thinking, an operator pausing) would otherwise make every move look like a spike
                 p99 = max(s.dabs_p99, float(mp99[j])) if mp99 is not None and j < len(mp99) else s.dabs_p99
+                edge, held = sticks.get(j, (0.0, 0.0)) if feat == "action" else (0.0, 0.0)
+                p99 = max(p99, held)
                 rate_like = is_rate(str(nm[j])) if j < len(nm) else False
                 d = np.diff(x)
                 missing = gone[:, j] if gone is not None else np.zeros(len(x), dtype=bool)
@@ -255,7 +275,7 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                     if b - a + 1 > 3 or a == 0 or b == len(x) - 1:
                         continue
                     l, r = x[a - 1], x[b + 1]
-                    if abs(l) > away and abs(r) > away and np.sign(l) == np.sign(r):
+                    if min(abs(l), abs(r)) > max(away, 2 * edge) and np.sign(l) == np.sign(r):
                         out.append(Finding("spikes", "spikes.zero_dropout", ERROR,
                                            f"{feat} '{nm[j]}' reads exactly 0.0 for {b - a + 1} frame(s) between {l:.3g} and {r:.3g}: dropped encoder read",
                                            episode=ep.index, frames=(int(a), int(b)), joint=nm[j], value=float(l)))
@@ -272,6 +292,8 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                             if abs(after - before) < 0.25 * min(abs(d[i]), abs(d[i + k])) + (k + 1) * p99:
                                 peak = x[i + 1: i + k + 1]
                                 zero = bool(np.all(peak == 0.0))
+                                if zero and min(abs(before), abs(after)) <= 2 * edge:
+                                    continue
                                 code = "spikes.zero_dropout" if zero else "spikes.glitch"
                                 what = "drops to exactly 0.0" if zero else f"jumps by {d[i]:+.3g}"
                                 out.append(Finding("spikes", code, ERROR,

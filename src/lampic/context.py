@@ -136,7 +136,7 @@ def is_rate(name: str) -> bool:
         words = {w.lower() for w in _WORD.findall(part)}
         if words & _POSITION_WORDS and not words & _MOTOR_WORDS:
             part = _CURRENT.sub("", part)
-        if RATE_LIKE.search(part):
+        if RATE_LIKE.search(part) or "tau" in words:
             return True
     return False
 

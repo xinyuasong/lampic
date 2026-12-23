@@ -39,6 +39,12 @@ def _strip(name: str) -> str:
     return name.lower()
 
 
+def same_joints(state_names, action_names) -> bool:
+    """Do both sides name the same joints in the same order? 'gripper' and 'gripper_cmd' are one joint."""
+    s, a = ([_ROLE.sub("", _strip(x)) for x in names] for names in (state_names, action_names))
+    return all(s) and s == a
+
+
 def paired_spaces(state_names, action_names) -> bool:
     """Is action[j] meant to drive state[j]? False when both sides carry real names and share
     almost none of them (end-effector deltas vs joint state, as in Bridge/RT-1): then pairing
@@ -55,8 +61,7 @@ def paired_spaces(state_names, action_names) -> bool:
     if len(set(s) & set(a)) >= len(a) / 2:
         return True
     # 'elbow.pos' and 'elbow.cmd' (or 'elbow_goal') in the same order: the reading and the command of one joint
-    joints = [_ROLE.sub("", x) for x in s]
-    return all(joints) and joints == [_ROLE.sub("", x) for x in a]
+    return same_joints(state_names, action_names)
 
 
 _ROLE = re.compile(r"([._\s-](pos|position|state|meas|measured|actual|cmd|command|commanded|goal|target|des|desired|ref))+$")
@@ -219,6 +224,7 @@ def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str
     that is out of view, next to a 0/1 column such as 'observation.hands.valid').
 
     Returns ({episode: (T, D) bool mask of such zeros}, [(side or 'all', flag column, share of frames)]).
+    The flag may also be a confidence between 0 and 1, where 0 means "not found".
     A flag counts only when it lines up with the zeros over the whole dataset: at least 90% of the flagged
     frames are zeros for that side, and it explains at least half of that side's zeros. The flag may be
     read at the same frame or one later (an action that is the next frame's pose). Zeros the flag does
@@ -251,7 +257,7 @@ def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str
     if not groups:
         return cache[feat]
 
-    # 0/1 columns named like a "found" flag, by the side they speak for
+    # columns from 0 to 1 named like a "found" flag, by the side they speak for
     flags: list[tuple[str, str, int]] = []
     for key in sorted({k for e in eps for k in e.signals}):
         cn = next((e.names.get(key) for e in eps if e.names.get(key)), None) or []
@@ -261,7 +267,7 @@ def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str
                 continue
             cols = [e.signals[key][:, c] for e in eps
                     if key in e.signals and e.signals[key].ndim == 2 and e.signals[key].shape[1] > c]
-            if len(cols) == len(eps) and all(np.isin(x, (0.0, 1.0)).all() for x in cols):
+            if len(cols) == len(eps) and all(((x >= 0) & (x <= 1)).all() for x in cols):
                 flags.append((side_of(str(n)) or side_of(key) or "all", key, c))
 
     for g, cols in groups.items():

@@ -32,6 +32,15 @@
 - A gripper with a name like `left_joint_6` that closes on an object is no longer called a frozen sensor. Lampic now
   tells such a joint by what it does, stopping at the same width in several episodes while its command goes on, and
   `--gripper NAME` counts for this check too. A gripper that rests closed is not called another scale any more.
+- Fewer good episodes are held back. If `audit` failed a dataset because of one of these, run it again:
+  - Columns that hold a table per frame, such as a 3x1x1 or 5x3 shape, could be called unreadable. A shape of `[-1]`
+    in `info.json` was called a wrong size.
+  - A torque of 0 is a reading, not a dead sensor. Hand positions of 0 are no lost message when a column such as
+    `observation.hand_valid` says that the hand was not found.
+  - A walking command that hops around 0 at the edge of a joystick's dead zone, or a short push on that stick, is no fault.
+  - A joint that stops while its command goes on, and later moves on from the same place, gets a warning that it was
+    blocked. A sensor that comes back somewhere else is still called frozen.
+  - Two quaternions in one column are read one by one. `gripper` and `gripper_cmd` count as one joint.
 - A label or log column without values, such as `complementary_info.progress`, is a warning. It used to fail every episode.
 - A few black pictures at the start or end of an episode, less than a second, are a warning that says how much to cut.
   They used to fail the episode, and `watch` called the take bad while the camera was still waking up.

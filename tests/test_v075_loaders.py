@@ -10,6 +10,7 @@ import sys
 from fractions import Fraction
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -20,6 +21,7 @@ from lampic.engine import run_audit  # noqa: E402
 from lampic.live.hooks import watch_folder  # noqa: E402
 from lampic.live.supervisor import LiveSupervisor  # noqa: E402
 from lampic.loaders import load  # noqa: E402
+from lampic.loaders.lerobot import _to_matrix  # noqa: E402
 
 T = np.arange(400) / 50          # 8 s
 
@@ -230,3 +232,40 @@ def test_watch_lets_go_of_the_video_of_a_take_it_has_judged(tmp_path):
         watch_folder(str(tmp_path), LiveSupervisor(source=str(tmp_path), video=True), poll_s=0.01, settle_s=0.05,
                      max_episodes=1, idle_timeout_s=10.0, on_result=lambda *_: held.append(len(video_decode._containers)))
     assert opened and held == [0]
+
+
+@pytest.mark.parametrize("kind", ["lists", "fixed size", "mixed"])
+@pytest.mark.parametrize("shape", [(5, 3), (3, 1, 1), (4,), (1, 4), (2, 3, 2)])
+def test_a_column_of_tables_is_read_however_it_is_stored(kind, shape):
+    want = np.arange(7 * np.prod(shape), dtype=np.float32).reshape(7, *shape)
+    t = pa.float32()
+    for level, size in enumerate(reversed(shape)):
+        t = pa.list_(t, size if kind == "fixed size" or (kind == "mixed" and level % 2) else -1)
+    col = pa.array(want.tolist(), type=t)
+    assert (_to_matrix(col) == want.reshape(7, -1)).all()
+    assert (_to_matrix(pa.chunked_array([col[:3], col[3:]])) == want.reshape(7, -1)).all()
+    assert (_to_matrix(col[2:5]) == want[2:5].reshape(3, -1)).all()
+
+
+@pytest.mark.parametrize("rows", [
+    [[[1, 2], [3, 4]], [[1, 2, 3], [4]]],        # as many numbers, in another shape
+    [[[1, 2], [3, 4]], [[1, 2]]],
+    [[[1, 2], [3, 4]], None],
+    [[[1, 2], [3, 4]], [[1, 2], None]],
+])
+def test_a_column_whose_rows_differ_in_shape_is_not_guessed(rows):
+    with pytest.raises((TypeError, ValueError)):
+        _to_matrix(pa.array(rows, type=pa.list_(pa.list_(pa.float32()))))
+
+
+@pytest.mark.parametrize("shape", [[-1], [None]])
+def test_a_column_that_declares_no_size_has_no_wrong_size(tmp_path, shape):
+    from test_v073 import _write_images
+
+    _write_images(tmp_path / "d", t=np.arange(40, dtype=np.float32) / 10)
+    p = tmp_path / "d" / "meta" / "info.json"
+    info = json.loads(p.read_text())
+    info["features"]["observation.state"]["shape"] = shape
+    p.write_text(json.dumps(info))
+    ds = load(str(tmp_path / "d"))
+    assert ds.episodes and not [f for e in ds.episodes for f in e.load_findings if f.code == "schema.shape_mismatch"]

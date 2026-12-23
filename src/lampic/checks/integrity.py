@@ -7,7 +7,7 @@ import re
 
 import numpy as np
 
-from ..context import Context, is_gripper
+from ..context import Context, is_gripper, is_rate
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
 from ._util import (
     _corr,
@@ -18,6 +18,7 @@ from ._util import (
     model_input,
     orientation_channels,
     paired_spaces,
+    same_joints,
     side_of,
 )
 from .gripper import gripper_joints
@@ -155,9 +156,11 @@ def _named_quaternions(ds: Dataset) -> list[Finding]:
             continue
         X = np.concatenate(mats)
         parts = [(_QUAT_PART.search(str(n).lower()) or [None, None])[1] for n in names]
+        end = 0
         for j in range(min(len(parts), X.shape[1]) - 3):
-            if set(parts[j:j + 4]) != {"x", "y", "z", "w"}:
+            if j < end or set(parts[j:j + 4]) != {"x", "y", "z", "w"}:
                 continue
+            end = j + 4        # the next one starts after this one, not inside it
             nrm = np.linalg.norm(X[:, j:j + 4], axis=1)
             nrm = nrm[np.isfinite(nrm)]
             if len(nrm) and np.median(np.abs(nrm - 1)) > 0.05:
@@ -183,7 +186,7 @@ def _key_swaps(ds: Dataset) -> list[Finding]:
                            f"(e.g. end-effector deltas vs joint positions): checks that pair action[j] with "
                            f"state[j] are skipped"))
         return out
-    if [_strip(x) for x in sn] != [_strip(x) for x in an]:
+    if [_strip(x) for x in sn] != [_strip(x) for x in an] and not same_joints(sn, an):
         out.append(Finding("schema", "schema.name_order", WARN,
                            f"action names {an} do not match observation.state names {sn} in order"))
     D = eps[0].state.shape[1]
@@ -398,7 +401,7 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                                            f"(driver off or topic empty); drop the channel or the episode",
                                            episode=ep.index, frames=(a, b), joint=sn[j], value=float((b - a + 1) / ep.fps)))
                         break
-                    if b - a + 1 >= min_run:
+                    if b - a + 1 >= min_run and not is_rate(str(sn[j])):   # no force, no speed: a reading
                         # a dropout jumps to 0.0 from a real reading; a joint that glides down to 0.0 and
                         # back out (gripper closed all the way, a waist passing through 0) was really there
                         # (a dropout's neighbours sit inside the normal range; a glide's are already near 0)
@@ -412,6 +415,7 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                                            episode=ep.index, frames=(a, b), joint=sn[j], value=float((b - a + 1) / ep.fps)))
                         break
             still = np.concatenate([[False], np.diff(x) == 0]) & ~gone
+            stop = np.nan        # where this joint was seen to be blocked in this episode
             for a, b in _runs(still):
                 a = max(a - 1, 0)
                 if b - a + 1 < max(5, min_run // 2):
@@ -448,6 +452,24 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                                                f"or blocked, so this stretch teaches commands the arm cannot follow",
                                                episode=ep.index, frames=(c, b), joint=sn[j], value=abs(want - float(x[a]))))
                             break
+                        if b + 1 < len(x):
+                            # a sensor that comes back shows where the joint is by now. A reading that goes on from
+                            # the same place was right: the joint did not move. So the command is still far off, or
+                            # it was on one side all the time and has just come back to where the joint stands
+                            step, off = abs(float(x[b + 1] - x[b])), A[a: b + 1, j] - x[b]
+                            gap, far = abs(float(A[b + 1, j] - x[b])), np.abs(off) > 0.05 * sc[j].range
+                            back = b - a - int(np.flatnonzero(far)[-1]) <= 0.3 * ep.fps and len(set(np.sign(off[far]))) == 1
+                            if step <= max(sc[j].dabs_p99, 0.02 * sc[j].range) and (back or step <= 0.25 * gap and gap > 0.05 * sc[j].range):
+                                if np.isnan(stop):
+                                    out.append(Finding("integrity", "integrity.at_limit", WARN,
+                                                       f"'{sn[j]}' stands still at {x[a]:g} for {dur / ep.fps:.1f} s while its command "
+                                                       f"is up to {travel:.3g} away, and then moves on from there: the joint was "
+                                                       f"blocked or too weak, so this stretch teaches commands the arm cannot follow",
+                                                       episode=ep.index, frames=(c, b), joint=sn[j], value=travel))
+                                stop = float(x[a])
+                                continue
+                        if abs(x[a] - stop) <= 0.02 * sc[j].range:
+                            continue
                         out.append(Finding("integrity", "integrity.frozen_encoder", ERROR,
                                            f"'{sn[j]}' reads exactly {x[a]:g} for {dur / ep.fps:.1f} s after its command moved away "
                                            f"(up to {travel:.3g}, {100 * travel / sc[j].range:.0f}% of range): encoder frozen or dropped",
