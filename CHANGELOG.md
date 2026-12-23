@@ -6,6 +6,9 @@
   bytes not found in footer", because LeRobot keeps its files open until the recording ends. They are now checked
   after that, and a watch that ends before the recorder says which takes it did not check. If you threw takes away
   because of this message, please check them again with `lampic audit`. `watch --record` was not affected.
+- Robots that move are no longer called "not moving" because of a joint name such as `robot_q_current`, or because only
+  one joint of many (a lift, say) is moving. If an audit called a humanoid or a robot with a lift still, run it again.
+  Sudden jumps in joints named like `robot_q_current` are now reported. They were skipped before.
 - `export`: an episode whose timestamps don't start at 0, with a video that has one picture more or less than rows, got
   its last picture in every row. An export that was stopped half way can be replaced with `--overwrite` again, and the
   next export names the folder that a stopped `--overwrite` left behind.
