@@ -21,6 +21,7 @@ import os
 import re
 import stat
 import sys
+import time
 from collections.abc import Iterable, Iterator
 from fractions import Fraction
 from typing import Any
@@ -418,22 +419,37 @@ def _delete(folder: str) -> bool:
     return not os.path.lexists(folder)
 
 
+def _move(src: str, dst: str, patience_s: float = 2.0) -> None:
+    """Rename a folder. Windows refuses while another program has a file in it open, and a virus scanner opens every
+    new file for a moment, so try again for a while."""
+    until = time.monotonic() + patience_s
+    while True:
+        try:
+            return os.rename(src, dst)
+        except PermissionError:
+            if time.monotonic() >= until:
+                raise
+            time.sleep(0.05)
+
+
 def _swap_in(new: str, out: str) -> None:
     """Put the finished export NEW in the place of OUT, then delete what OUT held."""
     old = _free_sibling(out, "old")
+    held = "Another program may have a file in it open. Close it and export again. The old export is unchanged"
     try:
-        os.rename(out, old)
+        _move(out, old)
     except PermissionError as e:
-        raise PermissionError(f"could not replace {out} ({e.strerror}). Another program may have a file in it open. "
-                              "Close it and export again. The old export is unchanged") from e
+        raise PermissionError(f"could not replace {out} ({e.strerror}). {held}") from e
     try:
-        os.rename(new, out)
+        _move(new, out)
     except BaseException as e:
         try:
-            os.rename(old, out)
+            _move(old, out)
         except OSError as e2:
             raise OSError(f"could not move the new export into place ({e}), and could not move the old one back "
                           f"({e2}). Nothing is lost: the old export is in {old}") from e
+        if isinstance(e, PermissionError):
+            raise PermissionError(f"could not move the new export to {out} ({e.strerror}). {held}") from e
         raise
     if not _delete(old):
         _note(f"the new export is in place, but part of the old one could not be deleted. It is in {old}")

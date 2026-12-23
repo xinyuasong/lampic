@@ -37,7 +37,7 @@ import numpy as np
 from ..loaders.lerobot import NON_SIGNAL, _names, is_lerobot, load_lerobot
 from ..loaders.mcap_loader import load_mcap
 from ..schema import Dataset, Episode, VideoRef
-from ..video_decode import THUMB_H, THUMB_W
+from ..video_decode import THUMB_H, THUMB_W, close_videos
 from .stream import StreamingMonitor
 from .supervisor import DISCARD, KEEP, RERECORD, EpisodeSummary, LiveSupervisor
 from .ui import OperatorUI
@@ -652,6 +652,7 @@ def watch_folder(
         else:
             number, n_mcap = n_mcap, n_mcap + 1       # each .mcap file calls its own episode 0
         summary = _audit_take(supervisor, take, number)
+        close_videos()                                # a bad take can be deleted or recorded again right away
         decision = DISCARD if summary.verdict == "fail" else KEEP
         if ui is not None:
             ui.show_episode(supervisor, summary)

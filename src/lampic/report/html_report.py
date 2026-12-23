@@ -211,6 +211,7 @@ _HEADINGS = {
     "Missing or unreadable files": ("schema.missing_file", "schema.unreadable_file", "schema.unreadable_episode",
                                     "schema.shard_cut_off", "schema.bad_path"),
     "No commands or joint readings": ("schema.missing_signal",),
+    "No commands or joint readings for part of the episode": ("schema.rows_before_command", "schema.topic_stops_early"),
     "Empty or very short": ("schema.no_rows", "schema.empty_episode", "schema.too_short", "schema.no_such_episode"),
     "Columns missing or of another shape": ("schema.missing_column", "schema.bad_column", "schema.shape_mismatch"),
     "Episode list doesn't match the data": ("schema.length_mismatch", "schema.index_range", "schema.frame_index",

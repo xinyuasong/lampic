@@ -194,10 +194,10 @@ def _shard_plan(root: str, here: list[str]) -> list[tuple[str, int]]:
     for p in here:
         m = re.fullmatch(r"(.*-(\w+)\.tfrecord-)(\d{5})-of-(\d{5})", p)
         total = int(m[4]) if m else 0
+        ns = lengths.get(m[2], []) if m else []
         if not m or len(here) == 1:      # one shard named on the command line stands alone
-            plan.setdefault(p, 0)
+            plan.setdefault(p, ns[int(m[3])] if m and len(ns) == total > int(m[3]) else 0)
             continue
-        ns = lengths.get(m[2], [])
         for k in range(total):
             plan.setdefault(f"{m[1]}{k:05d}-of-{m[4]}", ns[k] if len(ns) == total else 0)
     return list(plan.items())
@@ -370,6 +370,10 @@ def load_rlds(path: str, episodes=None, max_episodes=None, fps: float | None = N
                     except Exception as e:  # noqa: BLE001  one damaged record must not lose the rest
                         lost(i, f"a record of {os.path.basename(shard)} is damaged ({type(e).__name__}: {e})")
                 i += 1
+            else:
+                for j in range(i, first + n):
+                    lost(j, f"{os.path.basename(shard)} holds {i - first} of the {n} episodes that dataset_info.json "
+                            "gives for it")
         except ValueError as e:
             for j in range(i, max(i + 1, first + n)):
                 lost(j, e)

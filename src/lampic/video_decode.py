@@ -8,6 +8,7 @@ enough to measure *when* the scene moves, which is all the lag check needs.
 from __future__ import annotations
 
 import contextlib
+import re
 from dataclasses import dataclass
 
 import cv2
@@ -49,6 +50,14 @@ class Decoded:
     errors: list[str]
 
 
+def close_videos() -> None:
+    """Let go of the files that are kept open. Windows can't move or delete them until then."""
+    for c in _containers.values():
+        with contextlib.suppress(Exception):
+            c.close()
+    _containers.clear()
+
+
 def _open(path: str):
     import av
 
@@ -57,14 +66,22 @@ def _open(path: str):
     c = _containers.get(path)
     if c is None:
         if len(_containers) > 8:
-            for old in list(_containers.values()):
-                with contextlib.suppress(Exception):
-                    old.close()
-            _containers.clear()
+            close_videos()
         c = av.open(open_media(path))
         c.streams.video[0].codec_context.thread_type = "AUTO"
         _containers[path] = c
     return c
+
+
+def _length(c, s) -> float:
+    """How long the header says the pictures of stream S last, in seconds (0: it doesn't say). Matroska gives a length
+    per stream only as a tag, or one for the whole file, which another stream may stretch."""
+    if s.duration:
+        return float(s.duration * s.time_base)
+    tag = re.fullmatch(r"(\d+):(\d+):(\d+(?:\.\d+)?)", {k.upper(): v for k, v in s.metadata.items()}.get("DURATION", ""))
+    if tag:
+        return int(tag[1]) * 3600 + int(tag[2]) * 60 + float(tag[3])
+    return c.duration / 1e6 if c.duration and len(c.streams) == 1 else 0.0
 
 
 def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> Decoded:
@@ -96,7 +113,7 @@ def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> De
             gray.append(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (SMALL_W, SMALL_H),
                                    interpolation=cv2.INTER_AREA))
         # a file that was cut off plays without an error up to the cut, and its header still gives the full length
-        said = s.duration * tb if s.duration and to_ts is None else 0.0
+        said = _length(c, s) if to_ts is None else 0.0
         if ts and said - ts[-1] > max(1.0, 3 / fps):
             errors.append(f"the file says it lasts {said:.1f} s, but its pictures end at {ts[-1]:.1f} s: it was cut off")
     except Exception as e:  # corrupt packets

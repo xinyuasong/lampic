@@ -14,6 +14,14 @@
   `quarantine.previous.json`, so that `lampic report` no longer accepts episodes because of them.
 - `report` on a batch reads no file outside the audit folder.
 - HDF5: one task text per row is kept. It used to become "default".
+- MCAP: a take whose commands are missing for more than half of its length fails. Commands or joint readings that stop
+  while the robot moves on are named, and when one arm stops reporting, what the other arm did is kept. Two arms
+  called `arm_l` and `arm_r` get their own joint names.
+- RLDS: episodes that a shard lacks are named, by the counts in `dataset_info.json`.
+- Zarr: a store that leaves out its all-zero chunks, as zarr 3 does, is no longer called incomplete.
+- A cut-off `.mkv` or `.webm` video is an error, like a cut-off `.mp4`.
+- Windows: an export waits up to 2 seconds when another program, such as a virus scanner, holds one of its files, and
+  `watch` lets go of a take's video once the take is checked, so the take can be deleted right away.
 
 ## 0.7.4
 
