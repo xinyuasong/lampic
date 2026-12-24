@@ -6,7 +6,6 @@ raises Unsupported with the exact file and line (exit 2).
 from __future__ import annotations
 
 import ast
-import operator
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -53,9 +52,6 @@ class _Unknown:
 
 
 UNKNOWN = _Unknown()
-_COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Is: operator.eq, ast.IsNot: operator.ne,
-            ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
-            ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
 
 
 @dataclass
@@ -66,7 +62,7 @@ class TrainConfigSpec:
     data_line: int
     data_kwargs: dict[str, Any] = field(default_factory=dict)
     data_node: ast.Call | None = None
-    model: tuple[str, Any, bool] = ("PI0", UNKNOWN, True)
+    model: tuple[str, Any] = ("PI0", UNKNOWN)
 
 
 @dataclass
@@ -121,8 +117,8 @@ class OpenPI:
                           and isinstance(t := st.targets[0], ast.Name) and given[t.id] == 1
                           for ok, v in [_literal(st.value)] if ok}
 
-    def _setting(self, node: ast.expr, fields: dict[str, Any], model: tuple[str, Any, bool] = ("PI0", UNKNOWN, True)) -> Any:
-        """The value of NODE where a config is put together, or UNKNOWN. MODEL: see _model."""
+    def _setting(self, node: ast.expr, fields: dict[str, Any], model: tuple[str, Any] = ("PI0", UNKNOWN)) -> Any:
+        """The value of NODE where a config is put together, or UNKNOWN. MODEL: the config's model type and action width."""
         ok, v = _literal(node)
         if ok:
             return v
@@ -138,35 +134,16 @@ class OpenPI:
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             v = self._setting(node.operand, fields, model)
             return UNKNOWN if v is UNKNOWN else not v
-        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-            values = [self._setting(e, fields, model) for e in node.elts]
-            return UNKNOWN if UNKNOWN in values else tuple(values) if isinstance(node, ast.Tuple) else values
-        if isinstance(node, ast.BoolOp):
-            ends = isinstance(node.op, ast.Or)      # the value that settles it: one True for `or`, one False for `and`
-            values = [self._setting(v, fields, model) for v in node.values]
-            settled = next((v for v in values if v is not UNKNOWN and bool(v) == ends), UNKNOWN)
-            return settled if settled is not UNKNOWN or UNKNOWN in values else values[-1]
-        if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in _COMPARE:
-            if not model[2] and any(isinstance(n, ast.Attribute) and n.attr in ("model_type", "action_dim") for n in ast.walk(node)):
-                return UNKNOWN
-            a, b = (self._setting(v, fields, model) for v in (node.left, node.comparators[0]))
-            if a is UNKNOWN or b is UNKNOWN:
-                return UNKNOWN
-            try:
-                return _COMPARE[type(node.ops[0])](a, b)
-            except TypeError:       # "delta" < 3
-                return UNKNOWN
         return UNKNOWN
 
     @staticmethod
-    def _model(node: ast.AST | None) -> tuple[str, Any, bool]:
-        """(which of OpenPI's models a TrainConfig trains, how many numbers its actions have, is that sure?)."""
+    def _model(node: ast.AST | None) -> tuple[str, Any]:
+        """(which of OpenPI's models a TrainConfig trains, how many numbers its actions have), as far as it says."""
         if not isinstance(node, ast.Call):
-            return "PI0", UNKNOWN, node is None
-        sure = all(k.arg and _literal(k.value)[0] for k in node.keywords)
+            return "PI0", UNKNOWN
         kw = {k.arg: _literal(k.value)[1] for k in node.keywords if k.arg}
         kind = "PI0_FAST" if "FAST" in ast.unparse(node.func) else "PI05" if kw.get("pi05") else "PI0"
-        return kind, kw.get("action_dim") or 32, sure
+        return kind, kw.get("action_dim") or 32
 
     def rel(self, path: str) -> str:
         return relative(path, self.repo)
@@ -659,8 +636,7 @@ def _round_trip(r: SetupResult, opi: OpenPI, pipe: PipelineSpec, g: Gripper, pla
     came_out, _ = opi.replay_outputs(pipe, plain)
     if len(came_out) != len(went_in):       # it sends the first few of the commands that the model gives at once
         few = max(1, len(came_out))
-        whole = np.concatenate([plain, np.repeat(plain[-1:], -len(plain) % few, axis=0)])      # the last chunk, filled up
-        came_out = np.concatenate([opi.replay_outputs(pipe, whole[i:i + few])[0] for i in range(0, len(whole), few)])[:len(plain)]
+        came_out = np.concatenate([opi.replay_outputs(pipe, plain[i:i + few])[0] for i in range(0, len(plain), few)])
         if len(came_out) != len(went_in):
             return None
     names = g.episodes[0].names.get("action") or [str(i) for i in range(went_in.shape[1])]

@@ -65,10 +65,10 @@ def _blocks(st: ast.stmt) -> list[list[ast.stmt]]:
     return out + [h.body for h in getattr(st, "handlers", [])] + [c.body for c in getattr(st, "cases", [])]
 
 
-def _own_calls(st: ast.stmt) -> list[ast.Call]:
-    """The calls that ST makes itself. For an if, a loop or a with those are the ones in its first line."""
-    if not _blocks(st):
-        return list(_calls(st))
+def _in_first_line(st: ast.stmt) -> list[ast.Call]:
+    """The calls in the condition of an if or a while, in what a for runs over, and in what a with opens."""
+    if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or not _blocks(st):
+        return []
     return [c for part in ast.iter_child_nodes(st) if isinstance(part, (ast.expr, ast.withitem)) for c in _calls(part)]
 
 
@@ -141,19 +141,14 @@ class EvalPath:
                 yield from self._find(st.body, [], st)
             elif isinstance(st, ast.ClassDef):
                 yield from self._find(st.body, [], None)
+            elif blocks := _blocks(st):
+                for b in blocks:
+                    yield from self._find(b, seen, fn)
             else:
-                for c in _own_calls(st):
+                for c in _calls(st):
                     if (isinstance(c.func, ast.Attribute) and c.func.attr == "step" and c.args
                             and "env" in ast.unparse(c.func.value).lower()):
-                        yield self._once(st, self._trace(seen, c, fn))
-                for b in _blocks(st):
-                    yield from self._find(b, seen, fn)
-
-    def _once(self, st: ast.stmt, way: tuple | None) -> tuple | None:
-        """WAY, unless ST is a while whose condition sends the action: what the loop does to it comes before the next one."""
-        if way is not None and isinstance(st, ast.While):
-            raise Unsupported("an action that is sent in the condition of a while", self.script.name, st.lineno)
-        return way
+                        yield self._trace(seen, c, fn)
 
     def _trace(self, before: list[ast.stmt], step: ast.Call, fn: ast.FunctionDef | None):
         """Back from STEP to the model. None for a fixed action, such as the waiting steps at the start."""
@@ -185,6 +180,10 @@ class EvalPath:
         params = {a.arg for a in fn.args.args + fn.args.kwonlyargs} if fn is not None else set()
         if hit := want & params - {"self", *self.known}:
             callers = [c for c in _calls(self.script.tree) if _name(c) == fn.name]
+            if hidden := [c for st in ast.walk(self.script.tree) if isinstance(st, ast.stmt) for c in _in_first_line(st)
+                          if _name(c) == fn.name]:
+                raise Unsupported(f"{fn.name}(), which sends an action and is called in the condition of another line",
+                                  self.script.name, hidden[0].lineno)
             if not callers or fn.name in ("step", "apply_action"):
                 return hit, before, step
             ways = []
@@ -206,21 +205,22 @@ class EvalPath:
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if st is not fn:
                     yield from self._given(fn, params, st.body, (), None if isinstance(st, ast.ClassDef) else st)
+            elif blocks := _blocks(st):
+                for b in blocks:
+                    yield from self._given(fn, params, b, seen, inside)
             else:
-                for c in _own_calls(st):
+                for c in _calls(st):
                     if _name(c) == fn.name:
                         order = [a.arg for a in fn.args.args if a.arg != "self"]
                         got = dict(zip(order, c.args, strict=False)) | {k.arg: k.value for k in c.keywords}
-                        if any(isinstance(a, ast.Starred) for a in c.args) or None in got:
-                            raise Unsupported(f"this line: which action {fn.name}() is given", self.script.name, c.lineno)
+                        if any(isinstance(a, ast.Starred) for a in c.args) or None in got and not params <= set(got):
+                            raise Unsupported(f"this line: which action {fn.name}() gets", self.script.name, c.lineno)
                         if not params <= set(got):
                             yield None
                             continue
                         hand_over = [ast.copy_location(ast.Assign([ast.Name(p, ast.Store())], got[p]), c) for p in sorted(params)]
                         end = ast.Call(c.func, [ast.Tuple([ast.Name(p, ast.Load()) for p in sorted(params)], ast.Load())], [])
-                        yield self._once(st, self._trace([*seen, *hand_over], ast.copy_location(end, c), inside))
-                for b in _blocks(st):
-                    yield from self._given(fn, params, b, seen, inside)
+                        yield self._trace([*seen, *hand_over], ast.copy_location(end, c), inside)
 
     def _after_the_call(self, st: ast.stmt, call: ast.Call) -> ast.stmt:
         """ST without its call of the model: what is left is an edit like any other. One action stands in for the call, so

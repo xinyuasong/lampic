@@ -208,13 +208,6 @@ DICT_METHODS: types.MappingProxyType[str, Callable] = types.MappingProxyType({
 _KINDS = {"floating": np.floating, "integer": np.integer}
 
 
-def _copy(x, deep=False):
-    """copy.copy, copy.deepcopy and np.copy of an array or of a dict with arrays."""
-    if not isinstance(x, (dict, np.ndarray)):
-        raise TypeError(f"a copy of a {type(x).__name__}")
-    return {k: _copy(v, True) for k, v in x.items()} if deep and isinstance(x, dict) else x.copy()
-
-
 def _pad_to_dim(x, target_dim, axis=-1, value=0.0):
     """OpenPI's transforms.pad_to_dim."""
     x = np.asarray(x)
@@ -254,9 +247,6 @@ BUILTINS: types.MappingProxyType[str, Callable] = types.MappingProxyType({
     "set": lambda x=(): set(_known(x)),
     "list": lambda x=(): list(_known(x)),
     "tuple": lambda x=(): list(_known(x)),
-    "dict": lambda x=(), **more: dict(x, **more),
-    "copy": lambda x: _copy(x),
-    "deepcopy": lambda x: _copy(x, deep=True),
     "len": len,
     "float": float,
 })
