@@ -618,14 +618,17 @@ def _check(ds: Dataset, r: SetupResult, opi: OpenPI, pipe: PipelineSpec, explici
     dc, do = (float(v) for v in sent[:, g.column])
     r.lines.append(f"deploy     {pipe.outputs_cls} -> robot receives {_fmt(dc)} for close, {_fmt(do)} for open")
     r.data.update(taught_close=tc, taught_open=to, deploy_close=dc, deploy_open=do)
-    if any(delta) and not pipe.undone and not delta[g.column:g.column + 1] == (True,):
-        raise Unsupported(f"DeltaActions: no AbsoluteActions with the same mask in the outputs, so the robot gets the "
-                          f"differences of columns {', '.join(str(i) for i, d in enumerate(delta) if d)} and not the commands",
-                          pipe.config_file, pipe.delta_line or pipe.data_line)
-    if pipe.policy_module == "libero_policy":
+    left = Unsupported(f"DeltaActions: no AbsoluteActions with the same mask in the outputs, so the robot gets the "
+                       f"differences of columns {', '.join(str(i) for i, d in enumerate(delta) if d)} and not the commands",
+                       pipe.config_file, pipe.delta_line or pipe.data_line) if any(delta) and not pipe.undone else None
+    # differences of the gripper can be seen to be lost or turned. If they are neither, they are still no commands
+    libero = pipe.policy_module == "libero_policy"
+    wrong = dc <= do if libero else (dc > do) != (g.close > g.open) or abs(dc - do) < 0.25 * abs(g.close - g.open)
+    if left and not (delta[g.column:g.column + 1] == (True,) and wrong):
+        raise left
+    if libero:
         return _libero_verdict(r, opi, pipe, g, act_steps, sent)
-    return _other_verdict(r, pipe, g, (dc, do), stats_ok, norm_stats_path) if (dc > do) != (g.close > g.open) or (
-        abs(dc - do) < 0.25 * abs(g.close - g.open)) else _round_trip(r, opi, pipe, g, plain) or _other_verdict(
+    return (None if wrong else _round_trip(r, opi, pipe, g, plain)) or _other_verdict(
         r, pipe, g, (dc, do), stats_ok, norm_stats_path)
 
 
@@ -634,11 +637,11 @@ def _round_trip(r: SetupResult, opi: OpenPI, pipe: PipelineSpec, g: Gripper, pla
     None when it does."""
     went_in, plain = np.concatenate([e.action for e in g.episodes]), np.concatenate(plain)
     came_out, _ = opi.replay_outputs(pipe, plain)
-    if len(came_out) != len(went_in):       # it sends the first few of the commands that the model gives at once
-        few = max(1, len(came_out))
-        came_out = np.concatenate([opi.replay_outputs(pipe, plain[i:i + few])[0] for i in range(0, len(plain), few)])
-        if len(came_out) != len(went_in):
-            return None
+    for few in (max(1, len(came_out)), 1):
+        if len(came_out) != len(went_in):   # it sends the first few of the commands that the model gives at once, or some of them
+            came_out = np.concatenate([opi.replay_outputs(pipe, plain[i:i + few])[0] for i in range(0, len(plain), few)])
+    if len(came_out) != len(went_in):
+        raise Unsupported(f"{pipe.outputs_cls}, which doesn't send every command", pipe.config_file, pipe.data_line)
     names = g.episodes[0].names.get("action") or [str(i) for i in range(went_in.shape[1])]
     n = min(went_in.shape[1], came_out.shape[1])
     a, b = went_in[:, :n], came_out[:, :n]

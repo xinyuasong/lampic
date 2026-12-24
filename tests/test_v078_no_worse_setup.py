@@ -83,8 +83,21 @@ def test_a_part_that_only_other_code_reads_does_not_change_how_long_the_parts_ar
     repo = _put(tmp_path, {"gr00t/eval/sim/LIBERO/libero_env.py": script, "examples/LIBERO/modality.json": json.dumps(spec)})
     right = check_groot(_ds(repo, _grips(-1, 1)), str(repo), closes_at=1)
     turned = check_groot(_ds(repo, _grips(-1, 1)), str(repo), closes_at=-1)
-    said = [right.status, turned.status]
-    assert said == (["unknown"] * 2 if part == "xyz" else ["ok", "mismatch"][::1 if "3:6" in edit else -1]), right.lines
+    assert [right.status, turned.status] == ["ok", "mismatch"][::1 if "3:6" in edit else -1], right.lines
+    (repo / "examples/LIBERO/modality.json").unlink()       # nothing says how long the parts are
+    r = check_groot(_ds(repo, _grips(-1, 1)), str(repo), closes_at=1)
+    assert r.status == ("unknown" if part == "xyz" else right.status), r.lines
+
+
+def test_a_note_with_the_name_of_a_part_is_no_part(tmp_path):
+    script = BLOCKS.format('action["xyz"], action["rpy"], action["gripper"]', FLIP + '\n        note = {"arm": action_vector[:6]}')
+    repo = _put(tmp_path, {"gr00t/eval/sim/LIBERO/libero_env.py": script + ASIDE.format("arm")})
+    r = check_groot(_ds(repo, _grips(-1, 1)), str(repo), closes_at=1)
+    assert r.status == "unknown", r.lines
+    _put(tmp_path, {"meta/modality.json": json.dumps({"action": {k: {"start": i, "end": j} for k, i, j in (
+        ("xyz", 0, 3), ("rpy", 3, 6), ("gripper", 6, 7))}})})
+    r = check_groot(_ds(repo, _grips(-1, 1)), str(repo), closes_at=1)
+    assert r.status == "mismatch", r.lines
 
 
 def test_a_function_that_the_action_goes_through_is_no_other_code(tmp_path):
@@ -157,12 +170,23 @@ def test_a_policy_that_sends_the_first_few_commands_is_replayed(tmp_path, out):
     assert r.status == "ok", r.lines
 
 
-def test_a_joint_that_comes_back_changed_is_seen_when_only_eight_commands_are_sent(tmp_path):
+@pytest.mark.parametrize("out", ["[:8]", "[::2]", "[1:9]"])
+def test_a_joint_that_comes_back_changed_is_seen_when_not_every_command_is_sent(tmp_path, out):
     a = _grips()
     a[:, 0] = np.linspace(-1, 1, 40)
-    repo = _openpi(tmp_path, body='d["actions"][:, 0] *= 2', out="[:8]")
+    repo = _openpi(tmp_path, body='d["actions"][:, 0] *= 2', out=out)
     r = check_openpi(_ds(repo, a), str(repo), "arm", closes_at=1)
-    assert r.status == "unknown" and "j0" in "\n".join(r.lines), r.lines
+    assert r.status == "unknown" and (out == "[1:9]" or "j0" in "\n".join(r.lines)), r.lines
+
+
+def test_a_gripper_that_deploy_sends_as_a_difference_is_not_ok(tmp_path):
+    """The recorded state doesn't follow the command, so the differences keep the direction and only the numbers are wrong."""
+    config = SWITCH.format("True", "7", "self.restore").replace("AbsoluteActions(mask)", "AbsoluteActions(make_bool_mask(6, -1))")
+    repo = _openpi(tmp_path, config)
+    ds = _ds(repo, _grips())
+    ds.episodes[0].state[:, 6] = 0.4 * ds.episodes[0].state[:, 6]
+    r = check_openpi(ds, str(repo), "arm", closes_at=1)
+    assert r.status == "unknown" and "AbsoluteActions" in r.lines[-1], r.lines
 
 
 def _quiet_first():
@@ -226,6 +250,8 @@ BATCH = "import numpy as np\n\ndef predict_actions(policy, obs):\n    return pol
 SEND = "def send(env, action):\n" + RIGHT + "    env.step(action)\n\n"
 SENDS = "def send(env, action, *, show=False):\n    return env.step(action)\n\n"
 ACT = "    action = policy.predict_action(obs)\n"
+OWN = "def send(env, action, **kwargs):\n    if kwargs['turn']:\n        action[-1] *= -1\n    env.step(action)\n\n"
+POST = "def post(action, turn=True):\n    if turn:\n        action[-1] = 1 - 2 * action[-1]\n    return action\n\n"
 OTHER = "def preview(env, policy, obs):\n" + ACT + RIGHT + "    return send(env, action)\n"
 SCRIPTS = {
     "a function in place, then copied": (INVERT + RUN + "    action = policy.predict_action(obs)\n" + RIGHT
@@ -266,6 +292,16 @@ SCRIPTS = {
     "a helper that gets who knows what": (SENDS + RUN + ACT + RIGHT + "    send(env, action)\n    send(*obs)\n", "unknown"),
     "a helper that gets who knows what by name": (SENDS + RUN + ACT + RIGHT + "    send(env, action)\n    send(env, **obs)\n", "unknown"),
     "a helper with more settings": (SENDS + RUN + ACT + RIGHT + "    send(env, action, **obs)\n", "ok"),
+    "a helper with callbacks": (SENDS + RUN + ACT + RIGHT + "    send(env, action, *obs)\n", "ok"),
+    "a helper that gets only fixed actions with callbacks": (SENDS + RUN + "    send(env, WAIT, *obs)\n" + ACT + RIGHT + "    send(env, action)\n", "ok"),
+    "a helper that reads its own settings": (OWN + RUN + ACT + RIGHT + "    kwargs = {'turn': False}\n    send(env, action, **kwargs)\n", "unknown"),
+    "a helper that reads a name of its own": (OWN.replace("**kwargs", "turn=True").replace("kwargs['turn']", "turn") + RUN + ACT + RIGHT
+                                              + "    turn = False\n    send(env, action)\n", "unknown"),
+    **{f"settings that {name} the action": (POST + RUN + ACT + f"    opts = {{'turn': {on}}}\n    env.step(post(action, **opts))\n", status)
+       for name, on, status in (("turn", True, "ok"), ("leave", False, "mismatch"))},
+    "settings that nobody knows": (POST + RUN + ACT + "    env.step(post(action, **obs))\n", "unknown"),
+    "a step in a condition, and a right one": (RUN + ACT + "    if env.step(action)[2]:\n        pass\n" + ACT + RIGHT + "    env.step(action)\n", "unknown"),
+    "a waiting step in a condition": (RUN + "    if env.step(WAIT)[2]:\n        pass\n" + ACT + RIGHT + "    env.step(action)\n", "ok"),
 }
 
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import itertools
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -70,6 +71,23 @@ def _in_first_line(st: ast.stmt) -> list[ast.Call]:
     if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or not _blocks(st):
         return []
     return [c for part in ast.iter_child_nodes(st) if isinstance(part, (ast.expr, ast.withitem)) for c in _calls(part)]
+
+
+def _sends(call: ast.Call) -> bool:
+    """Is CALL env.step(action)?"""
+    return isinstance(call.func, ast.Attribute) and call.func.attr == "step" and bool(call.args) \
+        and "env" in ast.unparse(call.func.value).lower()
+
+
+def _needs(lines: list[ast.AST]) -> set[str]:
+    """The names that LINES read before they give them a value of their own."""
+    out: set[str] = set()
+    own: set[str] = set()
+    for st in lines:
+        out |= {n.id for n in ast.walk(st) if isinstance(n, ast.Name) and (isinstance(n.ctx, ast.Load) or isinstance(st, ast.AugAssign))} - own
+        if isinstance(st, (ast.Assign, ast.AnnAssign)):
+            own |= {t.id for t in _targets(st) if isinstance(t, ast.Name)}
+    return out
 
 
 def _bound(st: ast.stmt) -> set[str]:
@@ -142,13 +160,14 @@ class EvalPath:
             elif isinstance(st, ast.ClassDef):
                 yield from self._find(st.body, [], None)
             elif blocks := _blocks(st):
+                for c in filter(_sends, _in_first_line(st)):
+                    if self._trace(seen, c, fn) is not None:
+                        raise Unsupported("an action that is sent in the condition of another line", self.script.name, c.lineno)
                 for b in blocks:
                     yield from self._find(b, seen, fn)
             else:
-                for c in _calls(st):
-                    if (isinstance(c.func, ast.Attribute) and c.func.attr == "step" and c.args
-                            and "env" in ast.unparse(c.func.value).lower()):
-                        yield self._trace(seen, c, fn)
+                for c in filter(_sends, _calls(st)):
+                    yield self._trace(seen, c, fn)
 
     def _trace(self, before: list[ast.stmt], step: ast.Call, fn: ast.FunctionDef | None):
         """Back from STEP to the model. None for a fixed action, such as the waiting steps at the start."""
@@ -177,7 +196,7 @@ class EvalPath:
                 return hit, before[i + 1:], step
             if isinstance(st, ast.Assign) and not (_names(st.value) & hit):
                 want = (want - hit) | _names(st.value)
-        params = {a.arg for a in fn.args.args + fn.args.kwonlyargs} if fn is not None else set()
+        params = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs} if fn is not None else set()
         if hit := want & params - {"self", *self.known}:
             callers = [c for c in _calls(self.script.tree) if _name(c) == fn.name]
             if hidden := [c for st in ast.walk(self.script.tree) if isinstance(st, ast.stmt) for c in _in_first_line(st)
@@ -189,17 +208,23 @@ class EvalPath:
             ways = []
             if fn not in self._following:       # two functions may call each other
                 self._following.append(fn)
-                ways = [w for w in self._given(fn, hit) if w is not None]
+                ways = [w for w in self._given(fn, hit) if w[0] is not None]
                 self._following.pop()
             if len(ways) != 1:
                 raise Unsupported(f"{fn.name}(), which is given the action by another function of this file", self.script.name,
                                   callers[0].lineno)
-            return ways[0][0], [*ways[0][1], *before], step
+            (sources, earlier, _), same = ways[0]
+            theirs = {n for st in earlier for n in stored(st)} | sources
+            if mixed := (_needs([*before, step.args[0]]) & theirs) - hit - same - set(self.known):
+                raise Unsupported(f"{fn.name}(), where {min(mixed)!r} isn't the {min(mixed)!r} of the function that calls it",
+                                  self.script.name, fn.lineno)
+            return sources, [*earlier, *before], step
         return None
 
     def _given(self, fn: ast.FunctionDef, params: set[str], body: list[ast.stmt] | None = None,
                before: tuple[ast.stmt, ...] = (), inside: ast.FunctionDef | None = None) -> Iterator:
-        """For every call of FN in this file: the way of the action to its PARAMS, as _trace gives it."""
+        """For every call of FN in this file: the way of the action to its PARAMS, as _trace gives it, and the names that
+        stand for the same thing in FN and at the call."""
         for i, st in enumerate(body if body is not None else self.script.tree.body):
             seen = (*before, *(body or self.script.tree.body)[:i])
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -211,16 +236,18 @@ class EvalPath:
             else:
                 for c in _calls(st):
                     if _name(c) == fn.name:
-                        order = [a.arg for a in fn.args.args if a.arg != "self"]
-                        got = dict(zip(order, c.args, strict=False)) | {k.arg: k.value for k in c.keywords}
-                        if any(isinstance(a, ast.Starred) for a in c.args) or None in got and not params <= set(got):
-                            raise Unsupported(f"this line: which action {fn.name}() gets", self.script.name, c.lineno)
+                        order = [a.arg for a in [*fn.args.posonlyargs, *fn.args.args] if a.arg != "self"]
+                        plain = list(itertools.takewhile(lambda a: not isinstance(a, ast.Starred), c.args))
+                        got = dict(zip(order, plain, strict=False)) | {k.arg: k.value for k in c.keywords}
                         if not params <= set(got):
-                            yield None
+                            if None in got or len(plain) < len(c.args):
+                                raise Unsupported(f"this line: which action {fn.name}() gets", self.script.name, c.lineno)
+                            yield None, set()
                             continue
                         hand_over = [ast.copy_location(ast.Assign([ast.Name(p, ast.Store())], got[p]), c) for p in sorted(params)]
                         end = ast.Call(c.func, [ast.Tuple([ast.Name(p, ast.Load()) for p in sorted(params)], ast.Load())], [])
-                        yield self._trace([*seen, *hand_over], ast.copy_location(end, c), inside)
+                        yield (self._trace([*seen, *hand_over], ast.copy_location(end, c), inside),
+                               {p for p, v in got.items() if isinstance(v, ast.Name) and v.id == p})
 
     def _after_the_call(self, st: ast.stmt, call: ast.Call) -> ast.stmt:
         """ST without its call of the model: what is left is an edit like any other. One action stands in for the call, so
