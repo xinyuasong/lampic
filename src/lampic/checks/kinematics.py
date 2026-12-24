@@ -299,10 +299,10 @@ def _only_gripper(ds: Dataset, feat: str, inferred: set[int]) -> bool:
     if not mats or len({x.shape[1] for x, _ in mats}) > 1:
         return False
     X, nm = np.concatenate([x for x, _ in mats]), mats[0][1]
-    # fingers that all work far away from 0 don't get there together
+    # two that are at 0 together have lost a message when one of them works far away from 0
     far = [len(np.unique(v)) > 10 and np.abs(v).min() > 0.25 * np.ptp(v) for x in X.T if (x != x[0]).any()
            for v in [x[np.isfinite(x) & (x != 0)]]]
-    if len(far) >= 2 and all(far):
+    if len(far) >= 2 and any(far):
         return False
     # a lost message leaves a few zeros in a joint that holds still, a switch is often at 0
     return all(j in inferred or (j < len(nm) and is_gripper(str(nm[j]))) or (np.mean(x == 0) >= 0.05 and len(np.unique(x)) <= 3)

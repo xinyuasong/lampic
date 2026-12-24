@@ -154,8 +154,9 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
             if vf.expected and vf.own_fps:
                 miss = vf.expected - n
                 dark = float(ep.t[-1] - ep.t[0] - vf.t[-1]) if len(ep.t) else 0.0       # rows after the last picture
-                # up to 2: the camera starts and stops a little beside the rows
-                if abs(miss) >= 3 or miss > 0 and dark > 2.05 / vf.own_fps:
+                # up to 2: the camera starts and stops a little beside the rows. But without its last two pictures it ends two
+                # of its periods before them
+                if abs(miss) >= 3 or miss > 0 and dark >= 1.98 / vf.own_fps:
                     lost = miss > 0
                     out.append(Finding("video", "video.missing_frames" if lost else "video.extra_frames",
                                        ERROR if lost else WARN,

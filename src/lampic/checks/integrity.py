@@ -267,9 +267,13 @@ def _key_swaps(ds: Dataset) -> list[Finding]:
                 # both commands move together (an operator squeezing both grippers at once): when one
                 # follower stalls, its command matches the other follower better. Not a swap.
                 continue
-            if any(_updates(e.state[:, c]) <= 0.02 and not discrete_channel(S[:, c]) for c in (k, expected)) and max(
-                    track_err(e.action[:, j], e.state[:, k]), track_err(e.action[:, j2], e.state[:, expected])) > 0.05:
-                continue        # a reading that stands still but for one or two steps goes along with anything, but not closely
+            if any(_updates(e.state[:, c]) <= 0.02 and not discrete_channel(S[:, c]) for c in (k, expected)):
+                # a reading that stands still but for a few steps goes along with anything, but not closely
+                across = max(track_err(e.action[:, j], e.state[:, k]), track_err(e.action[:, j2], e.state[:, expected]))
+                own = min(track_err(e.action[:, j], e.state[:, expected]), track_err(e.action[:, j2], e.state[:, k]))
+                steps = min(np.count_nonzero(np.diff(e.state[:, c])) for c in (k, expected))
+                if across > 0.05 and (steps < 3 or across > 0.25 * own):
+                    continue
             clear = np.isnan(other) or other < row[k] - 0.3
             if not clear:
                 # correlated joints (e.g. shoulder and elbow moving together): decide by which

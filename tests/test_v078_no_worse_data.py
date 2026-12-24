@@ -200,6 +200,7 @@ def test_a_table_that_is_no_reading_may_have_its_own_length(tmp_path):
 
 @pytest.mark.parametrize("extra", ["proprio_velocity", "joint_torque", "gripper_velocity", None])
 def test_speeds_in_a_zarr_store_are_not_joined_to_the_positions(tmp_path, extra):
+    pytest.importorskip("numcodecs")
     from lampic.loaders.zarr_loader import load_zarr
 
     def put(name, x):
@@ -226,6 +227,7 @@ def test_without_opencv_the_other_checks_still_answer(monkeypatch):
     """A Python program that calls run_audit() with the light install."""
     for m in [m for m in sys.modules if m.startswith("lampic.video_decode")]:
         monkeypatch.delitem(sys.modules, m)
+    monkeypatch.delattr("lampic.video_decode", raising=False)
     monkeypatch.setitem(sys.modules, "cv2", None)
     t = np.arange(30) / 10
     img = b"P5\n16 16\n255\n" + bytes(range(256))
