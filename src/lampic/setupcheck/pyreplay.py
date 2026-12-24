@@ -597,14 +597,12 @@ class Replayer:
             if self.native(name, m) or (name and self.find(name, m)):
                 self.steps.append(Step(m.path, node.lineno, m.src(node)))
                 return self.call_function(name, args, kwargs, m)
-            if (isinstance(node.func, ast.Attribute) and name in DICT_METHODS
-                    and not (isinstance(node.func.value, ast.Name) and node.func.value.id not in env)
-                    and isinstance(base := self.expr(m, node.func.value, env), dict)):
-                return DICT_METHODS[name](base, *args, **kwargs)
-            if (isinstance(node.func, ast.Attribute) and name in ARRAY_METHODS
+            if (isinstance(node.func, ast.Attribute) and (name in DICT_METHODS or name in ARRAY_METHODS)
                     and not (isinstance(node.func.value, ast.Name) and node.func.value.id not in env)):
-                base = self.expr(m, node.func.value, env)
-                if isinstance(base, (np.ndarray, np.generic)):
+                base = self.expr(m, node.func.value, env)       # once: it may be a call that changes something
+                if name in DICT_METHODS and isinstance(base, dict):
+                    return DICT_METHODS[name](base, *args, **kwargs)
+                if name in ARRAY_METHODS and isinstance(base, (np.ndarray, np.generic)):
                     if name == "clip":
                         self.steps.append(Step(m.path, node.lineno, m.src(node)))
                     return ARRAY_METHODS[name](base, *args, **kwargs)

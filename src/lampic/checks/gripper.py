@@ -117,6 +117,9 @@ def _vote(x: np.ndarray, u: np.ndarray, span: float, travel: tuple[float, float]
     if travel:
         near = 0.1 * (travel[1] - travel[0])
         m &= ~((err > 0) & (x <= travel[0] + near) | (err < 0) & (x >= travel[1] - near))
+        # Jaws that opened as far as they do in this episode, a little less than in another one, are not squeezing.
+        own = 0.05 * span
+        m &= ~((np.abs(err) < 0.2) & ((err > 0) & (x >= np.max(x) - own) | (err < 0) & (x <= np.min(x) + own)))
     if m.sum() < 5:
         return None
     e = err[m]
@@ -124,6 +127,45 @@ def _vote(x: np.ndarray, u: np.ndarray, span: float, travel: tuple[float, float]
     end = float(np.nanmax(x)) if d > 0 else float(np.nanmin(x))
     at_end = float(np.mean(np.abs(x[m] - end) <= 0.05 * span))
     return Vote(-1, d, int(m.sum()), float(np.mean(np.sign(e) == d)), float(np.median(np.abs(e))), at_end, float(np.median(x[m])))
+
+
+def _conversion(eps: list, j: int, ja: int, span: float) -> tuple[float, float, int] | None:
+    """(scale, offset, rows of delay) that turn the command into the reading, for a command on a scale of its own. Jaws that
+    move are not held up by anything, so while they move the two must lie on one line, in every episode that shows it."""
+    if span <= 0:
+        return None
+    eps = eps[::max(1, len(eps) // 60)]          # plenty to see it
+    best = None
+    for lag in range(16):
+        us, xs, who = [], [], []
+        for n, e in enumerate(eps):
+            if e.action is None or len(e.state) < 20 + lag:
+                continue
+            x, u = e.state[lag:, j], e.action[:len(e.action) - lag, ja]
+            moves = np.abs(np.gradient(x)) >= 0.01 * span
+            # a row beside a stop is half still
+            moves[1:-1] &= moves[:-2] & moves[2:]
+            moves &= np.isfinite(x) & np.isfinite(u)
+            us.append(u[moves])
+            xs.append(x[moves])
+            who.append(np.full(int(moves.sum()), n))
+        if not us or len(us := np.concatenate(us)) < 30 or np.ptp(us) <= 0:
+            continue
+        xs, who = np.concatenate(xs), np.concatenate(who)
+        a, b = np.polyfit(us, xs, 1)
+        for _ in range(3):          # without the rows that lie far off
+            off = np.abs(a * us + b - xs)
+            near = off <= max(3 * float(np.median(off)), 0.005 * span)
+            if near.sum() < 30 or np.ptp(us[near]) <= 0:
+                break
+            a, b = np.polyfit(us[near], xs[near], 1)
+        off = np.abs(a * us + b - xs) <= 0.03 * span
+        share = float(off.mean())
+        if best is None or share > best[0]:
+            best = (share, float(a), float(b), lag, float(np.ptp(xs[off])) if off.any() else 0.0, len(np.unique(who[off])))
+    if best is None or best[0] < 0.9 or best[4] < 0.5 * span or best[5] < 3:
+        return None
+    return best[1], best[2], best[3]
 
 
 def _fix(conv: Convention, lo: float, hi: float, flip: bool) -> str:
@@ -237,6 +279,8 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
         seen = [x[np.isfinite(x)] for x in (e.state[:, j] for e in eps)]
         ranges = [float(np.ptp(x)) for x in seen if len(x)]
         travel = float(np.median(ranges)) if ranges else 0.0      # the median: one bad episode must not move it
+        line = _conversion(eps, j, ja, sc[j].hi - sc[j].lo) if guess and ja is not None else None
+        guess = guess and line is None
         for e, fx in zip(eps, seen, strict=True):
             x = e.state[:, j]
             if len(fx) < 20:
@@ -261,6 +305,17 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
                     continue
             else:
                 ulo, uhi = float(np.nanmin(u)), float(np.nanmax(u))
+                if line and uhi > ulo and hi > lo:
+                    scale, offset, lag = line
+                    x, u = x[lag:], scale * u[:len(u) - lag] + offset
+                    # at the ends of the travel the jaws stop by themselves
+                    end = 0.05 * (sc[j].hi - sc[j].lo)
+                    u = np.where((u > x) & (x >= sc[j].hi - end) | (u < x) & (x <= sc[j].lo + end), x, u)
+                    v = _vote(x, u, hi - lo)
+                    if v:
+                        v.episode = e.index
+                        votes.append(v)
+                    continue
                 if guess or uhi - ulo <= max(1e-9, 0.1 * (asc[ja].hi - asc[ja].lo)) or hi - lo <= 1e-9:
                     continue            # or nobody asked it to grasp
                 f = (u - ulo) / (uhi - ulo)
@@ -379,7 +434,12 @@ def _one_tick(x: np.ndarray, others: list[np.ndarray], typical: float) -> bool:
         return False
     steps = [d[d > 0].min() for o in others if (d := np.abs(np.diff(o[np.isfinite(o)]))).any()]
     tick = float(np.median(steps)) if steps else 0.0
-    return 0 < tick < 0.003 * typical and len(np.unique(x)) <= 3 and np.ptp(x) <= 3.01 * tick
+    if not (0 < tick < 0.003 * typical and len(np.unique(x)) <= 3 and np.ptp(x) <= 3.01 * tick):
+        return False
+    # and it stands on steps that the others know
+    known = np.unique(np.concatenate([o[np.isfinite(o)] for o in others]))
+    steps_off = [float(np.min(np.abs(known - v))) / tick for v in np.unique(x)]
+    return all(abs(s - round(s)) <= 0.1 for s in steps_off)
 
 
 def _cmd_rests(g: dict, k, share: float = 0.01) -> bool:
@@ -494,7 +554,10 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                 usual = float(np.median([m for i, m in mags.items() if i != k]))
                 # (other units change both alike. Far more in the span than in the values: a gripper that sits still
                 # in the other episodes, and gives no scale to compare with)
-                idle = typical < NOT_USED * usual and w / typical > 3 * mags[k] / usual
+                # unless one of them does move it, over a good part of where it stands, and still ten times less than here
+                moved = [widths[i] for i in widths if i != k and mags[i] <= 10 * usual and widths[i] > 0.25 * usual]
+                farther = w / max([typical, *moved]) if w > 0 else 0.0
+                idle = typical < NOT_USED * usual and not 10 < farther <= 3 * mags[k] / usual
                 if w > 0 and w / typical > 10 and mags[k] > 10 * usual and not idle and not _reached(
                         mags[k], _peers(read, k, mags, high=10 * usual)):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,

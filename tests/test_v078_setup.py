@@ -191,7 +191,7 @@ def test_a_function_that_is_given_the_action_by_its_caller_is_not_judged_alone(l
     text = ts.HEAD.replace("def eval_libero", "def act(env, action):\n" + FIXED.replace("        ", "    ")
                            + "    env.step(action.tolist())\n\n\ndef eval_libero")
     r = ts._check(libero_like, ts._repo(tmp_path, text + "        action[-1] = 1 - action[-1]\n        act(env, action)\n"))
-    assert r.status == "unknown", r.lines
+    assert r.status == "mismatch", r.lines
 
 
 # ---- OpenPI

@@ -86,12 +86,18 @@ def test_jaws_that_never_close_on_nothing_are_not_flipped():
 
 
 def test_no_direction_is_read_from_a_command_on_a_scale_of_its_own():
-    """The command takes every position, from 0 to 900, and the reading goes from 0 to 1."""
-    ds = _flip(_grasps(unit=lambda u: 900 * u), 4, action=900)
+    """The command takes every position, from 0 to 900, and the reading goes from 0 to 1. Half of the command is not half open."""
+    ds = _flip(_grasps(unit=lambda u: 900 * u ** 3), 4, action=900)
     found = [f for f in check_gripper(ds, build_context(ds)) if f.code == "gripper.polarity_flip"]
     assert found == []
     (f,) = [f for f in check_gripper(ds, build_context(ds)) if f.code == "gripper.unknown"]
     assert "different ranges" in f.message
+
+
+def test_a_command_on_a_scale_of_its_own_is_read_when_the_jaws_follow_it_on_one_line():
+    """The same, and half of the command is half open."""
+    assert _errors(_grasps(unit=lambda u: 900 * u)) == []
+    assert _errors(_flip(_grasps(unit=lambda u: 900 * u), 4, action=900)) == [(4, "gripper.polarity_flip")]
 
 
 def test_a_command_that_only_trembles_says_nothing_about_direction():

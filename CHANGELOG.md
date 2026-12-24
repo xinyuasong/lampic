@@ -29,8 +29,8 @@
     grasp are not called flipped, and more real flips are found.
 - A correct gripper could be called reversed, with a formula for `--target` that turns it round, when every grasp stopped
   at the same wide object. Jaws that haven't started to move yet, or that rest where the command wants them, no longer
-  count as a grasp. When the command takes every position on another range than the reading, Lampic now says that the
-  direction is not known.
+  count as a grasp. When the command takes every position on another range than the reading, Lampic looks for the line on
+  which the moving jaws follow it. Without one it now says that the direction is not known.
 - Rotations named `w`, `wx`, `wy`, `wz` are recognised, and a change of their sign is reported as that.
 - A jump is now called what it is: a command that jumps, a recording that skips, an angle that wraps, or one reading that jumps alone.
 - NaN that every episode has is said once, and only the robot's state and command hold the episodes for it.

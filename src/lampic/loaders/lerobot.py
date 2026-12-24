@@ -765,9 +765,10 @@ def _check_video_segments(eps: list[Episode], fps: float, ds_findings: list[Find
                 continue
             tol = 1.5 / min(fps, declared_camera_fps(features, v.key) or fps)
             span = v.to_ts - v.from_ts
-            if v.from_ts < -tol or abs(span - n / fps) > tol:
+            early = v.from_ts < -1.5 / fps       # before the first picture, however few pictures the camera takes
+            if early or abs(span - n / fps) > tol:
                 short = n / fps - span
-                if v.from_ts >= -tol and short > 0:
+                if not early and short > 0:
                     # the segment is as long as the frames that were written: the recorder lost frames
                     # (the metadata is right, the video is short), so later frames play early
                     why = (f"about {short * fps:.0f} frames were lost while recording, so the picture runs ahead "

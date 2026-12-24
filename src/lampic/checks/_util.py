@@ -246,9 +246,9 @@ _BESIDE = re.compile(r"^(?:(?:fast|hand|dex|active|legato|mv)?umi|mocap|motion|c
 # a robot driven or taught by a person, or one that carries such a gripper, is a robot
 _ROBOT = re.compile(r"robot|humanoid|humanplus|teleop|in_the_loop|franka|panda|(?:^|[^a-z])fr3|xarm|(?:^|[^a-z])ur\d|so-?_?10\d|leap_?(?:hand|glove)|"
                     r"shadow|allegro|xhand|inspire|ability|(?:^|[^a-z])(?:legs?|dogs?|g1|t1|h1|h2|go[12]|gr\d|arx\w*|hsr|yumi|spot)(?:$|[^a-z])|glovebox|"
-                    r"unitree|aloha|koch|kuka|iiwa|sawyer|widow|viper|tiago|follower|leader|agibot|galaxea|trossen|kinova|gen3|flexiv|rizon|dobot|piper|"
+                    r"unitree|aloha|koch|kuka|iiwa|sawyer|widow|viper|tiago|(?:^|[^a-z])stretch(?:$|[^a-z])|follower|leader|agibot|galaxea|trossen|kinova|gen3|flexiv|rizon|dobot|piper|"
                     r"atlas|booster|fourier|realman|jaka|aubo|fanuc|yaskawa|abb(?:$|[^a-z])|digit|optimus|apollo", re.I)
-_MOTOR = re.compile(r"shoulder|elbow|waist|(?:^|[^a-z])(?:hip|knee|torso|motor|joint)(?:$|[^a-z])", re.I)
+_MOTOR = re.compile(r"shoulder|elbow|waist|(?:^|[^a-z])(?:hip|knee|torso|motor|joint|lift)(?:$|[^a-z])", re.I)
 _PLACE = re.compile(r"[_.\- ]q?[xyzw]$", re.I)        # left_shoulder_x is where a shoulder is, not how far a motor turned
 
 
@@ -278,7 +278,7 @@ def found_flags(ds, any_name: bool = True) -> list[tuple[str, str, int]]:
     eps = [e for e in ds.episodes if e.signals]
     out: list[tuple[str, str, int]] = []
     human = named_person(ds)
-    robot = str(getattr(ds, "robot_type", None) or "unknown").lower() != "unknown" and not human
+    robot = (str(getattr(ds, "robot_type", None) or "unknown").lower() != "unknown" or has_motors(ds)) and not human
     for key in sorted({k for e in eps for k in e.signals}):
         cn = next((e.names.get(key) for e in eps if e.names.get(key)), None) or []
         whole = bool(_FOUND_FLAG.search(key))

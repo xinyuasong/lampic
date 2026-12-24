@@ -57,14 +57,35 @@ class GR00T:
                 raise Unsupported(f"this file: {ex}", shown or path, 1) from None
         return None
 
+    def _part_sizes(self, action: set[str]) -> dict[str, int]:
+        """How many numbers each part has that the script takes out of the ACTION of the model, action["xyz"] for one. The
+        checkout's modality.json says it. If not, the parts of the arm share LIBERO's six numbers."""
+        rel = self.rel(self.libero_env_path)
+        parts = {n.slice.value: n.lineno for n in ast.walk(self.env_mod.tree) if isinstance(n, ast.Subscript)
+                 and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)
+                 and isinstance(n.value, ast.Name) and n.value.id in action}
+        try:
+            with open(os.path.join(self.repo, LIBERO_MODALITY_REL), encoding="utf-8-sig") as f:
+                spec = json.load(f)["action"]
+            said = {k: int(spec[k]["end"]) - int(spec[k]["start"]) for k in spec}
+        except (OSError, ValueError, KeyError, TypeError):
+            said = {}
+        size = {k: said.get(k.removeprefix("action."), 0) for k in parts}
+        if parts and min(size.values()) <= 0:
+            arm = [k for k in parts if "gripper" not in k]
+            if arm and 6 % len(arm):
+                raise Unsupported(f"an action in {len(parts)} parts, and nothing says how many numbers each has", rel,
+                                  min(parts.values()))
+            size = {k: 6 // len(arm) if k in arm else 1 for k in parts}
+        return size
+
     def replay_libero_deploy(self, close_val: float, open_val: float) -> tuple[float, float, list[Step]]:
         """What LiberoEnv.step(action) does to the gripper before self._env.step() gets it."""
         way = EvalPath(self.env_mod, [], {})
-        keys = {n.slice.value for n in ast.walk(self.env_mod.tree) if isinstance(n, ast.Subscript)
-                and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)}
+        size = self._part_sizes(way.sources)
         out = []
         for v in (close_val, open_val):
-            given = {k: np.array([v if "gripper" in k else 0.0]) for k in keys}
+            given = {k: np.full(n, v if "gripper" in k else 0.0) for k, n in size.items()}
             out.append(float(np.ravel(way.run(given)[0])[-1]))
         return out[0], out[1], way.steps
 

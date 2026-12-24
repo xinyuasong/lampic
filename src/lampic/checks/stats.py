@@ -202,7 +202,8 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
                                "robot moves here, but many times slower than in the rest of the dataset: a policy trained "
                                "on both learns two speeds for one move", episode=ep.index, value=float(np.mean(slow))))
             continue
-        if frac_idle > 0.9 and moving_s < 2.0 and not (moving_s >= 1.0 and _extent(ep, ctx, travels) >= 0.25):
+        told_nothing = ep.action is not None and ep.state is not None and not (ep.action != ep.action[0]).any()   # what moved was drift
+        if frac_idle > 0.9 and moving_s < 2.0 and (told_nothing or not (moving_s >= 1.0 and _extent(ep, ctx, travels) >= 0.25)):
             # one short reach at the end of a long wait is a task. Takes in which nothing happened go under 1% of the range
             out.append(Finding("idle", "idle.dead_episode", ERROR,
                                f"robot is still for {100 * frac_idle:.0f}% of the episode: nothing was demonstrated",

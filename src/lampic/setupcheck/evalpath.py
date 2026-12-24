@@ -116,6 +116,7 @@ class EvalPath:
                  natives: dict[str, Callable] | None = None):
         self.script, self.helpers, self.known, self.natives = script, helpers, known, natives
         self._finder = Replayer([script, *helpers], natives)
+        self._following: list[ast.AST] = []
         found = [w for w in self._find(script.tree.body, [], None) if w is not None]
         if not found:
             raise Unsupported("this file: no env.step(...) that gets the model's action", script.name, 1)
@@ -163,6 +164,7 @@ class EvalPath:
             if self._fresh(st, hit):
                 call = _model_call(st.value)
                 if call is not None and not _only_unpacks(st.value, call):
+                    self._check_upstream(st, fn)
                     return {_MODEL}, [self._after_the_call(st, call), *before[i + 1:]], step
                 self._check_upstream(st, fn)
                 return hit, before[i + 1:], step
@@ -170,20 +172,50 @@ class EvalPath:
                 want = (want - hit) | _names(st.value)
         params = {a.arg for a in fn.args.args + fn.args.kwonlyargs} if fn is not None else set()
         if hit := want & params - {"self", *self.known}:
-            caller = next((c for c in _calls(self.script.tree) if _name(c) == fn.name), None)
-            if caller is not None and _name(caller) not in ("step", "apply_action"):
+            callers = [c for c in _calls(self.script.tree) if _name(c) == fn.name]
+            if not callers or fn.name in ("step", "apply_action"):
+                return hit, before, step
+            ways = []
+            if fn not in self._following:       # two functions may call each other
+                self._following.append(fn)
+                ways = [w for w in self._given(fn, hit) if w is not None]
+                self._following.pop()
+            if len(ways) != 1:
                 raise Unsupported(f"{fn.name}(), which is given the action by another function of this file", self.script.name,
-                                  caller.lineno)
-            return hit, before, step
+                                  callers[0].lineno)
+            return ways[0][0], [*ways[0][1], *before], step
         return None
 
-    def _after_the_call(self, st: ast.stmt, call: ast.Call) -> ast.stmt:
-        """ST without its call of the model: what is left is an edit like any other."""
-        self._check_function(call, self.script)
+    def _given(self, fn: ast.FunctionDef, params: set[str], body: list[ast.stmt] | None = None,
+               before: tuple[ast.stmt, ...] = (), inside: ast.FunctionDef | None = None) -> Iterator:
+        """For every call of FN in this file: the way of the action to its PARAMS, as _trace gives it."""
+        for i, st in enumerate(body if body is not None else self.script.tree.body):
+            seen = (*before, *(body or self.script.tree.body)[:i])
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if st is not fn:
+                    yield from self._given(fn, params, st.body, (), None if isinstance(st, ast.ClassDef) else st)
+            elif blocks := _blocks(st):
+                for b in blocks:
+                    yield from self._given(fn, params, b, seen, inside)
+            else:
+                for c in _calls(st):
+                    if _name(c) == fn.name:
+                        order = [a.arg for a in fn.args.args if a.arg != "self"]
+                        got = dict(zip(order, c.args, strict=False)) | {k.arg: k.value for k in c.keywords}
+                        if not params <= set(got) or any(isinstance(a, ast.Starred) for a in c.args):
+                            yield None
+                            continue
+                        hand_over = [ast.copy_location(ast.Assign([ast.Name(p, ast.Store())], got[p]), c) for p in sorted(params)]
+                        end = ast.Call(c.func, [ast.Tuple([ast.Name(p, ast.Load()) for p in sorted(params)], ast.Load())], [])
+                        yield self._trace([*seen, *hand_over], ast.copy_location(end, c), inside)
 
+    def _after_the_call(self, st: ast.stmt, call: ast.Call) -> ast.stmt:
+        """ST without its call of the model: what is left is an edit like any other. One action stands in for the call, so
+        the [0] that takes the first action of a chunk goes with it."""
         class Swap(ast.NodeTransformer):
-            def visit_Call(self, node):
-                if ast.unparse(node) == ast.unparse(call):
+            def visit(self, node):
+                first = isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value == 0
+                if ast.unparse(node.value if first else node) == ast.unparse(call):
                     return ast.copy_location(ast.Name(_MODEL, ast.Load()), node)
                 return self.generic_visit(node)
         return Swap().visit(copy.deepcopy(st))
@@ -257,6 +289,8 @@ class EvalPath:
             want |= more
             given |= made
         for n in (n for st in body for n in ast.walk(st)):
+            if isinstance(n, ast.AnnAssign) and n.value is None:
+                continue        # `action: np.ndarray` gives it no value
             if isinstance(n, ast.Return) and n.value is not None or isinstance(n, (ast.Assign, ast.AnnAssign)) and _bound(n) & want:
                 bad = self._edits(n.value, want | given)
             elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):

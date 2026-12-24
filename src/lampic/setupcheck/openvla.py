@@ -177,7 +177,9 @@ class OpenVLA:
             out[k.value] = Registry(k.value, ast.unparse(v), rel, k.lineno, fn.lineno if fn else 0)
 
         for st in m.tree.body:
-            if REGISTRY not in stored(st) and not (isinstance(st, ast.Expr) and REGISTRY in ast.unparse(st)):
+            if REGISTRY not in stored(st) and not (
+                    isinstance(st, ast.Expr) and any(isinstance(n, ast.Name) and n.id == REGISTRY for n in ast.walk(st))
+                    and not (isinstance(st.value, ast.Call) and ast.unparse(st.value.func) == "print")):
                 continue
             target = st.targets[0] if isinstance(st, ast.Assign) else getattr(st, "target", None)
             call = st.value if isinstance(st, ast.Expr) else None
