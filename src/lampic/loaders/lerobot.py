@@ -18,6 +18,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from .._paths import fill, stays_below
+from ..checks._util import _ranges
 from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoRef, declared_camera_fps, tasks_per_row
 
 NON_SIGNAL = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
@@ -537,17 +538,6 @@ def _bad_path(rel: str, episode: int, camera: str | None = None) -> Finding:
     return Finding("schema", "schema.bad_path", ERROR,
                    f"meta/info.json points outside the dataset folder ({rel!r}), so this file was not read",
                    episode=episode, camera=camera)
-
-
-def _ranges(ids: list[int]) -> str:
-    out, a = [], None
-    for j, x in enumerate(ids):
-        if a is None:
-            a = x
-        if j + 1 == len(ids) or ids[j + 1] != x + 1:
-            out.append(str(a) if a == x else f"{a}-{x}")
-            a = None
-    return ", ".join(out)
 
 
 class _DataFile:

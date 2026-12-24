@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.7.9
+
+**Run the audit again if you used a printed gripper direction, or a formula from `--target`.** When the command stands a
+little past open for most of the episode, 0.7.8 and older could print the direction the wrong way round.
+
+New faults it finds:
+
+- Every camera of an episode shows one still picture for 2 seconds or longer while the robot moves. A camera that hung was
+  missed when the video was compressed again afterwards, or when the cameras are slower than the joints and repeat
+  pictures all the time.
+- A robot that ignores its command for the whole episode (`idle.command_ignored`, a warning): the command goes somewhere, and
+  no joint moves by even 1% of its range. Before, such an episode was fine, or got "still at the start, trim it". That is 7
+  of the first 1,500 episodes of `lerobot/droid_1.0.1`.
+- An arm that reads the same values for a whole episode while the other arm works. The audit now looks at that arm's own wrist
+  camera in every such episode, also in those that the video sample leaves out. When nobody could look at the camera
+  (`--no-video`, no video reader, a broken file), it is a warning that names the camera and the episodes. An arm
+  that the camera shows at rest is no longer reported.
+
+Good episodes that are no longer held back:
+
+- Two arms that take turns are not "cameras swapped" any more. When the arm that usually rests does the work in this episode,
+  and its wrist camera is the one that sees everything move, the names are right. `lampic watch` uses the same rule.
+- Grippers whose direction was read the wrong way round, see above.
+- A hand that turns slower than its command has no "inverted sign". Its rotation (six numbers) is now compared as one.
+- Open fingers that read exactly 0 are not a dropped sensor when their command is at 0 in the same moment. This now also
+  works when the command has another name (`finger.q_des` for `finger.q`) and another place in the list.
+- Some drivers report every small reading as exactly 0. Where three other episodes show that, and no command says otherwise,
+  a joint that rests at 0 is not a dropped sensor.
+- Recordings of an odd shape no longer stop a check for the whole dataset: a joint name without a column, readings or commands
+  that only some episodes have, a gripper whose commands are all missing. An episode whose readings or commands have
+  fewer or more rows than it has timestamps is an error of that one episode.
+
+Easier to use:
+
+- A folder that Lampic can't read gets an answer that helps. ROS 1 bags and the older ROS 2 `.db3` bags are named, with the
+  commands that turn them into `.mcap`. A folder that holds several LeRobot datasets lists them. For other files, it says
+  what Lampic reads and how to bring in a format of your own.
+- `autopsy.html` starts with what was found and what to do next, in the words of the terminal: "keep out of training" and
+  "worth a look". Checks that found nothing are one line. The layout of `quarantine.json` hasn't changed.
+- The delay of a camera is said in plain words: how much later or earlier the picture is than in the other episodes, and
+  what to look for.
+
 ## 0.7.8
 
 - Recordings of a person in LeRobot and the other row formats (head cameras, gloves, hand-held grippers) get three new

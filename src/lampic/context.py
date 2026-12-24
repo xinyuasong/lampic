@@ -238,10 +238,10 @@ def base_columns(names: list[str] | None) -> list[int]:
     return [j for j, n in enumerate(names) if j in twist or BASE_CMD.search(n)]
 
 
-def base_moving(ep: Episode, ctx: Context, level: float = 0.05) -> np.ndarray:
-    """Per frame: some base-velocity command is away from zero by more than LEVEL of its usual size."""
+def base_moving(ep: Episode, ctx: Context, level: float = 0.05, cols: list[int] | None = None) -> np.ndarray:
+    """Per frame: some base-velocity command is away from zero by more than LEVEL of its usual size. COLS: only these."""
     a = ep.signals.get("action")
-    cols = base_columns(ep.names.get("action")) if a is not None else []
+    cols = (base_columns(ep.names.get("action")) if cols is None else cols) if a is not None else []
     if not cols:
         return np.zeros(ep.length, dtype=bool)
     sc = ctx.scales.get("action", [])

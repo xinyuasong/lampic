@@ -48,6 +48,10 @@ def _features(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]] 
             continue
         rows.append(np.concatenate(parts))
         ids.append(e.index)
+    # an episode without joint readings can't be compared with one that has them
+    sizes = [len(r) for r in rows]
+    usual = max(sorted(set(sizes), reverse=True), key=sizes.count, default=0)
+    rows, ids = [r for r in rows if len(r) == usual], [i for i, r in zip(ids, rows, strict=True) if len(r) == usual]
     if len(rows) < MIN_EPISODES:
         return None
     X = np.stack(rows)

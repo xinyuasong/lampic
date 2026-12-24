@@ -142,10 +142,7 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
     thumbs = {i: vd.jpeg(dec.thumbs[i]) for i in sorted(cand) if i < n}
     strip_idx = np.linspace(0, n - 1, 6).round().astype(int).tolist() if n >= 6 else list(range(n))
     strip = [(i, vd.jpeg(dec.thumbs[i], 70)) for i in strip_idx]
-    changing = None
-    if n >= 10:
-        G = np.stack([vd._norm_light(g) for g in dec.gray[::2]]).astype(np.float32)  # flicker-proof
-        changing = float((G.std(axis=0) > 8.0).mean())
+    changing = _changing(dec.gray[::2]) if n >= 10 else None
     mean_img = None
     if n:
         acc = np.zeros((12, 16, 3), dtype=np.float64)
@@ -157,8 +154,25 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
         mean_img = (acc / k).astype(np.float32)
     vf = VideoFeatures(camera=ref.key, kind=ref.kind, t=dec.t, luma=luma, luma_std=lstd, diff=diff,
                        flow=flow, flow_cells=cells, flow_coh=coh, changed_px=px, torn=torn, changing=changing, expected=expected, errors=dec.errors, thumbs=thumbs, strip=strip,
-                       mean_img=mean_img, own_fps=own_fps)
+                       mean_img=mean_img, own_fps=own_fps, same_since=vd.same_since(dec.gray))
     return ei, vf
+
+
+def _changing(gray) -> float:
+    """The share of the picture whose brightness changes over the episode, apart from flicker and black pictures."""
+    seen = [g for g in gray if np.std(g) >= 2.0]
+    gray = seen if len(seen) >= 5 else gray
+    return float((np.stack([vd._norm_light(g) for g in gray]).astype(np.float32).std(axis=0) > 8.0).mean())
+
+
+def _look_job(job) -> VideoFeatures:
+    """What one camera shows, without the parts that take time: enough to tell if the arm it rides on stood still."""
+    ref, fps = job
+    dec = vd.decode(ref, fps)
+    n = len(dec.t)
+    luma, std = (np.array([f(g) for g in dec.gray]) for f in (np.mean, np.std))
+    return VideoFeatures(ref.key, ref.kind, dec.t, luma, std, np.zeros(n), np.zeros(n), None, dec.errors,
+                         changing=_changing(dec.gray[::2]) if n >= 10 else None)
 
 
 def _light_job(job) -> tuple[np.ndarray | None, float]:
@@ -267,17 +281,23 @@ def _map_jobs(fn, jobs: list, workers: int, chunksize: int = 1) -> Iterator[tupl
 
 
 def _drop_misshapen(ds: Dataset) -> tuple[Dataset, list[Finding]]:
-    """Episodes whose signals have a different width than the rest of the dataset, or whose action
-    and state row counts differ, get an ERROR and are left out of the cross-episode maths (which
-    would otherwise crash on them)."""
+    """Episodes whose signals have a different width than the rest of the dataset, or whose action,
+    state and times differ in how many rows they have, get an ERROR and are left out of the cross-episode
+    maths (which would otherwise crash on them)."""
     out: list[Finding] = []
+    # a signal without a single column holds nothing: the same as none
+    empty = {e.index: [k for k, x in e.signals.items() if getattr(x, "ndim", 0) == 2 and not x.shape[1]] for e in ds.episodes}
+    had = [k for ks in empty.values() for k in ks]
+    ds = dataclasses.replace(ds, episodes=[
+        dataclasses.replace(e, signals={k: x for k, x in e.signals.items() if k not in empty[e.index]})
+        if empty[e.index] else e for e in ds.episodes])
     widths: dict[str, list[int]] = {}
     for e in ds.episodes:
         for k, x in e.signals.items():
             if x is not None and getattr(x, "ndim", 0) == 2:
                 widths.setdefault(k, []).append(x.shape[1])
     usual = {k: max(set(v), key=v.count) for k, v in widths.items()}
-    needed = [k for k in ("observation.state", "action") if len(widths.get(k, [])) > len(ds.episodes) / 2]
+    needed = [k for k in ("observation.state", "action") if k in usual and len(widths[k]) + had.count(k) > len(ds.episodes) / 2]
     keep = []
     for e in ds.episodes:
         if not (np.isfinite(e.fps) and e.fps > 0):
@@ -292,9 +312,13 @@ def _drop_misshapen(ds: Dataset) -> tuple[Dataset, list[Finding]]:
         bad = [f"{k} has {x.shape[1]} channels (the rest of the dataset has {usual[k]})"
                for k, x in e.signals.items() if x is not None and getattr(x, "ndim", 0) == 2 and k in usual
                and x.shape[1] != usual[k]]
+        bad += [f"{k} has 0 channels (the rest of the dataset has {usual[k]})" for k in empty[e.index] if k in usual]
         lens = {len(x) for x in (e.state, e.action) if x is not None}
         if len(lens) > 1:
             bad.append(f"action has {len(e.action)} rows but observation.state has {len(e.state)}")
+        elif lens and lens != {e.length}:
+            k, n = "observation.state" if e.state is not None else "action", lens.pop()
+            bad.append(f"{k} has {n} row{'s' if n != 1 else ''} but the episode has {e.length} timestamps")
         if bad:
             out.append(Finding("schema", "schema.shape_mismatch", ERROR,
                                "; ".join(bad) + ": left out of the other checks", episode=e.index))
@@ -495,6 +519,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         roles, rf = checks.value("video", video_checks.check_camera_roles, pooled, still_episodes=still, parked=parked,
                             otherwise=({}, []))
         checks.run("video", video_checks.check_video, ds, ctx, videos, th, sees, roles)
+        checks.run("video", video_checks.check_hung_cameras, ds, ctx, videos, th, findings)
         blind = {e.index for e in ds.episodes if e.state is None and e.action is None} & videos.keys()
         if blind:
             checks.run("video", capture.check_frozen_view, ds, {ei: videos[ei] for ei in blind}, th)
@@ -510,7 +535,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         empty = {(f.episode, f.camera) for f in findings if f.code == "schema.no_pictures"}
         findings[:] = [f for f in findings if not (f.code in ("video.missing_frames", "video.dropped_frames")
                                                    and (f.episode, f.camera) in empty)]
-        checks.run("video", video_checks.check_camera_swap, pooled)
+        checks.run("video", video_checks.check_camera_swap, pooled, ds=ds)
         checks.run("video", video_checks.check_frame_rate, ds, videos)
         findings += rf
         checks.run("video", video_checks.check_scene_change, ds, ctx, pooled, th, roles)
@@ -538,7 +563,20 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
                     f"({', '.join(cams[:3])}{more}) but the video decoder is not installed. Black, frozen, lost "
                     f"or torn frames and camera lag were not checked. Install it with "
                     f"pip install \"lampic[video]\" and run again", value=float(len(cams))))
-    checks.run("integrity", integrity.check_frozen_arm, ds, ctx, videos)
+    looks: dict[int, list[VideoFeatures]] = {}
+    if video and not worn:
+        # an arm that stands still for a whole episode: its own wrist cameras tell whether the joints or the arm stopped.
+        # The sample may have missed the episode, so look at them now
+        ask, by_index = [], {ep.index: ep for ep in ds.episodes}
+        for ei, (side, _) in checks.value("integrity", integrity.still_arms, ds, otherwise={}).items():
+            if not (integrity.base_drives(by_index[ei], ctx) or any(integrity.rides_on(vf.camera, side) for vf in videos.get(ei, []))):
+                ask += [(ei, (ref, by_index[ei].fps)) for ref in by_index[ei].videos if integrity.rides_on(ref.key, side)]
+        got = _map_jobs(_look_job, [job for _, job in ask], workers or max(1, min(os.cpu_count() or 1, 8)))
+        for (ei, _), (vf, _) in zip(ask, got, strict=True):
+            if vf is not None:
+                looks.setdefault(ei, []).append(vf)
+    seen = {ei: videos.get(ei, []) + looks.get(ei, []) for ei in videos.keys() | looks.keys()}
+    checks.run("integrity", integrity.check_frozen_arm, ds, ctx, seen, _camera_names(ds))
     if not worn:
         checks.run("split", split.check_split, ds, ctx, videos, roles, mean_imgs)
         checks_run.append("split")

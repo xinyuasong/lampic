@@ -403,6 +403,21 @@ def frame_signals(dec: Decoded):
     return luma, lstd, diff, flow, cells, coh
 
 
+def same_since(gray, level: int = 10, few: int = 3) -> np.ndarray:
+    """Per frame: the first frame of the stretch it belongs to, in which the picture stays what it was at the start. A
+    video with a key frame every second frame compresses one and the same picture again and again, and each time it comes
+    out a little different (up to 5 gray levels here), so a camera that hangs isn't always an exact repeat. An arm that
+    moves changes some pixels by far more, however slowly, because each picture is compared with the first."""
+    out = np.zeros(len(gray), dtype=np.int64)
+    first = None
+    for i, g in enumerate(gray):
+        g = cv2.blur(g, (3, 3))
+        if first is None or int((cv2.absdiff(g, first) > level).sum()) > few:
+            first, a = g, i
+        out[i] = a
+    return out
+
+
 def frame_extras(dec: Decoded, px_level: int = 12, jump: float = 15.0, max_run: int = 5,
                  ratio: float = 0.3):
     """Per frame: share of pixels whose gray level changed by more than px_level since the previous

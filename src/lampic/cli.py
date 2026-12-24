@@ -128,7 +128,8 @@ def _load_source(args, log):
     )
     _note_absent_episodes(ds, eps, args)
     secs = time.time() - t0
-    log(f"loaded {len(ds.episodes)} episodes ({ds.fmt} {ds.version}, {ds.fps:g} fps) in {secs:.1f} s")
+    kind = ds.fmt if ds.version in ("", ds.fmt) else f"{ds.fmt} {ds.version}"
+    log(f"loaded {len(ds.episodes)} episodes ({kind}, {ds.fps:g} fps) in {secs:.1f} s")
     if secs > 20 and _is_hub_id(args.source) and not _hf_token():
         log("tip: Hugging Face slows down anonymous downloads; `hf auth login` (free account) makes them faster")
     return ds, eps
@@ -791,6 +792,8 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
         out.append(f"                    {n} episode{'s' if n != 1 else ''}: {eg}")
     if q or w:
         out.append(f"  Next:             open {hpath}")
+        if q and not worn:
+            out.append("                    lampic export YOUR_DATASET --out clean   writes only the good episodes")
 
     if q:
         from .report.html_report import group_holds
@@ -1133,12 +1136,13 @@ def _missing_extra(e: ModuleNotFoundError) -> str:
 
 START_HERE = f"""lampic {__version__}: check robot training data before you train on it.
 
+Check your recordings (LeRobot, MCAP, HDF5, RLDS, Zarr or WebDataset; a folder or a Hugging Face id):
+  lampic audit ./my_dataset                        which episodes to keep out of training, and why
+  lampic export ./my_dataset --out clean           write only the good episodes
+  lampic audit lerobot/svla_so100_stacking         no recordings at hand? Try it on a public dataset
+
 Training OpenVLA? Inside your openvla (or openvla-oft) checkout:
   lampic setup-check lerobot/LIBERO_10-Cosmos3     is the gripper learned the right way round?
-
-Check every episode of a dataset (LeRobot, MCAP, HDF5, RLDS, Zarr, WebDataset video; local folder or Hugging Face id):
-  lampic audit lerobot/svla_so100_stacking         which episodes to keep out of training, and why
-  lampic export ./my_dataset --out clean           write only the clean episodes
 
 More: lampic audit --help, lampic setup-check --help"""
 

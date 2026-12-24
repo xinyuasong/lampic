@@ -286,6 +286,10 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
     eps = {e.index: e for e in ds.episodes}
     videos = _mask_base_motion(ds, ctx, videos)
     speeds = {ei: _joint_speeds(eps[ei], ctx) for ei in videos if ei in eps}
+    # without readings the command stands in, and that may have other joints: what a camera sees of one says nothing of the other
+    widths = [s.shape[1] for s in speeds.values() if s is not None]
+    usual = max(sorted(set(widths), reverse=True), key=widths.count, default=0)
+    speeds = {ei: s for ei, s in speeds.items() if s is not None and s.shape[1] == usual}
     weights = _camera_weights(videos, speeds, eps)
     # "where the arm is in the picture" only means something for a camera that stands still
     cells = {c: w for c, w in _cell_weights(videos, speeds, eps, weights).items()
@@ -327,7 +331,7 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
         spread = float(np.median(np.abs(lags - med))) * 1.4826
         frame_ms = 1000.0 / float(np.median([eps[e.episode].fps for e in good]))
         out.append(Finding("lag", "lag.typical", WARN if abs(med) >= th.lag_abs_warn_ms else INFO,
-                           f"{cam}: video {'lags' if med >= 0 else 'leads'} joint motion by {abs(med):.0f} ms "
+                           f"{cam}: the picture is {_behind(med)} the joints "
                            f"(median of {len(good)} episodes, spread +/-{spread:.0f} ms; one frame = {frame_ms:.0f} ms)",
                            camera=cam, value=med))
         if spread > th.lag_max_spread_ms:
@@ -369,8 +373,9 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
                     else:
                         note = f"; both halves agree ({halves[0]:.0f} and {halves[1]:.0f} ms)"
                 out.append(Finding("lag", "lag.desync", sev,
-                                   f"{cam}: video {'lags' if e.lag_ms >= 0 else 'leads'} joints by {abs(e.lag_ms):.0f} ms in this episode, "
-                                   f"{abs(dev):.0f} ms {'more' if dev > 0 else 'less'} than the dataset's typical {med:.0f} ms (match r={e.corr:.2f}){note}",
+                                   f"{cam}: the picture is {abs(dev):.0f} ms {'later' if dev > 0 else 'earlier'} than usual in this episode: "
+                                   f"{_behind(e.lag_ms)} the joints, in the others {_behind(med)} (match r={e.corr:.2f}). Play it: if the arm "
+                                   f"in the picture doesn't move with the joints, leave the episode out{note}",
                                    episode=e.episode, camera=cam, value=e.lag_ms))
     return _cross_check(out, ests, videos, eps, typical, th), ests
 
@@ -390,6 +395,10 @@ def _camera_offset(a: VideoFeatures, b: VideoFeatures, window_s: float) -> tuple
     vfps = 1.0 / float(np.median(dt))
     off, r, _, _ = estimate_lag(t, np.asarray(b.flow, dtype=float), a, vfps, window_s)
     return off, (float(r) if np.isfinite(r) else 0.0), vfps
+
+
+def _behind(ms: float) -> str:
+    return f"{abs(ms):.0f} ms {'behind' if ms >= 0 else 'ahead of'}"
 
 
 def _cross_check(out: list[Finding], ests: list[LagEstimate], videos, eps, typical, th) -> list[Finding]:

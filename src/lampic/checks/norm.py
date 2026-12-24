@@ -243,7 +243,7 @@ def check_norm(ds: Dataset, ctx: Context, norm_stats: dict | None = None) -> lis
             stale_sev = INFO
         elif feat == "action":
             stale_sev = WARN
-        for j, name in enumerate(names):
+        for j, name in enumerate(names[:X.shape[1]]):
             v = X[:, j]
             v = v[np.isfinite(v)]
             if len(v) < 50:

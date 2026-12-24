@@ -7,15 +7,17 @@ import re
 
 import numpy as np
 
-from ..context import Context, is_gripper, is_rate
+from ..context import Context, base_columns, base_moving, is_gripper, is_rate
 from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding
 from ._util import (
     GUESS,
     _corr,
+    _ranges,
     _runs,
     _strip,
     action_is_delta,
     discrete_channel,
+    joint_of,
     marked_missing,
     model_input,
     named_person,
@@ -410,6 +412,66 @@ def _comes_to_zero(x: np.ndarray, near: float) -> bool:
     return bool(((x[1:] == 0) & small[:-1] | (x[:-1] == 0) & small[1:]).any())
 
 
+def _beside_zero(x: np.ndarray, gone: np.ndarray) -> np.ndarray:
+    """The readings right before and after each stretch of exact zeros. GONE: rows the dataset marks as missing."""
+    z, real = (x == 0) & ~gone, (x != 0) & ~gone & np.isfinite(x)
+    return np.concatenate([x[:-1][z[1:] & real[:-1]], x[1:][z[:-1] & real[1:]]])
+
+
+def _zero_band(far: np.ndarray, rng: float, least: float) -> float:
+    """Some drivers report every small reading as 0. Then a joint gets to 0, and leaves it, by way of small readings, in one
+    episode after the other: how far from 0 such a reading may be, 0.0 where this isn't seen. FAR: the largest one beside a 0
+    in every other episode, for a lost reading must not speak for itself. LEAST: the smallest reading that is not 0. Where
+    the driver reports smaller ones than those beside the zeros, it doesn't turn them into 0."""
+    # one lost packet in another episode must not make the band wider
+    good = far <= min(0.1 * rng, 2 * float(np.median(far))) if len(far) else far
+    return min(1.25 * float(far[good].max()), 3 * least) if np.sum(good) >= 3 and np.mean(good) >= 0.66 else 0.0
+
+
+def _glides(x: np.ndarray, a: int, b: int) -> bool:
+    """Was the joint on its way to 0 before frame A, or does it move off after B? One more step like the last one, or two,
+    leads to 0. A reading that is lost while the joint stands still is not on its way."""
+    ways = [(x[p], x[q]) for p, q in ((a - 1, a - 2), (b + 1, b + 2)) if min(p, q) >= 0 and max(p, q) < len(x)]
+    return any(abs(far) > abs(near) and abs(near) <= 2 * abs(far - near) for near, far in ways)
+
+
+def _rests_at_zero(x: np.ndarray, gone: np.ndarray, band: float, min_run: int, glide: bool) -> bool:
+    """Does the joint stand at exactly 0 for a while, and get there and leave by way of a reading within BAND? GLIDE: it must
+    be seen on its way."""
+    for a, b in _runs((x == 0) & ~gone):
+        nb = [x[k] for k in (a - 1, b + 1) if 0 <= k < len(x)]
+        if b - a + 1 >= min_run and nb and all(abs(v) <= band for v in nb) and (not glide or _glides(x, a, b)):
+            return True
+    return False
+
+
+def _told_zero(ds: Dataset, ep: Episode, j: int, a: int, b: int, seen: dict[int, int | None]) -> bool:
+    """Is joint J told to be at 0 in frames A to B, by a command with another ending (finger.q_des for finger.q)? Only a
+    command that is at 0 when the reading is, and away from it when the reading is, in the whole dataset: the speed or
+    the force that comes with a command is 0 whenever the joint rests. SEEN: joint -> the column of its command."""
+    if ep.action is None or ep.state is None or len(ep.action) != len(ep.state):
+        return False
+    if j not in seen:
+        seen[j] = None
+        joint = joint_of(str(ep.names["observation.state"][j]))
+        cols = [c for c, n in enumerate((ep.names.get("action") or [])[: ep.action.shape[1]]) if joint and joint_of(str(n)) == joint]
+        if len(cols) == 1:
+            both = [(e.state[:, j], e.action[:, cols[0]]) for e in ds.episodes if e.state is not None and e.action is not None
+                    and len(e.state) == len(e.action) and e.state.shape[1] > j and e.action.shape[1] > cols[0]]
+            x, cmd = (np.concatenate(v) for v in zip(*both, strict=True))
+            known = np.isfinite(x) & np.isfinite(cmd)
+            x, cmd = x[known], cmd[known]
+            away = np.abs(cmd) > 0.02 * np.abs(cmd).max(initial=0.0)
+            if away.any() and not away.all() and np.mean(x[away] == 0) <= 0.25 and np.mean(x[~away] != 0) <= 0.25:
+                seen[j] = cols[0]
+    c = seen[j]
+    if c is None or ep.action.shape[1] <= c:
+        return False
+    cmd, most = np.abs(ep.action[:, c]), max(float(np.nanmax(np.abs(e.action[:, c]))) for e in ds.episodes
+                                             if e.action is not None and len(e.action) and e.action.shape[1] > c)
+    return bool(np.mean(cmd[a: b + 1] <= 0.02 * most) >= 0.9)
+
+
 def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
     """A joint reads exactly the same value for >= 1 s while its command moves."""
     out = []
@@ -426,6 +488,49 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
     # in how many episodes the joint arrives at 0, or leaves it, by way of a reading next to 0 (within 2% of its range)
     sc = ctx.scales.get("observation.state", [])
     near_zero = [sum(_comes_to_zero(m[:, j], 0.02 * sc[j].range) for m in mats if m.shape[1] > j) if j < len(sc) else 0 for j in range(D)]
+    commands: dict[int, int | None] = {}        # joint -> the command that says when it is at 0, see _told_zero
+    beside: dict[int, tuple] = {}       # joint -> its episodes and readings, and what stands next to a 0 there. Filled when needed
+
+    def rests(j: int, ep: Episode, a: int, b: int) -> bool:
+        """Did the joint really stand at 0 in frames A to B? Only when the other episodes show how it gets there."""
+        if j not in beside:
+            cols, table = [], []
+            for e in ds.episodes:
+                if e.state is not None and e.state.shape[1] > j:
+                    x, gone = e.state[:, j], marked[e.index][:, j] if e.index in marked else np.zeros(len(e.state), bool)
+                    near, size = _beside_zero(x, gone), np.abs(x[(x != 0) & ~gone & np.isfinite(x)])
+                    cols.append((e.index, x, gone))
+                    table.append((near.min(), near.max()) if len(near) else (np.nan, np.nan))
+                    table[-1] += (float(size.min()) if len(size) else np.inf,)
+            beside[j] = cols, np.array(table)
+        cols, table = beside[j]
+        low, high, least = table[[i != ep.index for i, _, _ in cols]].T
+        seen = np.isfinite(low)
+        low, high = low[seen], high[seen]
+        band = _zero_band(np.maximum(np.abs(low), np.abs(high)), sc[j].range, float(least.min(initial=np.inf)))
+        x, nb = ep.state[:, j], [k for k in (a - 1, b + 1) if 0 <= k < ep.length]
+        if not band or any(not abs(x[k]) <= band for k in nb):
+            return False
+        # a command under another name (elbow.cmd for elbow.pos) says where the joint should be
+        same = joint_of(str(ep.names["observation.state"][j]))
+        for c, n in enumerate((ep.names.get("action") or []) if ep.action is not None else []):
+            if c < ep.action.shape[1] and same and joint_of(str(n)) == same:
+                far = np.abs(ep.action[a: b + 1, c])
+                if not (np.nanmedian(far) <= band and np.nanmax(far) <= 3 * band):
+                    return False
+        both = bool((low < 0).any() and (high > 0).any())
+        if nb and both:
+            return True
+        # it is there all the time, or never goes below 0: then other episodes must show that it stays at 0
+        if nb and not _glides(x, a, b):
+            return False
+        need = 1 if both else 3
+        for i, v, gone in cols:
+            need -= i != ep.index and _rests_at_zero(v, gone, band, max(10, int(round(ep.fps))), not both)
+            if need == 0:
+                return True
+        return False
+
     unnamed: dict[int, float] = {}
     if follows:
         known = set(gripper_joints(ds, first.names["observation.state"]))
@@ -474,7 +579,12 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                         cmd = A[a: b + 1, cmd_col[j]]
                         if np.nanmedian(np.abs(cmd)) <= margin:
                             continue  # commanded to 0 and reads 0 (a gripper closed all the way): normal
+                    elif b - a + 1 >= min_run and _told_zero(ds, ep, j, a, b, commands):
+                        continue
                     if b - a + 1 >= 0.95 * len(x):
+                        # an arm parked at 0, which this joint is seen to reach step by step in other episodes
+                        if j not in cmd_col and rests(j, ep, a, b):
+                            break
                         out.append(Finding("integrity", "integrity.zero_episode", WARN,
                                            f"'{sn[j]}' reads exactly 0.0 for the whole episode, while other episodes read "
                                            f"{sc[j].lo_nz:.3g} to {sc[j].hi_nz:.3g}: this joint was not recorded here "
@@ -488,6 +598,10 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                         gap = sc[j].lo_nz if sc[j].lo_nz > 0 else -sc[j].hi_nz   # how far 0 is from normal
                         nb = [x[k] for k in (a - 1, b + 1) if 0 <= k < len(x) and np.isfinite(x[k])]
                         if nb and all(abs(v) <= max(margin, 0.5 * gap) for v in nb):
+                            continue
+                        # a joint that rests most of the time has a narrow usual range, and then its driver's own idea of 0
+                        # looks far away. Where there is a command, that one says where the joint should be
+                        if nb and j not in cmd_col and rests(j, ep, a, b):
                             continue
                         # an open finger rests at the end of its travel, and that is 0: in several episodes it is seen
                         # to get there step by step, which a lost reading never does. It may leave faster than a glide,
@@ -709,16 +823,14 @@ def check_hand_updates(ds: Dataset, ctx: Context) -> list[Finding]:
                     f"state when you train on this data", joint=str(stuck[0]), value=float(len(hit)))]
 
 
-def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> list[Finding]:
-    """One arm of a two-arm robot reads bit-for-bit the same values for a whole episode while the other
-    arm works. A real parked arm still shows sensor noise (about 0.003 rad on a real ALOHA set); a stream
-    that stopped updating shows none. When that arm's wrist camera is decoded and sees its view change
-    like a moving arm (share of changing pixels >= 0.85; parked ~0.2), the joints stopped updating while
-    the arm moved (seen on a public two-arm set: the same 7 values in every frozen episode)."""
-    out: list[Finding] = []
-    videos = videos or {}
-    by_index = {e.index: e for e in ds.episodes}
-    frozen: dict[int, tuple[str, tuple]] = {}
+# the share of a wrist camera's picture that changes over an episode in which its arm moves (parked: about 0.2)
+CAMERA_MOVES = 0.85
+
+
+def still_arms(ds: Dataset) -> dict[int, tuple[str, tuple]]:
+    """Episodes in which one arm of a two-arm robot reads bit for bit the same values throughout while the other arm
+    works: the side that stands still, and where."""
+    out: dict[int, tuple[str, tuple]] = {}
     for ep in ds.episodes:
         S = ep.state
         if S is None or len(S) < max(10, int(2 * ep.fps)):
@@ -734,23 +846,67 @@ def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> l
         ptp = {sd: float(np.nanmax(np.ptp(S[:, cols], axis=0))) for sd, cols in sides.items()}
         for sd, other in (("left", "right"), ("right", "left")):
             if ptp[sd] == 0.0 and ptp[other] > 0.05:
-                frozen[ep.index] = (sd, tuple(np.round(S[0, sides[sd]], 6).tolist()))
+                out[ep.index] = (sd, tuple(np.round(S[0, sides[sd]], 6).tolist()))
+    return out
+
+
+def rides_on(camera: str, side: str) -> bool:
+    """Is CAMERA mounted on the arm on this SIDE?"""
+    return (side_of(camera) or side_of(camera.rsplit(".", 1)[-1])) == side and _MOUNTED_CAM.search(camera) is not None
+
+
+def base_drives(ep: Episode, ctx: Context) -> bool:
+    """Does the robot drive at any moment? The 'left_base_joint' of an arm is no wheel."""
+    names = [str(n) for n in ep.names.get("action") or []]
+    return bool(base_moving(ep, ctx, cols=[j for j in base_columns(names) if side_of(names[j]) is None]).any())
+
+
+def _arm_moved(vfs: list, seconds: float) -> tuple[str, float] | None:
+    """The wrist camera that saw the most, and how much of its picture changed. None: they can't tell."""
+    told = []
+    for vf in vfs:
+        if vf.changing is None:
+            continue
+        # a black picture never changes, and what a hole in the video hides nobody saw
+        gaps = np.diff(np.concatenate([[0.0], vf.t, [seconds]]))
+        blind = np.median(vf.luma_std) < 2.0 or gaps.max() > max(0.5, 3 * float(np.median(gaps)))
+        if vf.changing >= CAMERA_MOVES or not blind:
+            told.append((float(vf.changing), vf.camera))
+    return max(told)[::-1] if told else None
+
+
+def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None, cameras: list[str] | None = None) -> list[Finding]:
+    """One arm of a two-arm robot reads bit-for-bit the same values for a whole episode while the other
+    arm works. A real parked arm still shows sensor noise (about 0.003 rad on a real ALOHA set); a stream
+    that stopped updating shows none. When that arm's wrist camera is decoded and sees its view change
+    like a moving arm (share of changing pixels >= 0.85; parked ~0.2), the joints stopped updating while
+    the arm moved (seen on a public two-arm set: the same 7 values in every frozen episode).
+
+    CAMERAS: all that the dataset has, read or not."""
+    out: list[Finding] = []
+    videos = videos or {}
+    by_index = {e.index: e for e in ds.episodes}
+    frozen = still_arms(ds)
     if not frozen:
         return out
-    parked = {}         # side -> episodes in which its command stands still too: nobody asked that arm to move
+    parked: dict[tuple, list[int]] = {}     # episodes in which its command stands still too: nobody asked that arm to move
     same = {}
     for ei, (sd, vec) in frozen.items():
         same.setdefault((sd, vec), []).append(ei)
     for ei, (sd, vec) in sorted(frozen.items()):
+        ep = by_index[ei]
         twins = len(same[(sd, vec)]) - 1
-        cam_seen = None
-        for vf in videos.get(ei, []):
-            if side_of(vf.camera) == sd and _MOUNTED_CAM.search(vf.camera) and vf.changing is not None:
-                cam_seen = (vf.camera, float(vf.changing))
-                break
+        mine = [vf for vf in videos.get(ei, []) if rides_on(vf.camera, sd)]
+        # on a base that drives, the picture changes also with the arm at rest
+        drives = base_drives(ep, ctx)
+        cam_seen = None if drives else _arm_moved(mine, len(ep.t) / ep.fps)
+        name = next((vf.camera for vf in mine), None) or next((c for c in cameras or [] if rides_on(c, sd)), None)
+        unread = "" if name is None or drives else f"'{name}' " + (
+            "could not show it" if mine else "was not looked at. Run the audit again with video, so without --no-video and "
+            "with lampic[video] installed" if not videos else "could not be read")
         again = (f"; the same values appear frozen in {twins} other episode{'s' if twins != 1 else ''}"
                  if twins else "")
-        if cam_seen and cam_seen[1] >= 0.85:
+        if cam_seen and cam_seen[1] >= CAMERA_MOVES:
             out.append(Finding(
                 "integrity", "integrity.arm_stopped_updating", ERROR,
                 f"the {sd} arm's joint readings never change for the whole episode, yet its wrist camera "
@@ -760,21 +916,23 @@ def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None) -> l
                 episode=ei, camera=cam_seen[0], value=cam_seen[1]))
         # a simulator, or an arm with coarse encoders, reads the same number again and again whenever it rests, and then
         # the arm that works does it too, for a second or more. Where that one flickers, readings without any flicker are odd
-        elif (cam_seen is None and _command_at_rest(by_index[ei], sd)
-              and _rests_exactly(by_index[ei], "right" if sd == "left" else "left")):
-            parked.setdefault(sd, []).append(ei)
+        elif cam_seen is None and _command_at_rest(ep, sd) and _rests_exactly(ep, "right" if sd == "left" else "left"):
+            parked.setdefault((sd, unread), []).append(ei)
         elif cam_seen is None and twins >= 2:
+            look = f"Its wrist camera {unread}" if unread else "Check its wrist camera"
             out.append(Finding(
                 "integrity", "integrity.arm_frozen", WARN,
                 f"the {sd} arm reads exactly the same values on every frame (no sensor noise at all){again}: "
-                f"its readings likely stopped updating. Check its wrist camera: if the arm moves there, the joint data "
+                f"its readings likely stopped updating. {look}: if the arm moves there, the joint data "
                 f"does not match the video",
                 episode=ei))
-    for sd, eis in sorted(parked.items()):
-        out.append(Finding("integrity", "integrity.arm_parked", INFO,
-                           f"the {sd} arm is not used in {len(eis)} episode{'s' if len(eis) != 1 else ''} (first: {eis[0]}): its command "
+    for (sd, unread), eis in sorted(parked.items()):
+        # with a camera that nobody looked at this is an open question, not a fact about the simulator
+        out.append(Finding("integrity", "integrity.arm_parked", WARN if unread else INFO,
+                           f"the {sd} arm is not used in {len(eis)} episode{'s' if len(eis) != 1 else ''} ({_ranges(sorted(eis))}): its command "
                            f"and its readings never change. That is normal for a parked arm in simulation. On a real robot it "
-                           f"can also mean that both streams stopped, and its wrist camera tells which", value=float(len(eis))))
+                           f"can also mean that both streams stopped, and its wrist camera tells which"
+                           + (f". Here {unread}" if unread else ""), value=float(len(eis))))
     return out
 
 
