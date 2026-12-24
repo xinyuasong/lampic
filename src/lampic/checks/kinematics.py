@@ -259,6 +259,9 @@ def _jump_reason(ep, ctx: Context, feat: str, j: int, i: int, wrap: bool) -> str
             "that switches")
 
 
+_PLACE_NAME = re.compile(r"position|height|angle|(?:^|[^a-z])q?pos(?:$|[^a-z])", re.I)     # a stick says how fast, not where
+
+
 def _no_joint(ds: Dataset) -> set[int]:
     """Command channels, by name, of which no joint reading tells where they ended up: a walking speed, a trigger. Without
     names nobody can say, so then there are none."""
@@ -272,7 +275,8 @@ def _no_joint(ds: Dataset) -> set[int]:
     told = [plain(n) for n in ep.names["action"]]
     if sum(n in read for n in told) < 3:       # the two sides use other names, so a missing one means nothing
         return set()
-    return {j for j, n in enumerate(told) if not n.startswith("[") and n not in read}
+    return {j for j, n in enumerate(told) if not n.startswith("[") and n not in read
+            and not _PLACE_NAME.search(str(ep.names["action"][j]))}
 
 
 def _lost_for_a_while(x: np.ndarray, i: int, fps: float) -> bool:
@@ -295,6 +299,11 @@ def _only_gripper(ds: Dataset, feat: str, inferred: set[int]) -> bool:
     if not mats or len({x.shape[1] for x, _ in mats}) > 1:
         return False
     X, nm = np.concatenate([x for x, _ in mats]), mats[0][1]
+    # two that are at 0 together have lost a message when one of them works far away from 0
+    far = [len(np.unique(v)) > 10 and np.abs(v).min() > 0.25 * np.ptp(v) for x in X.T if (x != x[0]).any()
+           for v in [x[np.isfinite(x) & (x != 0)]]]
+    if len(far) >= 2 and any(far):
+        return False
     # a lost message leaves a few zeros in a joint that holds still, a switch is often at 0
     return all(j in inferred or (j < len(nm) and is_gripper(str(nm[j]))) or (np.mean(x == 0) >= 0.05 and len(np.unique(x)) <= 3)
                for j, x in enumerate(X.T) if (x != x[0]).any())

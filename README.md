@@ -151,14 +151,21 @@ stop on the object while the command keeps squeezing.
 - It replays only plain array code (clip, concat, where, sign, arithmetic and helper functions made of
   those), and never imports or runs your repository. In a line it does replay, anything else, for example
   `tf.py_function`, stops with "could not replay", the file and line, and exit code 2.
+- Before it says OK, it reads the code a second time in a simpler way. When only the first look finds the gripper right, the
+  answer is CANNOT TELL, and `2nd look` shows what the other one said.
 
 #### What an OK does not cover
 
-An OK is about the lines it prints under `train` and `deploy`. Please compare them with your code. When Lampic comes
+An OK means OK as far as Lampic can read your code. It is about the lines it prints under `train` and `deploy`. Please
+compare them with your code. When Lampic comes
 across code that it can't follow, it says CANNOT TELL and names the line. These places it does not read:
 
 - **What the model itself gives.** Reading starts at the call that gets the action (`get_action`, `get_vla_action`, a
-  request to your server). A flip inside that function, or on the server, is not seen.
+  request to your server). A flip inside that function, in a policy class of your own, or on the server, is not seen.
+- **Code around the robot or the simulator.** Reading ends at the call of `step`. A wrapper of your own that changes the
+  action inside its `step` is not seen, and neither is a flip in one method that fills a queue for another.
+- **A change through a second name.** After `grip = chunk[:, -1]`, the line `grip *= -1` changes `chunk` too. Some of
+  these are missed.
 - **The arm.** `setup-check` judges the gripper. A sign or a scale that is wrong for the arm is not found, except in an
   OpenPI ALOHA config, where what goes in must come back out for every joint.
 - **GR00T, training.** Only the eval wrapper is read.

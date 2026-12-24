@@ -25,6 +25,7 @@ class _LazyVideo:
 
 
 vd = _LazyVideo()
+from ._memory import out_of_memory
 from .checks import capture, gripper, integrity, kinematics, norm, person, split, stats, sync
 from .checks import video as video_checks
 from .checks._util import _runs
@@ -212,7 +213,7 @@ def _try(fn, job) -> tuple:
     try:
         return fn(job), None
     except Exception as e:  # noqa: BLE001  one unreadable video must not lose the others
-        if vd.out_of_memory(e):
+        if out_of_memory(e):
             return None, OutOfMemory("this computer ran out of memory")
         return None, f"{type(e).__name__}: {e}"
 

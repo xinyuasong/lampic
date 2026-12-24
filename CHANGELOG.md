@@ -24,13 +24,12 @@
   - An open finger that reads exactly 0 is no dead sensor, and a finger that isn't used is not on another scale.
   - A stick or trigger that is let go is no jump.
   - Gripper errors need proof. The noise of a gripper that isn't used says nothing about it. A gripper that rests where
-    other episodes go too is on their scale. A command that hardly moves says nothing about which way it closes. An
-    open/closed command is measured against the travel that the whole dataset shows, so jaws that hold something in every
-    grasp are not called flipped, and more real flips are found.
+    other episodes go too is on their scale. A command that hardly moves says nothing about which way it closes. Jaws
+    that haven't started to move yet, or hold something in every grasp, are not called flipped.
 - A correct gripper could be called reversed, with a formula for `--target` that turns it round, when every grasp stopped
   at the same wide object. Jaws that haven't started to move yet, or that rest where the command wants them, no longer
-  count as a grasp. When the command takes every position on another range than the reading, Lampic now says that the
-  direction is not known.
+  count as a grasp. When the command takes every position on another range than the reading, only
+  the moments with the command fully on or off count, and without them Lampic says that the direction is not known.
 - Rotations named `w`, `wx`, `wy`, `wz` are recognised, and a change of their sign is reported as that.
 - A jump is now called what it is: a command that jumps, a recording that skips, an angle that wraps, or one reading that jumps alone.
 - NaN that every episode has is said once, and only the robot's state and command hold the episodes for it.
@@ -41,6 +40,8 @@
   tell a blocked joint from a dead sensor on the video.
 - `setup-check` said OK for setups that are wrong. If you changed your training or eval code by hand and relied on an
   OK, please run it again. The published OpenVLA, OpenPI and GR00T code gets the same verdicts as before.
+  - An OK needs two looks now. Lampic reads the OpenVLA, OpenPI or GR00T code in the new way and in the way of 0.7.7, and says
+    OK only when both do. When they don't agree it says "cannot tell" and shows what the second look said.
   - OpenVLA, training: a transform that returns a new dictionary, a changed `binarize_gripper_actions`, or a dataset key that
     is given another transform further down the file.
   - OpenVLA, eval: a gripper change around the call of the model, in a function of the script's own, through a view, an

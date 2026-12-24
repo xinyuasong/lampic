@@ -8,12 +8,13 @@ enough to measure *when* the scene moves, which is all the lag check needs.
 from __future__ import annotations
 
 import contextlib
-import errno
 import re
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
+
+from ._memory import out_of_memory
 
 THUMB_W, THUMB_H = 128, 96
 SMALL_W, SMALL_H = 80, 60
@@ -81,13 +82,6 @@ def _length(c, s) -> float:
     if tag:
         return int(tag[1]) * 3600 + int(tag[2]) * 60 + float(tag[3])
     return c.duration / 1e6 if c.duration and len(c.streams) == 1 else 0.0
-
-
-def out_of_memory(e: BaseException) -> bool:
-    """E says that this computer is short of memory, which says nothing about the video. PyAV, OpenCV and Windows each
-    have their own way."""
-    return (isinstance(e, MemoryError) or getattr(e, "errno", None) == errno.ENOMEM or getattr(e, "winerror", None) in (8, 14, 1455)
-            or "Insufficient memory" in str(e) or "Cannot allocate memory" in str(e))
 
 
 def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> Decoded:

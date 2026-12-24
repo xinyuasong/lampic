@@ -232,7 +232,8 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
             sign = -1 if np.isfinite(c) and c < 0 else 1
             # A command that is only open or closed marks the ends of the travel. One that takes every position is on a
             # scale of its own, and where a position of the one lies on the other is a guess. Jaws that rest half way,
-            # right where the command wants them, then look like jaws that squeeze: no direction is read from it.
+            # right where the command wants them, then look like jaws that squeeze. So only its two ends are looked at: jaws
+            # that stand still short of a place they reached before or later, while all of the command is on.
             guess = not discrete_channel(us)
         seen = [x[np.isfinite(x)] for x in (e.state[:, j] for e in eps)]
         ranges = [float(np.ptp(x)) for x in seen if len(x)]
@@ -261,18 +262,15 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
                     continue
             else:
                 ulo, uhi = float(np.nanmin(u)), float(np.nanmax(u))
-                if guess or uhi - ulo <= max(1e-9, 0.1 * (asc[ja].hi - asc[ja].lo)) or hi - lo <= 1e-9:
+                if uhi - ulo <= max(1e-9, 0.1 * (asc[ja].hi - asc[ja].lo)) or hi - lo <= 1e-9:
                     continue            # or nobody asked it to grasp
-                f = (u - ulo) / (uhi - ulo)
-                # Open and closed are the ends of the travel that the whole dataset shows. The ends of one episode are not
-                # the same: with something between the jaws it never sees them closed, and then a grasp looks like no grasp.
-                # An episode on another scale can't be measured with the others.
-                whole = sc[j].hi - sc[j].lo
-                if lo >= sc[j].lo - 0.05 * whole and hi <= sc[j].hi + 0.05 * whole and hi - lo > 0.2 * whole:
-                    ends = (sc[j].lo, sc[j].hi)
-                else:
-                    ends = (lo, hi)
-                u = ends[0] + (f if sign > 0 else 1 - f) * (ends[1] - ends[0])
+                f = (u - ulo) / (uhi - ulo) if sign > 0 else (uhi - u) / (uhi - ulo)
+                # Open and closed are the ends of the travel that this episode shows. Those of the whole dataset would show a
+                # grasp in an episode that never sees the jaws closed, but one that opens less far than another looks the same.
+                ends = (lo, hi)
+                u = lo + f * (hi - lo)
+                if guess:
+                    u = np.where((f <= 0.05) | (f >= 0.95), u, np.nan)
             v = _vote(x, u, hi - lo, ends)
             if v:
                 v.episode = e.index
@@ -350,15 +348,6 @@ def _overload(ds: Dataset, name: str, j: int, closing: int, spans: dict, gap_min
                     joint=name, value=len(hits) / max(n, 1))]
 
 
-def _at_open_end(g: dict, v: Vote, span: float) -> bool:
-    """Is the place where the gripper stands in vote V one where other episodes have it open? Most of the way open counts:
-    how far it opens differs from one episode to the next."""
-    side = 1 if v.closing > 0 else 0
-    sign = 1 if side else -1
-    opens = [sign * ends[side] for k, ends in g["spans"].items() if k != v.episode and ends[1] - ends[0] > 0.25 * span]
-    return not opens or sign * v.where >= float(np.quantile(opens, 0.1)) - 0.15 * span
-
-
 def _cmd_still(g: dict, k) -> bool:
     """The gripper command in episode k (almost) never changes: under 1% of frames. Then a narrow
     gripper span there means 'unused', not 'other units' (a command logged in other units still
@@ -379,7 +368,12 @@ def _one_tick(x: np.ndarray, others: list[np.ndarray], typical: float) -> bool:
         return False
     steps = [d[d > 0].min() for o in others if (d := np.abs(np.diff(o[np.isfinite(o)]))).any()]
     tick = float(np.median(steps)) if steps else 0.0
-    return 0 < tick < 0.003 * typical and len(np.unique(x)) <= 3 and np.ptp(x) <= 3.01 * tick
+    if not (0 < tick < 0.003 * typical and len(np.unique(x)) <= 3 and np.ptp(x) <= 3.01 * tick):
+        return False
+    # and it stands on steps that the others know
+    known = np.unique(np.concatenate([o[np.isfinite(o)] for o in others]))
+    steps_off = [float(np.min(np.abs(known - v))) / tick for v in np.unique(x)]
+    return all(abs(s - round(s)) <= 0.1 for s in steps_off)
 
 
 def _cmd_rests(g: dict, k, share: float = 0.01) -> bool:
@@ -494,7 +488,10 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                 usual = float(np.median([m for i, m in mags.items() if i != k]))
                 # (other units change both alike. Far more in the span than in the values: a gripper that sits still
                 # in the other episodes, and gives no scale to compare with)
-                idle = typical < NOT_USED * usual and w / typical > 3 * mags[k] / usual
+                # unless one of them does move it, over a good part of where it stands, and still ten times less than here
+                moved = [widths[i] for i in widths if i != k and mags[i] <= 10 * usual and widths[i] > 0.25 * usual]
+                farther = w / max([typical, *moved]) if w > 0 else 0.0
+                idle = typical < NOT_USED * usual and w / typical > 3 * mags[k] / usual and not 10 < farther <= 3 * mags[k] / usual
                 if w > 0 and w / typical > 10 and mags[k] > 10 * usual and not idle and not _reached(
                         mags[k], _peers(read, k, mags, high=10 * usual)):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
@@ -533,7 +530,7 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
         if d == 0:
             why = ("no command stream to compare with" if not g["votes"] and all(e.action is None for e in ds.episodes)
                    else "the command and the reading cover different ranges, so a squeeze can't be told from jaws that "
-                        "just follow" if g["guess"]
+                        "just follow" if g["guess"] and not g["votes"]
                    else f"only {len(g['votes'])} episodes show a grasp (up {g['up']}, down {g['down']})")
             out.append(Finding("gripper", "gripper.unknown", INFO,
                                f"gripper '{label_name}': closing direction not determined ({why})", joint=name))
@@ -565,7 +562,7 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                     # the gripper barely moves here (a short piece cut mid-grasp, or one held open):
                     # no grasp to read the direction from, and the stall test turns jitter into votes
                     continue
-                if v.at_end >= 0.5 and _at_open_end(g, v, span_typ):
+                if v.at_end >= 0.5:
                     # the jaws stand at their own travel limit while the command pushes past it: the
                     # other episodes' OPEN end stop (a piece that starts or ends mid-grasp sees only
                     # the opening), not an object stopping a flipped close

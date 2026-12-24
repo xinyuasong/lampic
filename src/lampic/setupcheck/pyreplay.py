@@ -371,7 +371,7 @@ class Replayer:
             if (f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")) not in _PLAIN_DECORATORS:
                 raise Unsupported(f"{fn.name}(), which has the decorator @{ast.unparse(d)}", m.name, fn.lineno)
         env: dict[str, Any] = dict(extra_env or {})
-        params = [a.arg for a in fn.args.args]
+        params = [a.arg for a in [*fn.args.posonlyargs, *fn.args.args]]
         defaults = fn.args.defaults
         for p, d in zip(params[len(params) - len(defaults):], defaults, strict=False):
             env[p] = self.expr(m, d, env)
@@ -588,7 +588,10 @@ class Replayer:
         if isinstance(node, ast.Call):
             name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
             args = [self.expr(m, a, env) for a in node.args]
-            kwargs = {k.arg: self.expr(m, k.value, env) for k in node.keywords if k.arg}
+            kwargs = {}
+            for k in node.keywords:
+                v = self.expr(m, k.value, env)
+                kwargs.update({k.arg: v} if k.arg else {**v})       # f(x, **options)
             if isinstance(node.func, ast.Name) and node.func.id in env and isinstance(env[node.func.id], tuple):
                 nm, nfn = env[node.func.id]
                 if isinstance(nfn, ast.FunctionDef):
@@ -597,14 +600,12 @@ class Replayer:
             if self.native(name, m) or (name and self.find(name, m)):
                 self.steps.append(Step(m.path, node.lineno, m.src(node)))
                 return self.call_function(name, args, kwargs, m)
-            if (isinstance(node.func, ast.Attribute) and name in DICT_METHODS
-                    and not (isinstance(node.func.value, ast.Name) and node.func.value.id not in env)
-                    and isinstance(base := self.expr(m, node.func.value, env), dict)):
-                return DICT_METHODS[name](base, *args, **kwargs)
-            if (isinstance(node.func, ast.Attribute) and name in ARRAY_METHODS
+            if (isinstance(node.func, ast.Attribute) and (name in DICT_METHODS or name in ARRAY_METHODS)
                     and not (isinstance(node.func.value, ast.Name) and node.func.value.id not in env)):
-                base = self.expr(m, node.func.value, env)
-                if isinstance(base, (np.ndarray, np.generic)):
+                base = self.expr(m, node.func.value, env)       # once: it may be a call that changes something
+                if name in DICT_METHODS and isinstance(base, dict):
+                    return DICT_METHODS[name](base, *args, **kwargs)
+                if name in ARRAY_METHODS and isinstance(base, (np.ndarray, np.generic)):
                     if name == "clip":
                         self.steps.append(Step(m.path, node.lineno, m.src(node)))
                     return ARRAY_METHODS[name](base, *args, **kwargs)

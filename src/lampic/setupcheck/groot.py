@@ -17,6 +17,7 @@ from .pyreplay import Module, Step, Unsupported, find_up, relative
 from .recording import NotTold, closes_line, how_known, read_gripper
 from .result import SetupResult
 from .result import fmt as _fmt
+from .two_readings import ok_needs_both
 
 LIBERO_ENV_REL = "gr00t/eval/sim/LIBERO/libero_env.py"
 EMBODIMENT_REL = "gr00t/configs/data/embodiment_configs.py"
@@ -57,18 +58,48 @@ class GR00T:
                 raise Unsupported(f"this file: {ex}", shown or path, 1) from None
         return None
 
-    def replay_libero_deploy(self, close_val: float, open_val: float) -> tuple[float, float, list[Step]]:
+    def _model_action(self, dataset_root: str, v: float) -> dict[str, np.ndarray] | None:
+        """One action as the model gives it to the script, with V for the gripper: the parts and sizes in the dataset's
+        meta/modality.json, or in the checkout's, when they make LIBERO's seven numbers. None: neither file says it."""
+        for path in (os.path.join(dataset_root, "meta", "modality.json"), os.path.join(self.repo, LIBERO_MODALITY_REL)):
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    size = {k: int(at["end"]) - int(at["start"]) for k, at in json.load(f)["action"].items()}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if min(size.values(), default=0) > 0 and sum(size.values()) == 7:
+                before = "action." if any(isinstance(n, ast.Constant) and str(n.value).startswith("action.")
+                                          for n in ast.walk(self.env_mod.tree)) else ""
+                return {before + k: np.full(n, v if "gripper" in k else 0.0) for k, n in size.items()}
+        return None
+
+    def _parts(self, action: set[str], v: float) -> dict[str, np.ndarray]:
+        """The same when no file says it: the parts that the script takes out of the ACTION, action["xyz"] for one. Those of
+        the arm share six numbers."""
+        parts = {n.slice.value: n.lineno for n in ast.walk(self.env_mod.tree) if isinstance(n, ast.Subscript)
+                 and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)
+                 and isinstance(n.value, ast.Name) and n.value.id in action}
+        arm = [k for k in parts if "gripper" not in k]
+        if arm and 6 % len(arm):
+            raise Unsupported(f"an action in {len(parts)} parts, and nothing says how many numbers each has",
+                              self.rel(self.libero_env_path), min(parts.values()))
+        return {k: np.zeros(6 // len(arm)) if k in arm else np.full(1, v) for k in parts}
+
+    def replay_libero_deploy(self, dataset_root: str, close_val: float, open_val: float) -> tuple[float, float, list[Step]]:
         """What LiberoEnv.step(action) does to the gripper before self._env.step() gets it."""
         way = EvalPath(self.env_mod, [], {})
-        keys = {n.slice.value for n in ast.walk(self.env_mod.tree) if isinstance(n, ast.Subscript)
-                and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)}
         out = []
         for v in (close_val, open_val):
-            given = {k: np.array([v if "gripper" in k else 0.0]) for k in keys}
-            out.append(float(np.ravel(way.run(given)[0])[-1]))
+            given = self._model_action(dataset_root, v) or self._parts(way.sources, v)
+            sent, width = np.ravel(way.run(given)[0]), sum(x.size for x in given.values())
+            if sent.size != width:
+                raise Unsupported(f"an action of {width} numbers that LIBERO gets as {sent.size}",
+                                  self.rel(self.libero_env_path), way.step.lineno)
+            out.append(float(sent[-1]))
         return out[0], out[1], way.steps
 
 
+@ok_needs_both
 def check_groot(
     ds: Dataset,
     repo: str,
@@ -108,7 +139,7 @@ def _check(ds: Dataset, r: SetupResult, gr: GR00T, explicit: list[str] | None, c
     r.lines.append(closes_line(g, how_known(g, closes_at)))
     r.lines.append("train      not checked (GR00T training transforms require torch)")
 
-    dc, do, steps = gr.replay_libero_deploy(g.close, g.open)
+    dc, do, steps = gr.replay_libero_deploy(ds.root, g.close, g.open)
     r.lines.append(f"deploy     {where}: " + ("; ".join(dict.fromkeys(f"line {s.line}: {s.text}" for s in steps)) or "(pass-through)"))
     r.lines.append(f"           -> LIBERO env.step receives {_fmt(dc)} for close, {_fmt(do)} for open "
                    f"(expects +1 close, -1 open)")

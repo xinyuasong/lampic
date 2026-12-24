@@ -54,8 +54,8 @@ def _arm(replay: Any, inputs: list) -> Arm:
     from ..setupcheck.pyreplay import Unsupported
 
     try:
-        return [np.asarray(replay(x))[:, :-1] for x in inputs]
-    except Unsupported:
+        return [np.asarray(replay(x), dtype=float)[:, :-1] for x in inputs]
+    except (Unsupported, IndexError, ValueError, TypeError):      # or code that was written for an arm with other columns
         return None
 
 
@@ -63,15 +63,22 @@ def _arm_differs(good: Arm, bad: Arm) -> str | None:
     """Where the arm values of the two are furthest apart. "": they could not be compared. None: nowhere."""
     if good is None or bad is None:
         return ""
-    x, y = np.concatenate(good), np.concatenate(bad)
-    if x.shape != y.shape:
-        return f"the arm has {y.shape[1]} columns, not {x.shape[1]}"
-    gap = np.where((x == y) | (np.isnan(x) & np.isnan(y)), 0.0, np.abs(x - y))
-    gap = np.where(np.isnan(gap), np.inf, gap)
-    if not gap.size or gap.max() <= 1e-6 * max(1.0, float(np.nanmax(np.abs(x)))):
-        return None
-    row, col = np.unravel_index(int(gap.argmax()), gap.shape)
-    return f"the arm values differ, for example {y[row, col]:.3g} instead of {x[row, col]:.3g} in action column {col}"
+    worst, said = 0.0, None
+    for x, y in zip(good, bad, strict=True):        # one episode at a time: a recording can hold two robots
+        if not x.size and not y.size:
+            continue
+        if x.shape[1] != y.shape[1]:
+            return f"the arm has {y.shape[1]} columns, not {x.shape[1]}" if x.shape[1] and y.shape[1] else ""
+        if x.shape != y.shape:
+            return f"{len(y)} rows of an episode are left, not {len(x)}"
+        gap = np.where((x == y) | (np.isnan(x) & np.isnan(y)), 0.0, np.abs(x - y))
+        gap = np.where(np.isnan(gap), np.inf, gap)
+        known = np.abs(x[np.isfinite(x)])
+        if gap.max() > max(worst, 1e-6 * max(1.0, float(known.max()) if known.size else 0.0)):
+            row, col = np.unravel_index(int(gap.argmax()), gap.shape)
+            worst = float(gap.max())
+            said = f"the arm values differ, for example {y[row, col]:.3g} instead of {x[row, col]:.3g} in action column {col}"
+    return said
 
 
 def _line(lines: list[str], head: str) -> str:

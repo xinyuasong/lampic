@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +22,7 @@ from .pyreplay import Module, Replayer, StandIn, Step, Unsupported, find_up, rel
 from .recording import Gripper, NotTold, closes_line, how_known, read_gripper
 from .result import SetupResult
 from .result import fmt as _fmt
+from .two_readings import ok_needs_both
 
 CONFIG_REL = "src/openpi/training/config.py"
 POLICIES_DIR_REL = "src/openpi/policies"
@@ -316,9 +318,7 @@ class OpenPI:
                 if isinstance(st, ast.Assign) and isinstance(st.value, ast.Call) and self._call_name(st.value) == "make_bool_mask":
                     masks.update({t.id: mask_of(ast.copy_location(ast.Call(st.value.func, [st.value], []), st))
                                   for t in st.targets if isinstance(t, ast.Name)})
-                for call in ast.walk(st):
-                    if not isinstance(call, ast.Call):
-                        continue
+                for call in self._calls_made(st, fields, spec, rel_cfg):
                     cname = self._call_name(call)
                     if cname == "RepackTransform":
                         ra, rs = self._extract_repack_keys(call)
@@ -340,6 +340,21 @@ class OpenPI:
         if back is not None and pipe.delta_mask is None and any(back):
             raise Unsupported("AbsoluteActions without DeltaActions", rel_cfg, spec.data_line)
         return pipe
+
+    def _calls_made(self, node: ast.AST, fields: dict[str, Any], spec: TrainConfigSpec, rel_cfg: str) -> Iterator[ast.Call]:
+        """Every call in NODE, except for those on the side of `X if TEST else Y` that this config doesn't take."""
+        if isinstance(node, ast.IfExp):
+            cond = self._setting(node.test, fields, spec.model)
+            if cond is UNKNOWN and any(self._call_name(c) in ("DeltaActions", "AbsoluteActions")
+                                       for c in ast.walk(node) if isinstance(c, ast.Call)):
+                raise Unsupported(f"transforms that depend on {ast.unparse(node.test)}", rel_cfg, node.lineno)
+            parts = [node.test, node.body, node.orelse] if cond is UNKNOWN else [node.body if cond else node.orelse]
+        else:
+            parts = list(ast.iter_child_nodes(node))
+            if isinstance(node, ast.Call):
+                yield node
+        for part in parts:
+            yield from self._calls_made(part, fields, spec, rel_cfg)
 
     def _call_name(self, call: ast.Call) -> str:
         if isinstance(call.func, ast.Name):
@@ -413,6 +428,7 @@ class OpenPI:
         fields = [st for st in cdef.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name)]
         order = [st.target.id for st in fields if "ClassVar" not in ast.unparse(st.annotation)]
         out = {st.target.id: v for st in fields if st.value is not None for ok, v in [_literal(st.value)] if ok}
+        out.setdefault("model_type", "PI0")
         out |= {order[k] if isinstance(k, int) else k: v for k, v in given.items() if not isinstance(k, int) or k < len(order)}
         return StandIn(**{k: v for k, v in out.items() if v is not UNKNOWN})
 
@@ -429,7 +445,7 @@ class OpenPI:
         mod = self._policy_module(pipe)
         assert pipe.inputs_cls
         cdef, call_fn = self._find_class_method(mod, pipe.inputs_cls, "__call__")
-        me = self._self(cdef, {"model_type": "PI0", **pipe.inputs_kwargs})
+        me = self._self(cdef, pipe.inputs_kwargs)
         dummy_img = np.zeros((4, 4, 3), dtype=np.uint8)
         natives = {
             "_parse_image": lambda x: np.asarray(x, dtype=np.uint8),
@@ -512,6 +528,7 @@ class OpenPI:
         return float(out[-1]), "; ".join(f"{e.file}:{e.line} {e.text}" for e in edits)
 
 
+@ok_needs_both
 def check_openpi(
     ds: Dataset,
     repo: str,
@@ -574,7 +591,7 @@ def _check(ds: Dataset, r: SetupResult, opi: OpenPI, pipe: PipelineSpec, explici
     r.lines.append("train      " + ("; ".join(f"{opi.rel(s.file)}:{s.line}: {s.text}" for s in act_steps[:4])
                                     or "(pass-through)"))
     r.data.update(stack="openpi", config=pipe.config_name)
-    stats_ok = _norm_stats(r, pipe, g, states, actions, norm_stats_path) if norm_stats_path else None
+    stats_ok = _norm_stats(r, pipe, g, ds, states, actions, norm_stats_path) if norm_stats_path else None
     if not g.closing:
         return _other_verdict(r, pipe, g, None, stats_ok, norm_stats_path)
 
@@ -590,6 +607,10 @@ def _check(ds: Dataset, r: SetupResult, opi: OpenPI, pipe: PipelineSpec, explici
     probe[:, g.column] = tc, to
     try:
         sent, _ = opi.replay_outputs(pipe, probe)
+        if len(sent) != 2:      # it leaves some of the commands out
+            sent = np.concatenate([opi.replay_outputs(pipe, probe[i:i + 1])[0] for i in (0, 1)])
+        if len(sent) != 2:
+            raise Unsupported(f"{pipe.outputs_cls}, which doesn't send the first command", pipe.config_file, pipe.data_line)
     except Unsupported as ex:
         r.lines.append(f"deploy     could not replay {pipe.outputs_cls}: {ex}")
         raise
@@ -599,22 +620,30 @@ def _check(ds: Dataset, r: SetupResult, opi: OpenPI, pipe: PipelineSpec, explici
     dc, do = (float(v) for v in sent[:, g.column])
     r.lines.append(f"deploy     {pipe.outputs_cls} -> robot receives {_fmt(dc)} for close, {_fmt(do)} for open")
     r.data.update(taught_close=tc, taught_open=to, deploy_close=dc, deploy_open=do)
-    if any(delta) and not pipe.undone and not delta[g.column:g.column + 1] == (True,):
-        raise Unsupported(f"DeltaActions: no AbsoluteActions with the same mask in the outputs, so the robot gets the "
-                          f"differences of columns {', '.join(str(i) for i, d in enumerate(delta) if d)} and not the commands",
-                          pipe.config_file, pipe.delta_line or pipe.data_line)
-    if pipe.policy_module == "libero_policy":
+    left = Unsupported(f"DeltaActions: no AbsoluteActions with the same mask in the outputs, so the robot gets the "
+                       f"differences of columns {', '.join(str(i) for i, d in enumerate(delta) if d)} and not the commands",
+                       pipe.config_file, pipe.delta_line or pipe.data_line) if any(delta) and not pipe.undone else None
+    # differences of the gripper can be seen to be lost or turned. If they are neither, they are still no commands
+    libero = pipe.policy_module == "libero_policy"
+    wrong = dc <= do if libero else (dc > do) != (g.close > g.open) or abs(dc - do) < 0.25 * abs(g.close - g.open)
+    if left and not (delta[g.column:g.column + 1] == (True,) and wrong):
+        raise left
+    if libero:
         return _libero_verdict(r, opi, pipe, g, act_steps, sent)
-    return _other_verdict(r, pipe, g, (dc, do), stats_ok, norm_stats_path) if (dc > do) != (g.close > g.open) or (
-        abs(dc - do) < 0.25 * abs(g.close - g.open)) else _round_trip(r, opi, pipe, g, plain) or _other_verdict(
+    return (None if wrong else _round_trip(r, opi, pipe, g, plain)) or _other_verdict(
         r, pipe, g, (dc, do), stats_ok, norm_stats_path)
 
 
 def _round_trip(r: SetupResult, opi: OpenPI, pipe: PipelineSpec, g: Gripper, plain) -> SetupResult | None:
     """Every column of the recorded commands must come back out of the policy's Outputs as it went into its Inputs.
     None when it does."""
-    went_in = np.concatenate([e.action for e in g.episodes])
-    came_out, _ = opi.replay_outputs(pipe, np.concatenate(plain))
+    went_in, plain = np.concatenate([e.action for e in g.episodes]), np.concatenate(plain)
+    came_out, _ = opi.replay_outputs(pipe, plain)
+    for few in (max(1, len(came_out)), 1):
+        if len(came_out) != len(went_in):   # it sends the first few of the commands that the model gives at once, or some of them
+            came_out = np.concatenate([opi.replay_outputs(pipe, plain[i:i + few])[0] for i in range(0, len(plain), few)])
+    if len(came_out) != len(went_in):
+        raise Unsupported(f"{pipe.outputs_cls}, which doesn't send every command", pipe.config_file, pipe.data_line)
     names = g.episodes[0].names.get("action") or [str(i) for i in range(went_in.shape[1])]
     n = min(went_in.shape[1], came_out.shape[1])
     a, b = went_in[:, :n], came_out[:, :n]
@@ -639,7 +668,7 @@ def _round_trip(r: SetupResult, opi: OpenPI, pipe: PipelineSpec, g: Gripper, pla
     return None
 
 
-def _norm_stats(r: SetupResult, pipe: PipelineSpec, g: Gripper, states, actions, path: str) -> bool | None:
+def _norm_stats(r: SetupResult, pipe: PipelineSpec, g: Gripper, ds: Dataset, states, actions, path: str) -> bool | None:
     """Do the actions fit the supplied stats? OpenPI computes them after its input transforms, so the transformed
     ones are compared. None: they could not be compared."""
     try:
@@ -674,7 +703,11 @@ def _norm_stats(r: SetupResult, pipe: PipelineSpec, g: Gripper, states, actions,
             if moves.any():     # one joint may move less here than in the data of a shared file. All of them don't
                 ratio = float(np.median(np.maximum(std[:d], 1e-9)[moves] / spread[moves]))
                 r.data["norm_stats_actions_spread_ratio"] = round(ratio, 3)
-                if not 0.1 <= ratio <= 10:
+                read, all_ = len(ds.episodes), ds.total_episodes or 0
+                if ratio > 10 and all_ > read:
+                    r.warnings.append(f"the spread (std) in norm_stats is {ratio:.3g} times that of the transformed actions. Only {read} "
+                                      f"of {all_} episodes were read, so that is right if the robot moves more in the others")
+                elif not 0.1 <= ratio <= 10:
                     fits = False
                     r.warnings.append(f"the spread (std) in norm_stats is {ratio:.3g} times that of the transformed actions")
     if "mean" in ns.get("observation.state", {}):

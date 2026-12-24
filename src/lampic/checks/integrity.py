@@ -268,7 +268,12 @@ def _key_swaps(ds: Dataset) -> list[Finding]:
                 # follower stalls, its command matches the other follower better. Not a swap.
                 continue
             if any(_updates(e.state[:, c]) <= 0.02 and not discrete_channel(S[:, c]) for c in (k, expected)):
-                continue        # a reading that stands still but for one or two steps goes along with anything
+                # a reading that stands still but for a few steps goes along with anything, but not closely
+                across = max(track_err(e.action[:, j], e.state[:, k]), track_err(e.action[:, j2], e.state[:, expected]))
+                own = min(track_err(e.action[:, j], e.state[:, expected]), track_err(e.action[:, j2], e.state[:, k]))
+                steps = min(np.count_nonzero(np.diff(e.state[:, c])) for c in (k, expected))
+                if across > 0.05 and (steps < 3 or across > 0.25 * own):
+                    continue
             clear = np.isnan(other) or other < row[k] - 0.3
             if not clear:
                 # correlated joints (e.g. shoulder and elbow moving together): decide by which
@@ -645,6 +650,16 @@ def _updates(x: np.ndarray) -> float:
     return float(np.mean(np.diff(x) != 0)) if len(x) > 1 else 0.0
 
 
+def _follows(x: np.ndarray, u: np.ndarray, fps: float, tick: float) -> bool:
+    """Does the reading X, which changes in few frames, go where the command U goes? A coarse encoder does, up to half a
+    second later: it is within one TICK of the command, or takes its steps along the way."""
+    for lag in {0, *(round(s * fps) for s in (0.1, 0.2, 0.3, 0.5))}:
+        a, b = x[lag:], u[:len(u) - lag]
+        if np.percentile(np.abs(a - b), 95) <= 0.6 * tick or np.count_nonzero(np.diff(a)) >= 3 and _corr(a, b) >= 0.9:
+            return True
+    return False
+
+
 def check_hand_updates(ds: Dataset, ctx: Context) -> list[Finding]:
     """Fingers and grippers whose reading stays one number for whole episodes while the command moves on and on (seen on a
     public humanoid set, all 12 fingers in all 50 episodes). The other checks let a gripper stand still, because it may
@@ -675,7 +690,8 @@ def check_hand_updates(ds: Dataset, ctx: Context) -> list[Finding]:
             if _updates(u) >= 0.3 and np.ptp(np.percentile(u, [1, 99])) >= 0.25 * usual > 0 and _corr(u[1:], u[:-1]) >= 0.9:
                 moved.append(e)
         rests = {e.index for e in eps if _updates(e.state[:, j]) <= max(2 / e.length, 0.01)}
-        still = [e for e in moved if e.index in rests]
+        ticks = np.diff(np.unique(reads[np.isfinite(reads)]))
+        still = [e for e in moved if e.index in rests and not _follows(e.state[:, j], e.action[:, c], e.fps, float(ticks.min()))]
         if len(still) >= 3 and len(still) >= 0.5 * len(moved):
             stuck.append(sn[j])
             hit |= {e.index for e in still}

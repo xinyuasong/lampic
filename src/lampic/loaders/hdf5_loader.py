@@ -207,6 +207,10 @@ def _is_image_dataset(name: str, ds) -> bool:
     return bool(ds.ndim == 2 and ds.dtype == np.uint8 and (_IMG_NAME_HINT.search(name) or ds.shape[1] >= 256))
 
 
+_FIXED = re.compile(r"limits?|ranges?|bounds?|calib|offsets?|scales?", re.I)        # numbers of the robot, not of a frame
+_JOINTS = re.compile(r"qpos|joint|(?:^|_)arm(?:$|_)", re.I)
+
+
 def _is_low_dim(name: str, obj) -> bool:
     """Numbers per row, such as joint positions, and not pictures."""
     import h5py
@@ -398,12 +402,16 @@ def _load_episode_group(
             if joint_keys:
                 rows = {k: lowdim[k].shape[0] for k in joint_keys}
                 if len(set(rows.values())) > 1:
+                    joint_keys = [k for k in joint_keys if not _FIXED.search(k)] or joint_keys
+                    rows = {k: rows[k] for k in joint_keys}
+                if len(set(rows.values())) > 1:
                     # one row per command is the right length; without commands, the length most of them have
                     n = len(signals["action"]) if "action" in signals else None
                     if n not in rows.values():
                         n = max(rows.values(), key=lambda m: (list(rows.values()).count(m), m))
+                    lost = [k for k in joint_keys if rows[k] != n]
                     joint_keys = [k for k in joint_keys if rows[k] == n]
-                    if readings:
+                    if readings or any(_JOINTS.search(k) for k in lost):
                         findings.append(Finding(
                             "schema", "schema.shape_mismatch", ERROR,
                             f"signal lengths disagree: {rows}. Only those with {n} rows were checked", episode=ep_index))

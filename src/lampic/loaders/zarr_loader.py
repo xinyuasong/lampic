@@ -28,6 +28,7 @@ from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding
 # one row of numbers per frame, and a humanoid with hands has more of them than anything else that small.
 _MAX_LOWDIM, _MAX_JOINTS = 64, 512
 _READING = re.compile(r"(qpos|joint|eef|gripper|state|agent_pos|proprio)")
+_RATE = re.compile(r"vel(?:ocity|$)|speed|accel|torque|effort|force", re.I)       # not where the robot is
 _SKIP = re.compile(r"(demo_(start|end)_pose|timestamp)$")
 
 
@@ -260,6 +261,7 @@ def load_zarr(path: str, episodes=None, max_episodes=None, fps: float | None = N
                                 f"not read, so not checked: {', '.join(unread)}. Lampic reads one row of numbers per frame"))
     if "action" in keys:
         state_keys = ["state"] if "state" in lowdim else [k for k in lowdim if k != "action" and _READING.search(k)]
+        state_keys = [k for k in state_keys if not _RATE.search(k)] or state_keys
         if not state_keys:
             others = [k for k in lowdim if k != "action"]
             findings.append(Finding("schema", "schema.no_state", WARN,
@@ -267,6 +269,7 @@ def load_zarr(path: str, episodes=None, max_episodes=None, fps: float | None = N
                                     "robot's state was not checked" + (f". The other arrays are {', '.join(others)}" if others else "")))
     else:
         state_keys = [k for k in lowdim if _READING.search(k)]
+        state_keys = [k for k in state_keys if not _RATE.search(k)] or state_keys
         findings.append(Finding("schema", "schema.zarr", INFO,
                                 "no 'action' array (UMI stores poses only; actions are derived at training time): "
                                 "command-vs-state checks skipped"))

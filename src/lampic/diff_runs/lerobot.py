@@ -299,6 +299,15 @@ def _camera_strips(run: RunFile, slots: dict[str, str], dataset: str | None) -> 
     return out
 
 
+def _feeds(rename: dict[str, str], columns: list[str]) -> dict[str, str]:
+    """Model input -> the column that feeds it. A map can name several for one input (it serves more than one dataset): the
+    one that the dataset has counts, and their order says nothing."""
+    named: dict[str, list[str]] = {}
+    for column, slot in rename.items():
+        named.setdefault(slot, []).append(column)
+    return {slot: " or ".join(sorted([c for c in cs if c in columns] or cs)) for slot, cs in named.items()}
+
+
 def resolve(run: RunFile) -> LeRobotRun:
     name, revision = run.path_of("policy"), run.get("policy_revision")
     policy = _open_policy(name, revision)
@@ -311,7 +320,7 @@ def resolve(run: RunFile) -> LeRobotRun:
         info = _load_info_json(dataset, revision=run.get("revision"))
         keys = sorted(k for k in info.get("features") or {} if k.startswith("observation."))
     rename = run.get("rename_map", policy.embedded_rename_map)
-    feeds = {slot: camera for camera, slot in rename.items()}
+    feeds = _feeds(rename, keys)
     slots = {s: feeds.get(s, s) for s, v in sorted(policy.input_features.items())
              if (isinstance(v, dict) and v.get("type") == "VISUAL") or s.startswith("observation.images.")}
     others = {slot: column for slot, column in sorted(feeds.items()) if slot not in slots and slot != column}
@@ -463,11 +472,13 @@ def _scaled_with(feature: str, *runs: LeRobotRun) -> set[str]:
     """The stats that the processors of these runs scale FEATURE with. The files often hold more: other versions of
     LeRobot write more of them."""
     out: set[str] = set()
+    known = False
     for config in (st["config"] for r in runs for st in r.processors or []):
         features, modes = config.get("features"), config.get("norm_map")
         if isinstance(features, dict) and isinstance(modes, dict) and isinstance(features.get(feature), dict):
+            known = True
             out.update(_USED_BY.get(str(modes.get(features[feature].get("type"), "IDENTITY")), _STATS))
-    return out or {"mean", "std", "min", "max"}
+    return out if known else {"mean", "std", "min", "max"}
 
 
 def _stats_differ(g: dict[str, np.ndarray], b: dict[str, np.ndarray], used: set[str]) -> tuple[str, str] | None:
@@ -506,8 +517,7 @@ def _stats_row(g: LeRobotRun, b: LeRobotRun) -> Row:
         what = "stats for the model's output" if label else "stats for the model's input"
         for side, r in ((good, g), (bad, b)):
             side.append(what if label in r.stats else f"no {what}")
-    if good and (g.processors is None or b.processors is None):     # an older checkpoint keeps them elsewhere
-        return Row("Normalization stats", listed(good), listed(bad), NOT_COMPARED, source)
+    one_sided = len(good) if g.processors is None or b.processors is None else 0      # an older checkpoint keeps them elsewhere
     for label in sorted(g.stats.keys() & b.stats.keys()):
         x, y = g.stats[label], b.stats[label]
         for f in sorted({*x, *y}):
@@ -518,6 +528,8 @@ def _stats_row(g: LeRobotRun, b: LeRobotRun) -> Row:
                 bad.append(f"{label}{f} {at[1]}")
     if not good:
         return Row("Normalization stats", features(g), features(b), SAME, source)
+    if len(good) == one_sided:          # and what both have is the same
+        return Row("Normalization stats", listed(good), listed(bad), NOT_COMPARED, source)
     return Row("Normalization stats", listed(good, sep="; "), listed(bad, sep="; "), DIFFERS, source,
                "Load the good run's normalizer safetensors / stats.json.")
 
@@ -664,12 +676,23 @@ def _other_rows(g: LeRobotRun, b: LeRobotRun, shown: set[str]) -> tuple[list[Row
     def same_as(key: str, x: Any, y: Any) -> bool:
         return key in pairs and equal(x, pairs[key][0]) and equal(y, pairs[key][1])
 
+    def told(full: str, x: Any, y: Any) -> bool:
+        if not _SHOWN_AS.get(full, set()) & shown:
+            return False
+        if full != "rename_map":
+            return True
+        # the rows show what feeds the model in these runs. The training can have used another camera
+        x, y = (_feeds(v if isinstance(v, dict) else {}, []) for v in (x, y))
+        ran = [{**r.slots, **r.others} for r in (g, b)]
+        return all((x.get(s, s), y.get(s, s)) == tuple(r.get(s, s) for r in ran)
+                   for s in {*x, *y} if x.get(s, s) != y.get(s, s))
+
     for file, key, full, x, y in found:
         if _is_bookkeeping(full):
             if file == "train_config.json":
                 bookkeeping.append({"setting": key, "good": fmt(x), "bad": fmt(y), "source": f"{file}: {key}"})
         elif ((file == "config.json" and same_as(full, x, y)) or same_as(_COPY_OF.get(full, ""), x, y)
-              or _SHOWN_AS.get(full, set()) & shown):
+              or told(full, x, y)):
             continue
         elif x is MISSING or y is MISSING:
             one_sided.append((key if file == "train_config.json" else f"config.json: {key}", x, y))

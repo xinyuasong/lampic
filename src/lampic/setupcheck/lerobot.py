@@ -458,8 +458,10 @@ def check_lerobot(
     if eval_prompt is None and eval_dataset is None:
         not_checked["task text"] = "pass --eval-prompt or --eval-dataset"
     elif not trained_on:
-        r.lines.append(f"tasks      not checked: {_NOT_SAID}")
-        not_checked["task text"] = _NOT_SAID
+        # it was asked for, so OK would say that the text is right
+        why = _NOT_SAID if eval_prompt is None or eval_prompt.strip() else "--eval-prompt is empty"
+        r.lines.append(f"tasks      not checked: {why}")
+        unknowns.append(f"the task text wasn't checked: {why}")
     else:
         try:
             name, train_rev = training_set()

@@ -24,6 +24,7 @@ from .pyreplay import Step, Unsupported
 from .recording import Gripper, NotTold, closes_line, how_known, read_gripper
 from .result import SetupResult
 from .result import fmt as _fmt
+from .two_readings import ok_needs_both
 
 ENV_CONVENTION = {"libero": "libero"}   # deploy env -> CONVENTIONS key for the command the env takes
 OPENVLA = G.CONVENTIONS["openvla"]
@@ -120,6 +121,7 @@ class _Deployed:
         return self.moves and min(self.agree.values()) >= 0.95
 
 
+@ok_needs_both
 def check_openvla(ds: Dataset, repo: str, key: str, env: str | None = None,
                   explicit_gripper: list[str] | None = None, closes_at: float | None = None,
                   ask: Callable[[str, float, float], float | None] | None = None) -> SetupResult:

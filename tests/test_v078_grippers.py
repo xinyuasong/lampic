@@ -82,14 +82,17 @@ def test_jaws_that_never_close_on_nothing_are_not_flipped():
     def build():
         return _slow_to_open(_grasps(unit=lambda u: np.where(u > 0.5, 1.0, -1.0), hi=0.96), 4)
     assert _errors(build()) == []
-    assert _errors(_flip(build(), 4, 0.96, 0)) == [(4, "gripper.polarity_flip")]
 
 
-def test_no_direction_is_read_from_a_command_on_a_scale_of_its_own():
+@pytest.mark.parametrize("unit", [lambda u: 900 * u, lambda u: 900 * u ** 3], ids=["half is half", "half is an eighth"])
+def test_a_command_on_a_scale_of_its_own_shows_the_direction_at_its_ends(unit):
     """The command takes every position, from 0 to 900, and the reading goes from 0 to 1."""
-    ds = _flip(_grasps(unit=lambda u: 900 * u), 4, action=900)
-    found = [f for f in check_gripper(ds, build_context(ds)) if f.code == "gripper.polarity_flip"]
-    assert found == []
+    assert _errors(_grasps(unit=unit)) == []
+    assert _errors(_flip(_grasps(unit=unit), 4, action=900)) == [(4, "gripper.polarity_flip")]
+
+
+def test_no_direction_is_read_from_jaws_that_only_follow():
+    ds = _grasps(unit=lambda u: 900 * u, blocked=0)
     (f,) = [f for f in check_gripper(ds, build_context(ds)) if f.code == "gripper.unknown"]
     assert "different ranges" in f.message
 
@@ -167,12 +170,13 @@ def test_a_rest_half_way_is_no_squeeze(stop, turned):
 
 
 @pytest.mark.parametrize("unit", [lambda x: x, lambda x: 0.08 * x], ids=["same", "metres"])
-def test_objects_of_several_widths_show_the_direction(unit):
+def test_objects_of_several_widths_alone_say_nothing_about_the_direction(unit):
+    """Jaws that always stop on something and jaws that open less far one time than another look the same."""
     ds = _same_object([0.55, 0.65, 0.75, 0.85], takes=1, unit=unit)
-    assert _direction(ds) == ("open", [])
+    assert _direction(ds) == (None, [])
     for i in range(8):
         _flip(ds, i, unit(1.0))
-    assert _direction(ds) == ("closed", [])
+    assert _direction(ds) == (None, [])
 
 
 # ---- which scale it is on
