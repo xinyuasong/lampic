@@ -17,6 +17,7 @@ from .pyreplay import Module, Step, Unsupported, find_up, relative
 from .recording import NotTold, closes_line, how_known, read_gripper
 from .result import SetupResult
 from .result import fmt as _fmt
+from .two_readings import ok_needs_both
 
 LIBERO_ENV_REL = "gr00t/eval/sim/LIBERO/libero_env.py"
 EMBODIMENT_REL = "gr00t/configs/data/embodiment_configs.py"
@@ -98,6 +99,7 @@ class GR00T:
         return out[0], out[1], way.steps
 
 
+@ok_needs_both
 def check_groot(
     ds: Dataset,
     repo: str,

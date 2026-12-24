@@ -22,6 +22,7 @@ from .pyreplay import Module, Replayer, StandIn, Step, Unsupported, find_up, rel
 from .recording import Gripper, NotTold, closes_line, how_known, read_gripper
 from .result import SetupResult
 from .result import fmt as _fmt
+from .two_readings import ok_needs_both
 
 CONFIG_REL = "src/openpi/training/config.py"
 POLICIES_DIR_REL = "src/openpi/policies"
@@ -527,6 +528,7 @@ class OpenPI:
         return float(out[-1]), "; ".join(f"{e.file}:{e.line} {e.text}" for e in edits)
 
 
+@ok_needs_both
 def check_openpi(
     ds: Dataset,
     repo: str,

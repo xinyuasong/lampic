@@ -40,6 +40,8 @@
   tell a blocked joint from a dead sensor on the video.
 - `setup-check` said OK for setups that are wrong. If you changed your training or eval code by hand and relied on an
   OK, please run it again. The published OpenVLA, OpenPI and GR00T code gets the same verdicts as before.
+  - An OK needs two looks now. Lampic reads the OpenVLA, OpenPI or GR00T code in the new way and in the way of 0.7.7, and says
+    OK only when both do. When they don't agree it says "cannot tell" and shows what the second look said.
   - OpenVLA, training: a transform that returns a new dictionary, a changed `binarize_gripper_actions`, or a dataset key that
     is given another transform further down the file.
   - OpenVLA, eval: a gripper change around the call of the model, in a function of the script's own, through a view, an

@@ -27,6 +27,14 @@ def _ds(root, *actions, total=None, names=SEVEN):
     return Dataset(str(root), "lerobot", "v2.1", 20, eps, total_episodes=total)
 
 
+SECOND = "ok at first"        # the first look says OK, the second one (setupcheck/before) doesn't, so nobody gets an OK
+
+
+def _is(r, status):
+    second = "its second look doesn't" in r.lines[-1]
+    assert (r.status, second) == (("unknown", True) if status == SECOND else (status, False)), r.lines
+
+
 def _grips(first=0.0, last=1.0):
     a = np.zeros((40, 7))
     a[:20, 6], a[20:, 6] = first, last
@@ -146,13 +154,13 @@ cfg = TrainConfig(name="arm", data=ArmData())
 """
 
 
-@pytest.mark.parametrize("on, test, status", [("False", "self.restore", "mismatch"), ("True", "self.restore", "ok"),
+@pytest.mark.parametrize("on, test, status", [("False", "self.restore", "mismatch"), ("True", "self.restore", SECOND),
                                               ("False", "os.environ.get('RESTORE')", "unknown")])
 def test_a_transform_behind_a_switch_counts_only_when_the_switch_is_on(tmp_path, on, test, status):
     """DeltaActions covers the gripper too, so without AbsoluteActions every command that rests becomes 0."""
     repo = _openpi(tmp_path, SWITCH.format(on, "7", test))
     r = check_openpi(_ds(repo, _grips()), str(repo), "arm", closes_at=1)
-    assert r.status == status, r.lines
+    _is(r, status)
 
 
 @pytest.mark.parametrize("field, bad", [('model_type: str = "PI05"', True), ('model_type: str = "PI0"', False), ("model_type: str", False)])
@@ -163,11 +171,11 @@ def test_the_policys_own_model_type_is_used(tmp_path, field, bad):
     assert (r.status != "ok") == bad, r.lines
 
 
-@pytest.mark.parametrize("out", ["[:8]", "[:8, :7]", "[::2]"])
-def test_a_policy_that_sends_the_first_few_commands_is_replayed(tmp_path, out):
+@pytest.mark.parametrize("out, status", [("[:8]", "ok"), ("[:8, :7]", "ok"), ("[::2]", SECOND)])
+def test_a_policy_that_sends_the_first_few_commands_is_replayed(tmp_path, out, status):
     repo = _openpi(tmp_path, out=out)
     r = check_openpi(_ds(repo, _grips()), str(repo), "arm", closes_at=1)
-    assert r.status == "ok", r.lines
+    _is(r, status)
 
 
 @pytest.mark.parametrize("out", ["[:8]", "[::2]", "[1:9]"])
@@ -291,9 +299,9 @@ SCRIPTS = {
     "a helper that only a condition calls": (SENDS + RUN + ACT + RIGHT + "    if send(env, action)[2]:\n        pass\n", "unknown"),
     "a helper that gets who knows what": (SENDS + RUN + ACT + RIGHT + "    send(env, action)\n    send(*obs)\n", "unknown"),
     "a helper that gets who knows what by name": (SENDS + RUN + ACT + RIGHT + "    send(env, action)\n    send(env, **obs)\n", "unknown"),
-    "a helper with more settings": (SENDS + RUN + ACT + RIGHT + "    send(env, action, **obs)\n", "ok"),
-    "a helper with callbacks": (SENDS + RUN + ACT + RIGHT + "    send(env, action, *obs)\n", "ok"),
-    "a helper that gets only fixed actions with callbacks": (SENDS + RUN + "    send(env, WAIT, *obs)\n" + ACT + RIGHT + "    send(env, action)\n", "ok"),
+    "a helper with more settings": (SENDS + RUN + ACT + RIGHT + "    send(env, action, **obs)\n", SECOND),
+    "a helper with callbacks": (SENDS + RUN + ACT + RIGHT + "    send(env, action, *obs)\n", SECOND),
+    "a helper that gets only fixed actions with callbacks": (SENDS + RUN + "    send(env, WAIT, *obs)\n" + ACT + RIGHT + "    send(env, action)\n", SECOND),
     "a helper that reads its own settings": (OWN + RUN + ACT + RIGHT + "    kwargs = {'turn': False}\n    send(env, action, **kwargs)\n", "unknown"),
     "a helper that reads a name of its own": (OWN.replace("**kwargs", "turn=True").replace("kwargs['turn']", "turn") + RUN + ACT + RIGHT
                                               + "    turn = False\n    send(env, action)\n", "unknown"),
@@ -308,8 +316,7 @@ SCRIPTS = {
 @pytest.mark.parametrize("name", SCRIPTS)
 def test_an_eval_script_is_judged_by_what_the_robot_gets(tmp_path, name):
     script, status = SCRIPTS[name]
-    r = _openvla(tmp_path, script)
-    assert r.status == status, r.lines
+    _is(_openvla(tmp_path, script), status)
 
 
 # ---- LeRobot

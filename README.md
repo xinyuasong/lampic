@@ -151,6 +151,8 @@ stop on the object while the command keeps squeezing.
 - It replays only plain array code (clip, concat, where, sign, arithmetic and helper functions made of
   those), and never imports or runs your repository. In a line it does replay, anything else, for example
   `tf.py_function`, stops with "could not replay", the file and line, and exit code 2.
+- Before it says OK, it reads the code a second time in a simpler way. When only the first look finds the gripper right, the
+  answer is CANNOT TELL, and `2nd look` shows what the other one said.
 
 #### What an OK does not cover
 

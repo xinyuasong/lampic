@@ -140,7 +140,7 @@ QUEUE = "if not queue:\n            acts = {}\n            queue.extend(acts)\n 
 
 @pytest.mark.parametrize("text, allowed", [
     # around the call of the model
-    (_call("action = invert_gripper_action(normalize_gripper_action(get_action(cfg, model, observation), binarize=True))", ""), "ok"),
+    (_call("action = invert_gripper_action(normalize_gripper_action(get_action(cfg, model, observation), binarize=True))", ""), "unknown"),    # right, but only the first look can follow it
     (_call("action = normalize_gripper_action(get_action(cfg, model, observation), binarize=True)", ""), "mismatch"),
     (_call("action = 1 - get_action(cfg, model, observation)"), "mismatch"),
     (_call("action = np.asarray(get_action(cfg, model, observation))[:7]"), "ok"),
