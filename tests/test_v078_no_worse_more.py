@@ -366,3 +366,19 @@ def test_the_order_of_a_mapping_makes_no_difference(tmp_path, columns):
         (folder / "train_config.json").write_text(json.dumps({"batch_size": 8, "steps": 1000}))
         return more | {"rename_map": dict.fromkeys(keys[::-1] if i else keys, "observation.state")}
     assert "Other inputs" not in _pair(tmp_path, make)["differences"]
+
+
+@pytest.mark.parametrize("named", ["by the run", "by the checkpoint", "by nobody", "by the checkpoint, gone"])
+def test_the_camera_that_the_training_set_has_is_shown(tmp_path, named):
+    """The map names two cameras for one input, and one of them isn't in the set."""
+    import synth
+    data = synth.write_v21(str(tmp_path / "data"), n_episodes=1, n_frames=40)
+    slot, front, overhead = (f"observation.images.{c}" for c in ("main", "front", "overhead"))
+
+    def make(i, folder):
+        (folder / "config.json").write_text(json.dumps({"type": "act", "input_features": {slot: {"type": "VISUAL"}}}))
+        where = str(tmp_path / "gone") if "gone" in named else data
+        (folder / "train_config.json").write_text(json.dumps({"dataset": {"repo_id": where}} if "checkpoint" in named else {}))
+        return {"rename_map": {overhead: slot, front: slot}} | ({"dataset": data} if named == "by the run" else {})
+    cam = _pair(tmp_path, make)["cameras"][slot]["good"]
+    assert cam["source_key"] == (front if named in ("by the run", "by the checkpoint") else f"{front} or {overhead}"), cam

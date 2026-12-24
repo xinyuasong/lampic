@@ -28,6 +28,19 @@ def find_groot_repo(start: str) -> str | None:
     return find_up(start, lambda d: any(os.path.isfile(os.path.join(d, rel)) for rel in (LIBERO_ENV_REL, EMBODIMENT_REL)))
 
 
+def _whole(node: ast.expr, action: set[str]) -> bool:
+    """Is NODE one of the names in ACTION, or a copy of it?"""
+    if isinstance(node, ast.Call):
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr == "copy" and not node.args:     # action.copy()
+            return _whole(f.value, action)
+        return ast.unparse(f) in ("dict", "copy.copy", "copy.deepcopy", "deepcopy") and len(node.args) == 1 \
+            and _whole(node.args[0], action)
+    if isinstance(node, ast.Dict):                                                  # {**action}
+        return any(k is None and _whole(v, action) for k, v in zip(node.keys, node.values, strict=True))
+    return isinstance(node, ast.Name) and node.id in action
+
+
 class GR00T:
     def __init__(self, repo: str):
         self.repo = os.path.abspath(repo)
@@ -57,13 +70,27 @@ class GR00T:
                 raise Unsupported(f"this file: {ex}", shown or path, 1) from None
         return None
 
-    def _part_sizes(self, action: set[str]) -> dict[str, int]:
-        """How many numbers each part has that the script takes out of the ACTION of the model, action["xyz"] for one. The
-        checkout's modality.json says it. If not, the parts of the arm share LIBERO's six numbers."""
+    def _parts(self, lines: list[ast.stmt], action: set[str], seen: tuple[str, ...] = ()) -> dict[str, int]:
+        """The names that LINES, and the functions they give it to, take out of the model's ACTION or a copy of it, such as
+        action["xyz"], and the line where each stands."""
+        same, out = set(action), {}
+        for n in (n for st in lines for n in ast.walk(st)):
+            if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None and _whole(n.value, same):
+                same |= {t.id for t in getattr(n, "targets", None) or [n.target] if isinstance(t, ast.Name)}
+            elif isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str) \
+                    and _whole(n.value, same):
+                out.setdefault(n.slice.value, n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id not in seen \
+                    and (fn := self.env_mod.funcs.get(n.func.id)):
+                given = {**dict(zip((a.arg for a in fn.args.args), n.args, strict=False)), **{k.arg: k.value for k in n.keywords}}
+                out = self._parts(fn.body, {p for p, v in given.items() if p and _whole(v, same)}, (*seen, fn.name)) | out
+        return out
+
+    def _part_sizes(self, way: EvalPath) -> dict[str, int]:
+        """How many numbers each part of the action has that is on the WAY to the robot. The checkout's modality.json says
+        it. If not, the parts of the arm share LIBERO's six numbers."""
         rel = self.rel(self.libero_env_path)
-        parts = {n.slice.value: n.lineno for n in ast.walk(self.env_mod.tree) if isinstance(n, ast.Subscript)
-                 and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)
-                 and isinstance(n.value, ast.Name) and n.value.id in action}
+        parts = self._parts([*way.body, ast.Expr(way.step)], way.sources)
         try:
             with open(os.path.join(self.repo, LIBERO_MODALITY_REL), encoding="utf-8-sig") as f:
                 spec = json.load(f)["action"]
@@ -82,7 +109,7 @@ class GR00T:
     def replay_libero_deploy(self, close_val: float, open_val: float) -> tuple[float, float, list[Step]]:
         """What LiberoEnv.step(action) does to the gripper before self._env.step() gets it."""
         way = EvalPath(self.env_mod, [], {})
-        size = self._part_sizes(way.sources)
+        size = self._part_sizes(way)
         out = []
         for v in (close_val, open_val):
             given = {k: np.full(n, v if "gripper" in k else 0.0) for k, n in size.items()}

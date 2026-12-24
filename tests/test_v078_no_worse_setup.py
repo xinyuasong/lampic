@@ -68,6 +68,36 @@ def test_the_modality_json_says_how_long_each_part_of_a_groot_action_is(tmp_path
     assert r.status == "mismatch", r.lines
 
 
+AROUND = """
+import numpy as np
+{0}
+class LiberoEnv:
+    def step(self, action):
+        {1}
+        {2}
+        return self._env.step(action_vector)
+
+def get_position(action):
+    return action["xyz"]
+"""
+JOIN = 'action_vector = np.concatenate([{0}["arm"], {0}["gripper"]])'
+HELPER = "def join(parts):\n    return np.concatenate([parts['arm'], parts['gripper']])\n"
+
+
+@pytest.mark.parametrize("edit, status", [("action_vector[3:6] *= -1", "ok"), ("action_vector[6:] *= -1", "mismatch")],
+                         ids=["the arm", "the gripper"])
+@pytest.mark.parametrize("above, way", [("", JOIN.format("action")), *(("", f"cmd = {c}; " + JOIN.format("cmd")) for c in (
+    "action.copy()", "dict(action)", "copy.deepcopy(action)", "{**action}", "action")), (HELPER, "action_vector = join(action)")],
+    ids=["the action", "a copy", "a dict", "a deep copy", "unpacked", "another name", "a function"])
+def test_only_the_parts_on_the_way_to_the_robot_count(tmp_path, above, way, edit, status):
+    """Another function of the file reads an "xyz". With that one counted, the arm's columns 3 to 5 would hold the gripper."""
+    spec = {"action": {"arm": {"start": 0, "end": 6}, "gripper": {"start": 6, "end": 7}}}
+    repo = _put(tmp_path, {"gr00t/eval/sim/LIBERO/libero_env.py": AROUND.format(above, way, edit),
+                           "examples/LIBERO/modality.json": json.dumps(spec)})
+    r = check_groot(_ds(repo, _grips(-1, 1)), str(repo), closes_at=1)
+    assert r.status == status, r.lines
+
+
 # ---- OpenPI
 
 SIMPLE = """
@@ -114,6 +144,57 @@ def test_a_transform_behind_a_switch_counts_only_when_the_switch_is_on(tmp_path,
     repo = _openpi(tmp_path, SWITCH.format(on, "7", test))
     r = check_openpi(_ds(repo, _grips()), str(repo), "arm", closes_at=1)
     assert r.status == status, r.lines
+
+
+CHOICE = """
+class ArmData(DataConfigFactory):
+    mode: str = {!r}
+    def create(self, assets_dirs, model_config):
+        group = Group(inputs=[arm_policy.Inputs()], outputs=[arm_policy.Outputs()])
+        mask = make_bool_mask(7)
+        return group.push(inputs=[DeltaActions(mask)]) if {} else group
+cfg = TrainConfig(name="arm", data=ArmData())
+"""
+
+
+@pytest.mark.parametrize("test", ['self.mode == "delta"', 'self.mode != "plain"', 'self.mode in ("delta", "relative")',
+                                  'self.mode is not None and self.mode == "delta"', 'not (self.mode == "plain" or self.mode is None)'])
+@pytest.mark.parametrize("mode, status", [("delta", "mismatch"), ("plain", "ok")])
+def test_a_transform_behind_a_comparison_counts_only_when_it_holds(tmp_path, mode, test, status):
+    """DeltaActions covers the gripper too and nothing adds the state again."""
+    repo = _openpi(tmp_path, CHOICE.format(mode, test))
+    r = check_openpi(_ds(repo, _grips()), str(repo), "arm", closes_at=1)
+    assert r.status == status, r.lines
+
+
+@pytest.mark.parametrize("model, status", [("", "mismatch"), ("model=Pi0Config(pi05=True), ", "ok"), ("model=Pi0Config(), ", "mismatch"),
+                                           ("model=MODELS[0], ", "unknown"), ("model=Pi0Config(pi05=FLAGS[0]), ", "unknown")])
+def test_a_transform_for_one_kind_of_model_counts_only_for_that_kind(tmp_path, model, status):
+    config = CHOICE.format("", "model_config.model_type == ModelType.PI0").replace("data=", model + "data=")
+    r = check_openpi(_ds(tmp_path, _grips()), str(_openpi(tmp_path, config)), "arm", closes_at=1)
+    assert r.status == status, r.lines
+
+
+@pytest.mark.parametrize("test", ['self.mode == os.environ["MODE"]', 'self.mode == "delta" and flag()', 'self.mode < 3',
+                                  'self.mode == "plain" or flag()'])
+def test_a_transform_behind_a_comparison_that_nobody_can_read_is_not_judged(tmp_path, test):
+    repo = _openpi(tmp_path, CHOICE.format("delta", test))
+    r = check_openpi(_ds(repo, _grips()), str(repo), "arm", closes_at=1)
+    assert r.status == "unknown", r.lines
+
+
+@pytest.mark.parametrize("rows", [40, 41, 43])
+@pytest.mark.parametrize("out", ["[[0, 1]]", "[:8]"])
+def test_a_recording_that_ends_inside_a_chunk_is_replayed(tmp_path, rows, out):
+    a = np.zeros((rows, 7))
+    a[20:, 6] = 1
+    repo = _openpi(tmp_path, out=out)
+    r = check_openpi(_ds(repo, a), str(repo), "arm", closes_at=1)
+    assert r.status == "ok", r.lines
+    a[-1, 0] = 5        # and the last command counts
+    _openpi(tmp_path, body='d["actions"][:, 0] *= 2', out=out)
+    r = check_openpi(_ds(repo, a), str(repo), "arm", closes_at=1)
+    assert r.status == "unknown" and "j0" in "\n".join(r.lines), r.lines
 
 
 @pytest.mark.parametrize("field, bad", [('model_type: str = "PI05"', True), ('model_type: str = "PI0"', False), ("model_type: str", False)])
@@ -198,6 +279,8 @@ QUEUE = ("import numpy as np\nfrom collections import deque\n\n" + RUN + "    ch
 LIMITS = "[-.1, -.1, -.1, -.5, -.5, -.5, 0], [.1, .1, .1, .5, .5, .5, 1]"
 BATCH = "import numpy as np\n\ndef predict_actions(policy, obs):\n    return policy.predict_action(obs)[None, :]\n\n" + RUN
 SEND = "def send(env, action):\n" + RIGHT + "    env.step(action)\n\n"
+SENDS = "def send(env, action):\n    return env.step(action)\n\n"
+OTHER = "def preview(env, policy, obs):\n    action = policy.predict_action(obs)\n" + RIGHT + "    return send(env, action)\n"
 SCRIPTS = {
     "a function in place, then copied": (INVERT + RUN + "    action = policy.predict_action(obs)\n" + RIGHT
                                          + "    action = invert(action).copy()\n    env.step(action)\n", "mismatch"),
@@ -230,6 +313,20 @@ SCRIPTS = {
     "a helper that two places call": (SEND + RUN + "    action = policy.predict_action(obs)\n    if obs:\n"
                                       "        action[-1] = 1 - action[-1]\n        send(env, action)\n    else:\n"
                                       "        send(env, action)\n", "unknown"),
+    "a helper that a condition and another place call": (SENDS + RUN + "    action = policy.predict_action(obs)\n    if send(env, action)[2]:\n"
+                                                         "        return True\n\n" + OTHER, "unknown"),
+    **{f"a helper that only {name} calls": (SENDS + RUN + "    action = policy.predict_action(obs)\n" + RIGHT + f"    {st}\n        pass\n", "ok")
+       for name, st in (("a condition", "if send(env, action)[2]:"), ("a with", "with send(env, action):"), ("a for", "for x in send(env, action):"))},
+    "a helper that only a condition calls, wrong": (SENDS + RUN + "    action = policy.predict_action(obs)\n"
+                                                    "    if send(env, action)[2]:\n        pass\n", "mismatch"),
+    "a helper that a loop's condition calls": (SENDS + RUN + "    action = policy.predict_action(obs)\n" + RIGHT
+                                               + "    while not send(env, action)[2]:\n        action[-1] = -action[-1]\n", "unknown"),
+    "a helper that gets who knows what": (SENDS + RUN + "    action = policy.predict_action(obs)\n" + RIGHT
+                                          + "    send(env, action)\n    send(*obs)\n", "unknown"),
+    "a step in a condition": (RUN + "    action = policy.predict_action(obs)\n" + RIGHT + "    if env.step(action)[2]:\n        return True\n", "ok"),
+    "a step in a condition, wrong": (RUN + "    action = policy.predict_action(obs)\n    if env.step(action)[2]:\n        return True\n", "mismatch"),
+    "a second step in a condition": (RUN + "    action = policy.predict_action(obs)\n    if env.step(action)[2]:\n        return True\n\n"
+                                     + "def preview(env, policy, obs):\n    action = policy.predict_action(obs)\n" + RIGHT + "    env.step(action)\n", "unknown"),
 }
 
 

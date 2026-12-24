@@ -8,6 +8,7 @@ import os
 import struct
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -320,7 +321,11 @@ def resolve(run: RunFile) -> LeRobotRun:
         info = _load_info_json(dataset, revision=run.get("revision"))
         keys = sorted(k for k in info.get("features") or {} if k.startswith("observation."))
     rename = run.get("rename_map", policy.embedded_rename_map)
-    feeds = _feeds(rename, keys)
+    columns = keys
+    if dataset and not keys and len(set(rename.values())) < len(rename):    # which of two columns does its training set have?
+        with suppress(OSError, ValueError, KeyError, RuntimeError, AttributeError):     # it may be gone from this computer
+            columns = list(_load_info_json(dataset, revision=run.get("revision")).get("features") or {})
+    feeds = _feeds(rename, columns)
     slots = {s: feeds.get(s, s) for s, v in sorted(policy.input_features.items())
              if (isinstance(v, dict) and v.get("type") == "VISUAL") or s.startswith("observation.images.")}
     others = {slot: column for slot, column in sorted(feeds.items()) if slot not in slots and slot != column}
