@@ -374,7 +374,7 @@ def check_lag(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
                         note = f"; both halves agree ({halves[0]:.0f} and {halves[1]:.0f} ms)"
                 out.append(Finding("lag", "lag.desync", sev,
                                    f"{cam}: the picture is {abs(dev):.0f} ms {'later' if dev > 0 else 'earlier'} than usual in this episode: "
-                                   f"{_behind(e.lag_ms)} the joints, in the others {_behind(med)} (match r={e.corr:.2f}). Play it: if the arm "
+                                   f"{_behind(e.lag_ms)} the joints, in the others {_behind(med)} them (match r={e.corr:.2f}). Play it: if the arm "
                                    f"in the picture doesn't move with the joints, leave the episode out{note}",
                                    episode=e.episode, camera=cam, value=e.lag_ms))
     return _cross_check(out, ests, videos, eps, typical, th), ests

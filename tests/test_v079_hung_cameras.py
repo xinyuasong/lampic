@@ -56,7 +56,8 @@ def test_all_cameras_hang_in_a_set_whose_cameras_repeat_pictures_all_the_time():
     eps += [episode(5, front={**SLOW, "hang": (60, N)}, wrist={**SLOW, "hang": (62, N)})]
     found = frozen(eps)
     assert sorted(found) == [2, 3, 4, 5]
-    assert all(f.severity == "error" and "all 2 cameras" in f.message for f in found.values())
+    assert all("all 2 cameras" in f.message for f in found.values())
+    assert [found[i].severity for i in (2, 3, 4, 5)] == ["error", "error", "error", "warn"]
     assert found[2].frames == (0, N - 1)
     assert 60 <= found[5].frames[0] <= 62 and "0:03 to 0:07" in found[5].message
 
@@ -93,3 +94,26 @@ def test_the_live_screen_says_that_all_cameras_froze():
     eps = [episode(i, front=SLOW, wrist=SLOW) for i in range(2)]
     f = frozen([*eps, episode(2, front={**SLOW, "hang": (0, N)}, wrist={**SLOW, "hang": (0, N)})])[2]
     assert format_one_line(f, FPS).startswith("all cameras froze 8.0 s")
+
+
+def test_a_robot_that_waits_does_not_hang_its_cameras():
+    """The operator holds still for 3 s: the speed in the state is noise then, and one more column holds the time."""
+    def waits(i):
+        r = np.random.default_rng(i)
+        p = np.cumsum(np.where((np.arange(N) >= 50) & (np.arange(N) < 110), 0, 1 / FPS)) if i == 2 else np.arange(N) / FPS
+        q = np.stack([np.sin(1.7 * p + i), np.cos(1.3 * p + i)], axis=1)
+        t = np.arange(N) / FPS
+        x = np.column_stack([q, np.gradient(q, axis=0) * FPS + r.normal(0, 0.05, q.shape), t])
+        hang = {"hang": (50, 110)} if i == 2 else {}     # a video takes the grain out of a scene at rest
+        refs = [VideoRef(c, "frames", frames=list(zip(t.tolist(), film(q[:, 0], seed=i, **SLOW, **hang), strict=True))) for c in ("front", "side")]
+        return Episode(i, FPS, t, np.arange(N), {S: x}, {}, refs)
+    assert not frozen([waits(i) for i in range(5)])
+
+
+def test_only_an_episode_without_any_moving_picture_is_held():
+    """An arm that starts outside every picture and comes in later is a good recording."""
+    eps = [episode(i, front=SLOW, wrist=SLOW) for i in range(3)]
+    eps += [episode(3, front={**SLOW, "hang": (60, 120)}, wrist={**SLOW, "hang": (60, 120)})]
+    eps += [episode(i, front={**SLOW, "hang": how}, wrist={**SLOW, "hang": how}) for i, how in ((4, (0, N)), (5, (0, 100)))]
+    found = frozen(eps)
+    assert {i: f.severity for i, f in found.items()} == {3: "warn", 4: "error", 5: "warn"} and "out of view" in found[3].message

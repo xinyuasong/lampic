@@ -343,6 +343,13 @@ def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str,
     return head + "".join(body) + "</div>"
 
 
+def export_hint(fmt: str, held: int, checked: int) -> tuple[str, str]:
+    """(command, what to know about it) that writes the good episodes. Empty when there are none, or no joints to write."""
+    if not held or held >= checked or fmt == "webdataset":
+        return "", ""
+    return "lampic export YOUR_DATASET --out clean", " (add the same --fps if you gave one here)" if fmt in ("hdf5", "zarr") else ""
+
+
 def render(result: AuditResult, doc: dict, detections: dict | None = None) -> str:
     ds = result.dataset
     s = doc["summary"]
@@ -394,8 +401,9 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
     n = s["quarantined"]
     verdict = (("PASS: nothing to keep out of training" if not n else f"PASS, with {n} to keep out of training") if passed else
                f"FAIL: {n} episode{'s' if n != 1 else ''} to keep out of training" if n else "FAIL: see what was found below")
-    next_step = ("" if not n or worn else "<p>Next: look at the episodes below. Then write only the good ones with "
-                 '<span class="mono">lampic export YOUR_DATASET --out clean</span>, or skip the episodes that quarantine.json lists.</p>')
+    command, know = export_hint(ds.fmt, n, s["episodes_checked"])
+    next_step = ("" if not command else "<p>Next: look at the episodes below. Then write only the good ones with "
+                 f'<span class="mono">{command}</span>{know}, or skip the episodes that quarantine.json lists.</p>')
     table = (f"<table><tr><th>Check</th><th>Keep out</th><th>Worth a look</th><th>In the whole dataset</th></tr>{''.join(rows)}</table>"
              if rows else "<p class=muted>Nothing.</p>")
     toc = " ".join(f'<a class="mono" href="#ep{i}">{i}</a>' for i in q[:400])

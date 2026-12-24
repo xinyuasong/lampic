@@ -130,10 +130,25 @@ def _stretches(vf: VideoFeatures) -> list[tuple[int, int]]:
 HUNG_S = 2.0     # every camera of an episode shows one picture for this long while the robot moves
 
 
+def _travels(ep, ctx: Context, rows: np.ndarray, least: float = 0.15) -> bool:
+    """Do two or more joints really go somewhere in these rows? Noise in a speed, a column with the time, or one finger that
+    closes also count as motion elsewhere, and a camera need not see them."""
+    key = "observation.state" if ep.state is not None else "action"
+    x, sc = ep.signals.get(key), ctx.scales.get(key, [])
+    k = max(1, int(round(0.5 * ep.fps)))
+    if x is None or len(rows) < 2 * k:
+        return False
+    x = x[rows[: len(rows) // k * k]]
+    with np.errstate(all="ignore"):
+        way = np.ptp(np.nan_to_num(x[:, : len(sc)]).reshape(-1, k, min(x.shape[1], len(sc))).mean(axis=1), axis=0)
+    return int(sum(w >= least * s.range > 0 for w, s in zip(way, sc, strict=False))) >= min(2, x.shape[1])
+
+
 def check_hung_cameras(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]], th: Thresholds,
                        known: list[Finding]) -> list[Finding]:
     """Every camera shows one still picture while the robot moves. One camera alone may look at nothing that moves, or repeat
-    pictures all the time because it is slower than the rows, so check_video leaves it alone then. All of them can't."""
+    pictures all the time because it is slower than the rows, so check_video leaves it alone then. All of them can't, but an arm
+    can start or reach outside every picture. Held back only when it lasts for the whole episode: those pictures teach nothing."""
     out: list[Finding] = []
     eps = {e.index: e for e in ds.episodes}
     for ei, vfs in videos.items():
@@ -154,7 +169,7 @@ def check_hung_cameras(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFe
         hung = []
         for a, b in common:
             rows = np.nonzero((ep.t >= a) & (ep.t <= b))[0]
-            if len(rows) and moves[rows].mean() >= 0.5 and not _command_holds(ep, ctx, rows):
+            if len(rows) and moves[rows].mean() >= 0.5 and _travels(ep, ctx, rows) and not _command_holds(ep, ctx, rows):
                 hung.append((float(a), float(b)))
         if not hung:
             continue
@@ -162,10 +177,11 @@ def check_hung_cameras(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFe
         v = cams[0]
         i, j = (int(np.argmin(np.abs(v.t - x))) for x in (a, b))
         total = sum(y - x for x, y in hung)
-        out.append(Finding("video", "video.frozen", ERROR,
+        most = total >= 0.9 * float(ep.t[-1] - ep.t[0])
+        out.append(Finding("video", "video.frozen", ERROR if most else WARN,
                            f"all {len(cams)} cameras show one still picture for {total:.1f} s "
                            f"({_clock(a)} to {_clock(b)}{', and more' if len(hung) > 1 else ''}) while the robot is moving "
-                           f"({', '.join(x.camera for x in cams)})",
+                           f"({', '.join(x.camera for x in cams)}){'' if most else '. Look at the video: did they hang, or was the robot out of view?'}",
                            episode=ei, frames=(i, j), value=float(j - i + 1), thumbs=_thumbs(v, [i, (i + j) // 2, j])))
     return out
 

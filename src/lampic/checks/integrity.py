@@ -445,10 +445,18 @@ def _rests_at_zero(x: np.ndarray, gone: np.ndarray, band: float, min_run: int, g
     return False
 
 
-def _told_zero(ds: Dataset, ep: Episode, j: int, a: int, b: int, seen: dict[int, int | None]) -> bool:
+def _glides_to_zero(x: np.ndarray, a: int, b: int, most: float) -> bool:
+    """Does the joint come to 0 before frame A and leave it after frame B by way of small readings? A lost connection jumps."""
+    beside = [abs(x[k]) for k in (a - 1, b + 1) if 0 <= k < len(x)]
+    return bool(beside) and all(v <= 0.15 * most for v in beside)
+
+
+def _told_zero(ds: Dataset, ep: Episode, j: int, a: int, b: int, seen: dict[int, tuple[int, float, float, list[int]] | None]) -> bool:
     """Is joint J told to be at 0 in frames A to B, by a command with another ending (finger.q_des for finger.q)? Only a
     command that is at 0 when the reading is, and away from it when the reading is, in the whole dataset: the speed or
-    the force that comes with a command is 0 whenever the joint rests. SEEN: joint -> the column of its command."""
+    the force that comes with a command is 0 whenever the joint rests. When a connection is lost, reading and command are both
+    0 too, but then the joint jumps there instead of moving, and three other episodes don't show it resting there.
+    SEEN: joint -> the column of its command, how far the two go, and the episodes in which it comes to rest at 0."""
     if ep.action is None or ep.state is None or len(ep.action) != len(ep.state):
         return False
     if j not in seen:
@@ -456,20 +464,22 @@ def _told_zero(ds: Dataset, ep: Episode, j: int, a: int, b: int, seen: dict[int,
         joint = joint_of(str(ep.names["observation.state"][j]))
         cols = [c for c, n in enumerate((ep.names.get("action") or [])[: ep.action.shape[1]]) if joint and joint_of(str(n)) == joint]
         if len(cols) == 1:
-            both = [(e.state[:, j], e.action[:, cols[0]]) for e in ds.episodes if e.state is not None and e.action is not None
+            both = [(e.state[:, j], e.action[:, cols[0]], e) for e in ds.episodes if e.state is not None and e.action is not None
                     and len(e.state) == len(e.action) and e.state.shape[1] > j and e.action.shape[1] > cols[0]]
-            x, cmd = (np.concatenate(v) for v in zip(*both, strict=True))
+            x, cmd = (np.concatenate(v) for v in list(zip(*both, strict=True))[:2])
             known = np.isfinite(x) & np.isfinite(cmd)
-            x, cmd = x[known], cmd[known]
-            away = np.abs(cmd) > 0.02 * np.abs(cmd).max(initial=0.0)
+            x, cmd = np.abs(x[known]), np.abs(cmd[known])
+            away = cmd > 0.02 * cmd.max(initial=0.0)
             if away.any() and not away.all() and np.mean(x[away] == 0) <= 0.25 and np.mean(x[~away] != 0) <= 0.25:
-                seen[j] = cols[0]
-    c = seen[j]
-    if c is None or ep.action.shape[1] <= c:
+                most, far = float(cmd.max()), float(np.quantile(x[away], 0.95))
+                rests = [e.index for v, u, e in both if any(q - p + 1 >= max(10, int(round(e.fps))) and _glides_to_zero(v, p, q, far)
+                                                            and np.mean(np.abs(u[p: q + 1]) <= 0.02 * most) >= 0.9 for p, q in _runs(v == 0))]
+                seen[j] = cols[0], most, far, rests
+    if seen[j] is None:
         return False
-    cmd, most = np.abs(ep.action[:, c]), max(float(np.nanmax(np.abs(e.action[:, c]))) for e in ds.episodes
-                                             if e.action is not None and len(e.action) and e.action.shape[1] > c)
-    return bool(np.mean(cmd[a: b + 1] <= 0.02 * most) >= 0.9)
+    c, most, far, rests = seen[j]
+    return bool(sum(i != ep.index for i in rests) >= 3 and ep.action.shape[1] > c and np.mean(np.abs(ep.action[a: b + 1, c]) <= 0.02 * most) >= 0.9
+                and _glides_to_zero(ep.state[:, j], a, b, far))
 
 
 def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
@@ -488,7 +498,7 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
     # in how many episodes the joint arrives at 0, or leaves it, by way of a reading next to 0 (within 2% of its range)
     sc = ctx.scales.get("observation.state", [])
     near_zero = [sum(_comes_to_zero(m[:, j], 0.02 * sc[j].range) for m in mats if m.shape[1] > j) if j < len(sc) else 0 for j in range(D)]
-    commands: dict[int, int | None] = {}        # joint -> the command that says when it is at 0, see _told_zero
+    commands: dict[int, tuple[int, float, float, list[int]] | None] = {}        # joint -> the command that says when it is at 0, see _told_zero
     beside: dict[int, tuple] = {}       # joint -> its episodes and readings, and what stands next to a 0 there. Filled when needed
 
     def rests(j: int, ep: Episode, a: int, b: int) -> bool:

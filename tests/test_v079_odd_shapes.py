@@ -118,3 +118,16 @@ def test_a_touch_sensor_without_a_column_is_named():
     u, touch = np.linspace(0, 1, 40)[:, None], "observation.tactile"
     eps = [episode(i, 40, {S: u * (1 + i / 50), A: u * (1 + i / 50), touch: np.ones((40, 8 * (i != 3))) * u}, {S: ["elbow"], A: ["elbow"]}) for i in range(6)]
     assert [(f.episode, "0 channels" in f.message) for f in audit(eps) if f.code == "schema.shape_mismatch"] == [(3, True)]
+
+
+def test_one_broken_recording_does_not_speak_for_the_rest():
+    """Seven good ones have an empty table of faults. The one with a fault in it broke off after two rows."""
+    from lampic.engine import run_audit
+    from lampic.schema import Dataset, Episode
+    eps = []
+    for i in range(8):
+        t = np.arange(2 if i == 7 else 120) / 20
+        x = np.sin(1.3 * t + i)[:, None]
+        eps.append(Episode(i, 20.0, t, np.arange(len(t)), {"observation.state": x, "action": x, "debug.faults": np.zeros((len(t), int(i == 7)))},
+                           {"observation.state": ["elbow"], "action": ["elbow"]}, []))
+    assert run_audit(Dataset("mem", "lerobot", "v2.1", 20.0, eps), workers=1).quarantined == [7]

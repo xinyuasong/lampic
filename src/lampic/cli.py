@@ -792,8 +792,11 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
         out.append(f"                    {n} episode{'s' if n != 1 else ''}: {eg}")
     if q or w:
         out.append(f"  Next:             open {hpath}")
-        if q and not worn:
-            out.append("                    lampic export YOUR_DATASET --out clean   writes only the good episodes")
+        from .report.html_report import export_hint
+
+        command, know = export_hint(doc.get("format", ""), len(q), n_eps)
+        if command:
+            out.append(f"                    {command}   writes only the good episodes{know}")
 
     if q:
         from .report.html_report import group_holds

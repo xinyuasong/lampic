@@ -291,13 +291,13 @@ def _drop_misshapen(ds: Dataset) -> tuple[Dataset, list[Finding]]:
     ds = dataclasses.replace(ds, episodes=[
         dataclasses.replace(e, signals={k: x for k, x in e.signals.items() if k not in empty[e.index]})
         if empty[e.index] else e for e in ds.episodes])
-    widths: dict[str, list[int]] = {}
+    widths: dict[str, list[int]] = {k: [0] * had.count(k) for k in had}
     for e in ds.episodes:
         for k, x in e.signals.items():
             if x is not None and getattr(x, "ndim", 0) == 2:
                 widths.setdefault(k, []).append(x.shape[1])
     usual = {k: max(set(v), key=v.count) for k, v in widths.items()}
-    needed = [k for k in ("observation.state", "action") if k in usual and len(widths[k]) + had.count(k) > len(ds.episodes) / 2]
+    needed = [k for k in ("observation.state", "action") if usual.get(k) and len(widths[k]) > len(ds.episodes) / 2]
     keep = []
     for e in ds.episodes:
         if not (np.isfinite(e.fps) and e.fps > 0):
@@ -312,7 +312,7 @@ def _drop_misshapen(ds: Dataset) -> tuple[Dataset, list[Finding]]:
         bad = [f"{k} has {x.shape[1]} channels (the rest of the dataset has {usual[k]})"
                for k, x in e.signals.items() if x is not None and getattr(x, "ndim", 0) == 2 and k in usual
                and x.shape[1] != usual[k]]
-        bad += [f"{k} has 0 channels (the rest of the dataset has {usual[k]})" for k in empty[e.index] if k in usual]
+        bad += [f"{k} has 0 channels (the rest of the dataset has {usual[k]})" for k in empty[e.index] if usual[k]]
         lens = {len(x) for x in (e.state, e.action) if x is not None}
         if len(lens) > 1:
             bad.append(f"action has {len(e.action)} rows but observation.state has {len(e.state)}")

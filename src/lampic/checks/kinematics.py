@@ -4,6 +4,7 @@ leader-follower calibration drift)."""
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import re
 
 import numpy as np
@@ -482,7 +483,7 @@ def _one_sided_quaternions(eps: list, sn: list[str], an: list[str]) -> list:
 def _turns(eps: list) -> dict[int, tuple[int, ...]]:
     """column -> the six columns of the rotation it belongs to: two directions of length 1 at a right angle, which is how
     many arms write the pose of the hand. Found by the values, and only where the command usually is where the hand is."""
-    out: dict[int, tuple[int, ...]] = {}
+    fits: list[tuple[float, list[int]]] = []
     some = eps[:: max(1, len(eps) // 20)]
     S, A = (np.concatenate([x[:: max(1, len(x) // 200)] for x in xs]) for xs in ([e.state for e in some], [e.action for e in some]))
     ok = np.isfinite(S).all(axis=1) & np.isfinite(A).all(axis=1)
@@ -490,10 +491,13 @@ def _turns(eps: list) -> dict[int, tuple[int, ...]]:
     for k in range(S.shape[1] - 5 if len(S) else 0):
         for u, v in (((k, k + 1, k + 2), (k + 3, k + 4, k + 5)), ((k, k + 2, k + 4), (k + 1, k + 3, k + 5))):
             U, V, six = S[:, list(u)], S[:, list(v)], [*u, *v]
-            if (max(np.abs((U * U).sum(axis=1) - 1).max(), np.abs((V * V).sum(axis=1) - 1).max(), np.abs((U * V).sum(axis=1)).max()) < 0.02
-                    and np.median(np.linalg.norm(A[:, six] - S[:, six], axis=1)) < 0.1):
-                for j in six:
-                    out.setdefault(j, tuple(six))
+            off = float(max(np.abs((U * U).sum(axis=1) - 1).max(), np.abs((V * V).sum(axis=1) - 1).max(), np.abs((U * V).sum(axis=1)).max()))
+            if off < 0.02 and np.median(np.linalg.norm(A[:, six] - S[:, six], axis=1)) < 0.1:
+                fits.append((off, six))
+    out: dict[int, tuple[int, ...]] = {}
+    for _, six in sorted(fits):         # beside a level hand, a height near 0 and five of the six numbers fit nearly as well
+        if not out.keys() & set(six):
+            out.update(dict.fromkeys(six, tuple(six)))
     return out
 
 
@@ -504,14 +508,17 @@ def _only_behind(e, j: int, six: tuple[int, ...], a0: int, a1: int, delay: int) 
     if np.nanmax(np.abs((A[:, :3] * A[:, 3:]).sum(axis=1)), initial=0) > 0.02:
         return False        # one wrong sign in it, and the command is no rotation any more
     c = six.index(j)
-    row = range(3) if c < 3 else range(3, 6)
+    # only where this number is away from where it mostly is: a hand that is level nearly all the time shows its sign when it tilts
+    out = np.maximum(*(np.abs(x[:, c] - np.nanmedian(x[:, c])) for x in (A, S)))
+    far = out >= 0.5 * np.nanmax(out)
+    A, S = A[far], S[far]
+    # an angle with the wrong sign, or a mirrored frame, turns several of the six at once, and the command is a rotation still
+    wrong = (np.array(m) for m in itertools.product((1, -1), repeat=6) if m[c] < 0)
 
-    def apart(flip) -> float:
-        m = np.ones(6)
-        m[list(flip)] = -1
-        return float(np.nanmedian(np.linalg.norm(A * m - S, axis=1)))
+    def apart(signs) -> float:
+        return float(np.nanmedian(np.linalg.norm(A * signs - S, axis=1)))
 
-    return min(map(apart, ([c], [c, (c + 3) % 6], row, range(6)))) > apart([]) / 3
+    return min(map(apart, wrong)) > apart(1) / 4
 
 
 def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
