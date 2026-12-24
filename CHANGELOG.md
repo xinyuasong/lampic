@@ -25,6 +25,7 @@ Good episodes that are no longer held back:
   and its wrist camera is the one that sees everything move, the names are right. `lampic watch` uses the same rule.
 - Grippers whose direction was read the wrong way round, see above.
 - A hand that turns slower than its command has no "inverted sign". Its rotation (six numbers) is now compared as one.
+  A rotation number whose sign is wrong for only a few seconds can be missed now. For the whole episode it is found.
 - Open fingers that read exactly 0 are not a dropped sensor when their command is at 0 in the same moment. This now also
   works when the command has another name (`finger.q_des` for `finger.q`) and another place in the list. Three
   other episodes must show the finger at rest there. A joint that jumps to 0 together with its command lost its
