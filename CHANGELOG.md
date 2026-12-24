@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.7.8
+
+- Recordings of a person in LeRobot and the other row formats (head cameras, gloves, hand-held grippers) get three new
+  checks: hands that are lost for long (`integrity.hands_lost`, `integrity.hands_unmarked`), gloves, trackers and motion
+  sensors that freeze (`integrity.hands_held`, `integrity.pose_held`, `integrity.sensor_stuck`), and a picture that slips against the head's
+  gyroscope or pose (`lag.slip`, `lag.timestamps`).
+- A column that marks lost hands is now also understood when it is named `hand_mask`, when each hand is only two numbers,
+  and in a recording of a person when it doesn't name the hand (`observation.state_valid`).
+- New: `lampic safe-copy AUDIT_FOLDER` writes the verdicts of an audit without pictures, paths or names, for someone who may
+  not see your data.
+- A glove's gesture guess of 0 is no longer called a dropped sensor, and hand-held grippers whose motion sits in
+  `observation.pose.*` are no longer called a robot that never moved, or told to cut the part where they move.
+- Online WebDatasets could not be read with `huggingface_hub` older than 1.0. They can now.
+- `audit` on a computer with little free memory: good videos were called broken when several were read at once. They are
+  now tried again with fewer at a time. A video that still can't be read for lack of memory is "not checked", a warning.
+- Datasets with cameras and no joints: a picture that stands still for 2 seconds, or for 1 second while another camera
+  goes on, is a warning, and the audit says what it can't tell without joints.
+- Fewer good episodes are held back or warned about:
+  - An arm that creeps slowly at the start or end is no longer called still. Only the part in which nothing moves is reported.
+  - A parked arm in a simulator, whose command rests too, is a note and no longer "stopped updating".
+  - A robot that waits for a long time and then does its task in a second or two has shown something. It gets a warning.
+  - An open finger that reads exactly 0 is no dead sensor, and a finger that isn't used is not on another scale.
+  - A stick or trigger that is let go is no jump.
+  - Gripper errors need proof. The noise of a gripper that isn't used says nothing about it. A gripper that rests where
+    other episodes go too is on their scale. A command that hardly moves says nothing about which way it closes. An
+    open/closed command is measured against the travel that the whole dataset shows, so jaws that hold something in every
+    grasp are not called flipped, and more real flips are found.
+- A correct gripper could be called reversed, with a formula for `--target` that turns it round, when every grasp stopped
+  at the same wide object. Jaws that haven't started to move yet, or that rest where the command wants them, no longer
+  count as a grasp. When the command takes every position on another range than the reading, Lampic now says that the
+  direction is not known.
+- Rotations named `w`, `wx`, `wy`, `wz` are recognised, and a change of their sign is reported as that.
+- A jump is now called what it is: a command that jumps, a recording that skips, an angle that wraps, or one reading that jumps alone.
+- NaN that every episode has is said once, and only the robot's state and command hold the episodes for it.
+- New: a hand whose finger readings stopped updating while its commands move (`integrity.hand_not_updating`). Fingers count
+  as grippers, and a gripper may stand still, so a set in which every finger reading was dead passed before.
+- A finger reading that changes only once or twice in an episode is no longer called swapped with another one.
+- A joint that doesn't follow one short push right before the recording ends is still held. The message now says how to
+  tell a blocked joint from a dead sensor on the video.
+- `setup-check` said OK for setups that are wrong. If you changed your training or eval code by hand and relied on an
+  OK, please run it again. The published OpenVLA, OpenPI and GR00T code gets the same verdicts as before.
+  - OpenVLA, training: a transform that returns a new dictionary, a changed `binarize_gripper_actions`, or a dataset key that
+    is given another transform further down the file.
+  - OpenVLA, eval: a gripper change around the call of the model, in a function of the script's own, through a view, an
+    `out=` or a loop, or behind an `if` that depends on a setting.
+  - OpenPI: changes in `AlohaInputs` itself, a second gripper, settings that are not plain values, transforms that
+    are not undone on the way out, norm stats with another spread or for fewer joints.
+  - GR00T: a gripper change in or above the line that builds the action, and a `modality.json` that names a column past the end.
+  - LeRobot: a policy built for another number of joints, cameras that look too much alike to tell, and a checkpoint that
+    doesn't say what it was trained on. The new `--train-dataset ID` says it.
+- `diff-runs` called two different runs the same, or the same code different:
+  - The arm part of an OpenVLA transform and eval script is now compared, not only the gripper.
+  - Two folders with the same name, two revisions of a dataset, a state that comes from another column, and stats that
+    only one run has (or that are infinite) are differences.
+  - The same code a few lines further down is no longer a difference.
+- `watch`: with `--fail-on warn`, a crash in one of Lampic's own checks could throw a good take away. Such a take is kept now.
+  Joint names with brackets, such as `arm[left]`, are shown whole and can't stop the watch.
+- Zarr: actions and states with more than 64 columns are read, `agent_pos` and `proprio` count as the robot's state, and
+  arrays or rows that are not checked are named. A set whose only signal is a gripper is no longer held for reading 0.
+- HDF5: when readings have different lengths, that is now an error, and the rest is still checked. Before, the whole state was
+  left out without a word.
+- A name for `--out` that Windows can't use is refused before the work starts, not after it.
+- A camera that runs at another rate than the rows (30 pictures a second beside 50 rows) lost no frames. When `info.json`
+  gives that rate and the video keeps it, the pictures are counted by the clock, and one warning (`video.frame_rate`) says
+  that LeRobot's loader needs a larger `tolerance_s` for such a dataset. Pictures that are really missing are still an error.
+
 ## 0.7.7
 
 A second security release, from our own tests of 0.7.6. Please update if you check data or policies that somebody else

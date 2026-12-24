@@ -132,9 +132,22 @@ def same_or_nested(a: str, b: str) -> bool:
     return inside(ra, rb) or inside(rb, ra) or _id(a) in _ids_up(b) or _id(b) in _ids_up(a)
 
 
+def windows_refuses(folder: str) -> str | None:
+    """The part of FOLDER that Windows can't use as a name, or changes without saying so. None: it is fine."""
+    for part in ntpath.splitdrive(folder)[1].replace("/", "\\").split("\\"):
+        if part in ("", ".", ".."):
+            continue
+        if (part[-1] in " ." or any(c in '<>:"|?*' or ord(c) < 32 for c in part)
+                or re.fullmatch(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", part, re.I)):
+            return part
+    return None
+
+
 def check_writable(folder: str) -> None:
     """Raise OSError when FOLDER can't be made or written in. Asked before the work, not after hours of it. Nothing
     is left behind."""
+    if os.name == "nt" and (part := windows_refuses(folder)):
+        raise NotADirectoryError(f"cannot write to {folder!r}: Windows can't have a folder named {part!r}")
     p = os.path.abspath(folder)
     while not os.path.lexists(p) and os.path.dirname(p) != p:
         p = os.path.dirname(p)                # the nearest folder that exists is where the rest gets made

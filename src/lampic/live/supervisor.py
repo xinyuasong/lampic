@@ -19,7 +19,7 @@ from ..checks import video as video_checks
 from ..config import Thresholds
 from ..context import Context, build_context
 from ..engine import Checks, _drop_misshapen, _expected_pictures, _video_job, joint_checks
-from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoFeatures
+from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoFeatures, declared_camera_fps
 
 KEEP = "keep"
 RERECORD = "re-record"
@@ -289,7 +289,7 @@ class LiveSupervisor:
 
         has_error = any(f.severity == ERROR for f in ep_f)
         has_warn = any(f.severity == WARN for f in ep_f)
-        if has_error or (self.fail_on == WARN and has_warn):
+        if has_error or (self.fail_on == WARN and any(f.severity == WARN and not f.code.endswith(".check_failed") for f in ep_f)):
             verdict = "fail"
         elif has_warn:
             verdict = "warn"
@@ -320,8 +320,8 @@ class LiveSupervisor:
         of the takes before it."""
         vfs: list[VideoFeatures] = []
         for ref in ep.videos:
-            got = checks.value("video", _video_job, (ep.index, ref, ep.fps, _expected_pictures(self._fmt, ep), self.th),
-                               otherwise=None)
+            got = checks.value("video", _video_job, (ep.index, ref, ep.fps, _expected_pictures(self._fmt, ep),
+                                                     declared_camera_fps(self._features, ref.key), self.th), otherwise=None)
             if got is not None:
                 vfs.append(got[1])
         self._videos[ep.index] = vfs

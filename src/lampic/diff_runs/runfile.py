@@ -39,6 +39,11 @@ class RunFile:
     def path_of(self, key: str) -> str | None:
         return self.here(self.stated[key]) if self.stated.get(key) else None
 
+    def identity(self, key: str) -> str | None:
+        """What tells two of them apart: the real folder, or the name on the Hub."""
+        at = self.path_of(key)
+        return os.path.realpath(at) if at and os.path.exists(at) else at
+
 
 def read_run_file(path: str) -> RunFile:
     if not os.path.isfile(path):

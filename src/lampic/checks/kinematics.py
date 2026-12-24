@@ -3,6 +3,7 @@ leader-follower calibration drift)."""
 
 from __future__ import annotations
 
+import dataclasses
 import re
 
 import numpy as np
@@ -10,16 +11,21 @@ import numpy as np
 from ..context import Context, is_gripper, is_rate
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
 from ._util import (
+    _ROLE,
     DELTA_NAME,
+    GUESS,
     _corr,
     _runs,
+    _strip,
     action_is_delta,
     discrete_channel,
     explained_rows,
     gripper_like_channels,
     marked_missing,
+    named_person,
     orientation_channels,
     paired_spaces,
+    quaternion_groups,
 )
 
 
@@ -162,7 +168,7 @@ def check_pose_targets(ds: Dataset, ctx: Context) -> list[Finding]:
                 out.append(Finding("spikes", "spikes.pose_zero", WARN, msg, episode=ei, frames=(int(a), int(b)),
                                    joint=label, value=float(k)))
         names = next((e.names.get(feat) for e in ds.episodes if e.names.get(feat)), None) or []
-        for g, cols in _groups(names, _QUAT, "xyzw").items():
+        for g, cols in {**quaternion_groups(names), **_groups(names, _QUAT, "xyzw")}.items():
             for e in ds.episodes:
                 X = e.signals.get(feat)
                 if X is None or X.shape[1] <= max(cols) or len(X) < 2:
@@ -203,9 +209,102 @@ def _stick_commands(ds: Dataset, min_frames: int = 200) -> dict[int, tuple[float
     return out
 
 
+_ROTVEC = re.compile(r"^(.*?)[._]?r([xyz])$", re.I)
+
+
+def _turned_over(a: np.ndarray, b: np.ndarray) -> bool:
+    """Rotation vectors A and B lie a full turn apart and are the same rotation, to within 9 degrees."""
+    def quat(v):
+        turn = np.linalg.norm(v)
+        return np.r_[np.cos(turn / 2), v / max(turn, 1e-12) * np.sin(turn / 2)]
+    return bool(np.linalg.norm(b - a) > np.pi and abs(quat(a) @ quat(b)) > np.cos(0.075))
+
+
+def _jump_reason(ep, ctx: Context, feat: str, j: int, i: int, wrap: bool) -> str:
+    """What a jump of channel J of FEAT between frame I and I + 1, that does not come back, most likely is."""
+    if wrap:
+        return "an angle wrapping around a full turn (unwrap it, e.g. np.unwrap, if a policy predicts it)"
+    x = ep.signals[feat]
+    for cols in _groups(ep.names[feat], _ROTVEC, "xyz").values():
+        if j in cols and max(cols) < x.shape[1] and _turned_over(x[i, cols], x[i + 1, cols]):
+            return ("the same rotation written the other way round (a rotation vector that changes by a full turn), so nothing "
+                    "moved. A policy that predicts these three numbers still sees a jump")
+    ref = "observation.state" if ep.state is not None else feat
+    s, sc = ep.signals[ref], ctx.scales.get(ref, [])
+    w = min(s.shape[1], len(sc), len(ep.names[ref]))
+    cols = [c for c in range(w) if sc[c].range > 1e-9 and not is_rate(str(ep.names[ref][c]))]
+    # does the robot itself jump here, one frame of delay either way?
+    near = np.abs(np.diff(s[max(i - 1, 0): i + 3, :w], axis=0))[:, cols]
+    limit = np.array([max(6 * sc[c].dabs_p99, 0.05 * sc[c].range) for c in cols])
+    if len(cols) >= 3 and (near > limit).any(axis=0).mean() >= 0.5:
+        return ("most joints jump here at once, so the recording skips: it was cut, rows are missing, or the readings had "
+                "stood still before")
+    other = "observation.state" if feat == "action" else "action"
+    own = _ROLE.sub("", _strip(str(ep.names[feat][j])))
+    y, sy = ep.signals.get(other), ctx.scales.get(other, [])
+    for c, n in enumerate(ep.names.get(other) or []):
+        if y is None or c >= min(y.shape[1], len(sy)) or _ROLE.sub("", _strip(str(n))) != own or sy[c].range <= 1e-9:
+            continue
+        if np.abs(np.diff(y[max(i - 1, 0): i + 3, c])).max(initial=0) > max(6 * sy[c].dabs_p99, 0.05 * sy[c].range):
+            return ("the command and the reading of this joint jump together, faster than it ever moves: lost rows, or a zero "
+                    "point that was set again")
+    if abs(x[i + 1, j] - x[i, j]) >= 0.95 * ctx.scales[feat][j].range:
+        return ("from one end of its range to the other: an angle or a counter that wraps around, a switch, or lost rows")
+    if feat == "action" and ep.state is None:
+        return "the command jumps: a new target far away, a switch between two controllers, or lost commands"
+    if feat == "action":
+        return ("the command jumps, not the robot: a new target far away, a switch between two controllers, or lost commands. "
+                "The robot can't follow it in one frame")
+    return ("this reading jumps on its own, faster than it ever moves: a sensor or tracker that lost its place, or a setting "
+            "that switches")
+
+
+def _no_joint(ds: Dataset) -> set[int]:
+    """Command channels, by name, of which no joint reading tells where they ended up: a walking speed, a trigger. Without
+    names nobody can say, so then there are none."""
+    ep = next((e for e in ds.episodes if e.action is not None and e.names.get("action")), None)
+    if ep is None or ep.state is None:
+        return set()
+    plain = lambda n: _ROLE.sub("", _strip(str(n)))  # noqa: E731
+    read = {plain(n) for n in ep.names.get("observation.state") or []}
+    if any(n.startswith("[") for n in read):
+        return set()
+    told = [plain(n) for n in ep.names["action"]]
+    if sum(n in read for n in told) < 3:       # the two sides use other names, so a missing one means nothing
+        return set()
+    return {j for j, n in enumerate(told) if not n.startswith("[") and n not in read}
+
+
+def _lost_for_a_while(x: np.ndarray, i: int, fps: float) -> bool:
+    """The step from row I to I + 1 is the start or the end of a stretch of zeros, up to a second long, between two
+    values that are about the same."""
+    at = i + 1 if x[i + 1] == 0 else i
+    a = b = at
+    while a > 0 and x[a - 1] == 0:
+        a -= 1
+    while b < len(x) - 1 and x[b + 1] == 0:
+        b += 1
+    if a == 0 or b == len(x) - 1 or b - a + 1 > fps:
+        return False
+    return abs(x[b + 1] - x[a - 1]) <= 0.25 * abs(x[a - 1])
+
+
+def _only_gripper(ds: Dataset, feat: str, inferred: set[int]) -> bool:
+    """Does nothing but a gripper, or a switch with a few positions, move in FEAT? All zeros is then one of its positions."""
+    mats = [(e.signals[feat], e.names.get(feat) or []) for e in ds.episodes if len(e.signals.get(feat, ()))]
+    if not mats or len({x.shape[1] for x, _ in mats}) > 1:
+        return False
+    X, nm = np.concatenate([x for x, _ in mats]), mats[0][1]
+    # a lost message leaves a few zeros in a joint that holds still, a switch is often at 0
+    return all(j in inferred or (j < len(nm) and is_gripper(str(nm[j]))) or (np.mean(x == 0) >= 0.05 and len(np.unique(x)) <= 3)
+               for j, x in enumerate(X.T) if (x != x[0]).any())
+
+
 def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
+    guess = named_person(ds)
     sticks = _stick_commands(ds)
+    free = _no_joint(ds) & set(sticks)
     # frames where a pose target sits at exactly (0, 0, 0): check_pose_targets explains them, so the
     # jump onto or off that placeholder is not also called a teleport
     zero_runs = {feat: _pose_zero_runs(ds, feat) for feat in ("action", "observation.state")}
@@ -216,6 +315,7 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                            f"command, not dropped messages. Some recipes drop these frames before training "
                            f"(OpenVLA's no_noops) so the policy doesn't learn to stand still", value=noop_share))
     inferred_grip = {f: gripper_like_channels(ds, f) for f in ("observation.state", "action")}
+    only_grip = {f: _only_gripper(ds, f, inferred_grip[f]) for f in ("observation.state", "action")}
     moving_p99 = _moving_step_p99(ds, ctx)
     marked = {f: marked_missing(ds, f)[0] for f in ("observation.state", "action")}
     for ep in ds.episodes:
@@ -231,6 +331,8 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
             if feat == "action" and (noop or action_is_delta(ds)):
                 allzero[:] = False
             if feat == "action" and nm and sum(bool(DELTA_NAME.search(n)) for n in nm) >= len(nm) / 2:
+                allzero[:] = False
+            if only_grip[feat]:         # 0 is open or closed
                 allzero[:] = False
             gone = marked[feat].get(ep.index)
             allzero &= ~explained_rows(X, gone)
@@ -248,7 +350,7 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
             for j in range(min(X.shape[1], len(sc))):
                 x = X[:, j]
                 s = sc[j]
-                if s.range <= 1e-9 or j in orient or discrete_channel(x):
+                if s.range <= 1e-9 or j in orient or discrete_channel(x) or (j < len(nm) and guess and GUESS.search(str(nm[j]))):
                     continue
                 # a normal step is judged while the robot moves: a robot that waits between moves
                 # (a policy thinking, an operator pausing) would otherwise make every move look like a spike
@@ -316,6 +418,10 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                     skip.update((a - 1, b))   # the jump onto the placeholder (frame a-1 -> a) and off it (b -> b+1)
                 steps = [] if (grip or rate_like) else [i for i in big if i not in reported and i not in skip
                                                          and abs(d[i]) > max(10 * p99, 0.3 * s.range)]
+                if feat == "action" and j in free:
+                    # a stick or a trigger that is let go falls to exactly 0 at once, and is pushed as fast. A command
+                    # that is back where it was within a second was lost
+                    steps = [i for i in steps if x[i] != 0 and x[i + 1] != 0 or _lost_for_a_while(x, i, ep.fps)]
                 if steps:
                     i = steps[0]
                     wrap = abs(abs(d[i]) - 2 * np.pi) < 0.3 or abs(abs(d[i]) - 360) < 15
@@ -331,11 +437,36 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                                 and float(q95) > 0.05 * s.range
                             )
                     if not vel_like:
-                        why = ("an angle wrapping around a full turn (unwrap it, e.g. np.unwrap, if a policy predicts it)"
-                               if wrap else "wrap-around or teleport")
+                        why = _jump_reason(ep, ctx, feat, j, i, wrap)
                         out.append(Finding("spikes", "spikes.step", WARN,
                                            f"{feat} '{nm[j]}' jumps {d[i]:+.3g} in one frame ({len(steps)}x in episode; {abs(d[i]) / s.range * 100:.0f}% of its range) without returning: {why}",
                                            episode=ep.index, frames=(int(i), int(i + 1)), joint=nm[j], value=float(d[i])))
+    return out
+
+
+def _same_side(q: np.ndarray) -> np.ndarray:
+    """Quaternions (T, 4) with the sign that keeps each next to the row before: q and -q are one rotation. Of the two
+    signs it takes the one that most rows already have, so one odd row at the start doesn't turn the rest over."""
+    turn = np.where(np.sum(q[1:] * q[:-1], axis=1) < 0, -1.0, 1.0)
+    way = np.concatenate([[1.0], np.cumprod(turn)])
+    return q * (way if way.sum() >= 0 else -way)[:, None]
+
+
+def _one_sided_quaternions(eps: list, sn: list[str], an: list[str]) -> list:
+    """The episodes with the sign changes in each named quaternion taken out, in the reading and in the command. A
+    quaternion that changes its sign (check_pose_targets says so) is no command that runs backwards. The two are not
+    compared here, because a rotation and its inverse can look alike when only the signs are."""
+    groups = [(k, c) for k, names in ((0, sn), (1, an)) for c in {**quaternion_groups(names), **_groups(names, _QUAT, "xyzw")}.values()]
+    if not groups:
+        return eps
+    out = []
+    for e in eps:
+        S, A = np.array(e.state, dtype=np.float64), np.array(e.action, dtype=np.float64)
+        for k, c in groups:
+            X = (S, A)[k]
+            if max(c) < X.shape[1] and np.isfinite(X[:, c]).all():
+                X[:, c] = _same_side(X[:, c])
+        out.append(dataclasses.replace(e, signals={**e.signals, "observation.state": S, "action": A}))
     return out
 
 
@@ -349,6 +480,7 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
     sn = eps[0].names["observation.state"]
     if not paired_spaces(sn, eps[0].names["action"]):
         return out
+    eps = _one_sided_quaternions(eps, sn, eps[0].names["action"])
     steps = action_is_delta(ds)     # a speed or a step is not a place, so "command minus reading" means nothing
     sc = ctx.scales.get("observation.state", [])
     corr = np.full((len(eps), D), np.nan)

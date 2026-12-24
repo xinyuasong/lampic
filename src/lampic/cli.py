@@ -15,6 +15,8 @@
 
     lampic report AUDIT_OUT_DIR --out report.html [--gpu-cost-per-hour RATE] [--run-hours HOURS]
 
+    lampic safe-copy AUDIT_OUT_DIR [--out safe-to-send.json]
+
 Exit codes: 0 = gate passed / export succeeded, 1 = gate failed (quarantined episodes or
 dataset errors), 2 = could not read or write the input.
 """
@@ -510,6 +512,7 @@ def _lerobot_setup(args):
         raise ValueError("pass either --eval-prompt or --eval-dataset, not both")
     return check_lerobot(args.source, args.policy, rename_map=parse_rename_map(args.rename_map),
                          eval_prompt=args.eval_prompt, eval_dataset=args.eval_dataset, revision=args.revision,
+                         train_dataset=args.train_dataset,
                          n_episodes=args.max_episodes or 6, skip_video=bool(args.no_video) or not _have_video())
 
 
@@ -855,7 +858,7 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
 
 
 def _run_export_cmd(args, log) -> int:
-    from ._paths import same_or_nested
+    from ._paths import check_writable, same_or_nested
     from .engine import _camera_names, run_audit
     from .export import check_out_dir, export_lerobot_v3
     from .report import quarantine
@@ -878,6 +881,7 @@ def _run_export_cmd(args, log) -> int:
               'pip install "lampic[video]" (or pass --no-video to export the joints only)', file=sys.stderr)
         return 2
     try:
+        check_writable(args.out)
         if check_out_dir(args.out, ds, args.source, args.overwrite) and args.quarantine \
                 and same_or_nested(args.quarantine, args.out):
             raise ValueError(f"--overwrite would delete {args.quarantine}, which this export reads. Move it out of "
@@ -1031,10 +1035,12 @@ def _quiet_hf() -> None:
 
 
 def _run_diff_runs_cmd(args, log) -> int:
+    from ._paths import check_writable
     from .diff_runs import diff_runs
 
     _quiet_hf()
     try:
+        check_writable(args.out)
         doc, rc = diff_runs(args.good, args.bad, args.out)
     except Exception as e:
         if os.environ.get("LAMPIC_DEBUG"):
@@ -1081,6 +1087,32 @@ def _run_report_cmd(args, log) -> int:
         else:
             print(f"REPORT  {meta['source']}: {meta['kept']} accept, {meta['held']} hold back")
         print(f"  wrote {os.path.normpath(args.out)}")
+    return 0
+
+
+def _run_safe_copy_cmd(args, log) -> int:
+    from .report import safe_copy
+
+    try:
+        keys = safe_copy.write(args.audit_out_dir, args.out)
+    except Exception as e:
+        if os.environ.get("LAMPIC_DEBUG"):
+            traceback.print_exc()
+        _err(f"lampic safe-copy: {e}")
+        return 2
+    if not args.quiet:
+        print(f"SAFE COPY  wrote {os.path.normpath(args.out)}")
+        print("  In it: the verdict per episode, the kind of fault, frame numbers, measured numbers, totals and the "
+              "time of the run.")
+        print("  Not in it: pictures, plots, recordings, paths, file names, and what your dataset, robot, joints and "
+              "cameras are called.")
+        print("  Nothing was sent. It is plain text, so read it before you send it.")
+        for name, key in keys.items():
+            if key:
+                print(f"\n  What the numbers stand for{'' if len(keys) == 1 else f' in {name}'} (in no file. The same "
+                      f"command shows it again):")
+                for number, real in key.items():
+                    print(f"    {number} = {real if real.isprintable() else repr(real)}")
     return 0
 
 
@@ -1202,6 +1234,8 @@ def _main(argv: list[str] | None = None) -> int:
                     help="LeRobot observation rename map as JSON string or path to JSON file")
     sc.add_argument("--eval-prompt", metavar="TEXT",
                     help="LeRobot eval task prompt to check against training tasks")
+    sc.add_argument("--train-dataset", metavar="ID",
+                    help="LeRobot: what the policy was trained on, when its checkpoint doesn't say")
     sc.add_argument("--eval-dataset", metavar="ID",
                     help="LeRobot eval dataset (HF id or local folder) whose tasks to check against training tasks")
     sc.add_argument("--repo", help="your checkout of the training code (default: the one you are in)")
@@ -1241,6 +1275,12 @@ def _main(argv: list[str] | None = None) -> int:
                     help="training run duration in hours (used with --gpu-cost-per-hour to estimate rerun cost)")
     rp.add_argument("--quiet", action="store_true")
 
+    sf = sub.add_parser("safe-copy", help="write the verdicts of an audit without pictures, paths or names, to send to "
+                                          "someone who may not see the data")
+    sf.add_argument("audit_out_dir", help="folder produced by `lampic audit` (single dataset or batch)")
+    sf.add_argument("--out", default="safe-to-send.json", help="output file (default: safe-to-send.json)")
+    sf.add_argument("--quiet", action="store_true")
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if not raw_argv:
         print(START_HERE)
@@ -1275,6 +1315,8 @@ def _main(argv: list[str] | None = None) -> int:
         return _run_diff_runs_cmd(args, log)
     if args.cmd == "report":
         return _run_report_cmd(args, log)
+    if args.cmd == "safe-copy":
+        return _run_safe_copy_cmd(args, log)
     if args.cmd == "setup-check":
         for k in ("state_topic", "action_topic", "fps"):
             setattr(args, k, None)

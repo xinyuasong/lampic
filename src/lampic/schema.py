@@ -128,7 +128,7 @@ class VideoFeatures:
     luma_std: np.ndarray
     diff: np.ndarray                # mean abs difference to the previous frame (0 for first)
     flow: np.ndarray                # mean optical-flow magnitude to the previous frame (px)
-    expected: int | None            # frames we expected for this episode (data rows)
+    expected: int | None            # frames we expected for this episode (data rows, or by the clock when own_fps is set)
     errors: list[str] = field(default_factory=list)
     thumbs: dict[int, bytes] = field(default_factory=dict)   # frame -> jpeg, candidates only
     strip: list[tuple[int, bytes]] = field(default_factory=list)  # evenly spaced jpegs
@@ -139,3 +139,19 @@ class VideoFeatures:
     torn: list[tuple[int, int]] = field(default_factory=list)  # (first frame, length) of torn bursts, see video_decode
     changing: float | None = None         # share of pixels whose brightness changes over the episode
                                           # (fixed camera: the arm's region; camera on the arm: ~all)
+    own_fps: float | None = None          # the camera's rate, when it isn't one picture per data row
+
+
+def declared_camera_fps(features: dict[str, Any], camera: str) -> float | None:
+    """The frame rate a LeRobot dataset gives for CAMERA in info.json, None when it gives none."""
+    said = camera_info(features, camera).get("video.fps")
+    ok = isinstance(said, (int, float)) and not isinstance(said, bool) and 0 < said < 1e4
+    return float(said) if ok else None
+
+
+def camera_info(features: dict[str, Any], camera: str) -> dict[str, Any]:
+    """What a LeRobot dataset says about the videos of CAMERA. The key has two spellings."""
+    info = (features or {}).get(camera)
+    if not isinstance(info, dict):
+        return {}
+    return {k: v for part in ("info", "video_info") if isinstance(info.get(part), dict) for k, v in info[part].items()}

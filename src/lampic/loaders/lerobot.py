@@ -18,7 +18,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from .._paths import fill, stays_below
-from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoRef, tasks_per_row
+from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoRef, declared_camera_fps, tasks_per_row
 
 NON_SIGNAL = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
 
@@ -735,7 +735,7 @@ def _load_v3(root, info, fps, features, video_keys, episodes, max_episodes, ds_f
             f"{len(unchecked)} episodes not checked (episodes {_ranges(unchecked)}): because of the stale file "
             f"index their rows are in data files that were not downloaded. Audit the full dataset to include them",
             value=float(len(unchecked))))
-    _check_video_segments(out, fps, ds_findings)
+    _check_video_segments(out, fps, ds_findings, features)
     return out
 
 
@@ -752,18 +752,18 @@ def _episode_file_map(root: str) -> dict[int, str]:
     return where
 
 
-def _check_video_segments(eps: list[Episode], fps: float, ds_findings: list[Finding]) -> None:
+def _check_video_segments(eps: list[Episode], fps: float, ds_findings: list[Finding], features: dict[str, Any]) -> None:
     """v3 packs many episodes into one mp4 and finds each by from/to timestamps. A segment whose
     length disagrees with the episode's rows, or that overlaps another episode's segment, makes
     LeRobot decode the wrong frames without any error (an edit that shifts both timestamps by a
     whole number of frames passes its timestamp tolerance check)."""
-    tol = 1.5 / fps
     by_file: dict[tuple[str, str], list[tuple[float, float, int]]] = {}
     for ep in eps:
         n = len(ep.t)
         for v in ep.videos:
             if v.kind != "mp4" or v.to_ts is None:
                 continue
+            tol = 1.5 / min(fps, declared_camera_fps(features, v.key) or fps)
             span = v.to_ts - v.from_ts
             if v.from_ts < -tol or abs(span - n / fps) > tol:
                 short = n / fps - span

@@ -32,7 +32,7 @@ import pyarrow.parquet as pq
 
 from . import __version__
 from ._paths import inside, same_or_nested, stays_below
-from .schema import Dataset, Episode, VideoRef
+from .schema import Dataset, Episode, VideoRef, camera_info
 
 _SAFE_CAM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _CAM_PREFIX = "observation.images."
@@ -212,9 +212,7 @@ _ENCODERS = {"h264": ("libx264", {"crf": "23", "g": "2"}), "av1": ("libsvtav1", 
 def _keeps_av1(ds: Dataset, video_key: str) -> bool:
     """Is this camera's video AV1 in the LeRobot dataset DS? Then the export stays AV1, because LeRobot merges only
     datasets whose videos have the same codec. All others become H.264, which every player reads."""
-    info = (ds.features or {}).get(video_key)
-    said = {**(info.get("info") or {}), **(info.get("video_info") or {})} if isinstance(info, dict) else {}
-    if ds.fmt != "lerobot" or str(said.get("video.codec")).lower() != "av1":
+    if ds.fmt != "lerobot" or str(camera_info(ds.features, video_key).get("video.codec")).lower() != "av1":
         return False
     import av
 

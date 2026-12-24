@@ -330,27 +330,27 @@ rows:
     cwd: openvla
     stdin: none
     command: ["setup-check", "openvla/modified_libero_rlds/libero_object_no_noops"]
-    expected_exit: 2
-    expected_verdict_prefix: "CANNOT TELL"
-    expected_contains: ["12 vs 7"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+    expected_contains: ["closes at 1 and opens at -1"]
 
   - id: 4b-rlds-obj-nontty-oft
     group: 4b
     cwd: openvla-oft
     stdin: none
     command: ["setup-check", "openvla/modified_libero_rlds/libero_object_no_noops"]
-    expected_exit: 2
-    expected_verdict_prefix: "CANNOT TELL"
-    expected_contains: ["12 vs 7"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+    expected_contains: ["closes at 1 and opens at -1"]
 
   - id: 4b-rlds-obj-nontty-mini
     group: 4b
     cwd: openvla-mini
     stdin: none
     command: ["setup-check", "openvla/modified_libero_rlds/libero_object_no_noops"]
-    expected_exit: 2
-    expected_verdict_prefix: "CANNOT TELL"
-    expected_contains: ["12 vs 7"]
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
+    expected_contains: ["closes at 1 and opens at -1"]
 
   - id: 4b-rlds-obj-tty-yes
     group: 4b
@@ -365,8 +365,8 @@ rows:
     cwd: openvla
     stdin: "tty:n"
     command: ["setup-check", "openvla/modified_libero_rlds/libero_object_no_noops"]
-    expected_exit: 1
-    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_exit: 0
+    expected_verdict_prefix: "OK"
 
   - id: 4b-empty-folder
     group: 4b
@@ -573,7 +573,7 @@ rows:
     stdin: none
     command: ["diff-runs", "{runs}/wpD2_robocasa.json", "{runs}/wpD2_robotwin.json"]
     expected_exit: 1
-    expected_contains: ["Training dataset", "Dataset episodes / revision / image transforms", "Eval episodes", "Env type / task"]
+    expected_contains: ["Training dataset", "Eval episodes", "Env type / task"]
     expected_not_contains: ["  - dataset.root"]
 
   - id: wpD2-local-bad-4diffs
@@ -605,8 +605,8 @@ rows:
     cwd: "."
     stdin: none
     command: ["diff-runs", "{runs}/wpD2_case3_no_harness.json", "{runs}/wpD2_case5_no_tc.json"]
-    expected_exit: 0
-    expected_contains: ["0 settings differ", "not compared:"]
+    expected_exit: 2
+    expected_contains: ["could not compare the two runs", "not compared:"]
 
   # WP-A: acceptance-report gaps
   - id: wpA-extend-robotics-gripper-like
@@ -663,7 +663,7 @@ rows:
     stdin: none
     command: ["setup-check", "lerobot/LIBERO_10-Cosmos3", "--config", "pi0_libero"]
     expected_exit: 1
-    expected_verdict_prefix: "GRIPPER FLIPPED"
+    expected_verdict_prefix: "GRIPPER LOST at deploy"
 
   - id: wp2-openpi-ipec-flip
     group: wp2
