@@ -154,18 +154,16 @@ stop on the object while the command keeps squeezing.
 
 #### What an OK does not cover
 
-An OK is about the lines it prints under `train` and `deploy`. Please compare them with your code. If you changed
-the code in one of these places, `setup-check` can miss it, so check that place by hand:
+An OK is about the lines it prints under `train` and `deploy`. Please compare them with your code. When Lampic comes
+across code that it can't follow, it says CANNOT TELL and names the line. These places it does not read:
 
-- **OpenVLA, training:** a transform that returns a new dictionary instead of changing the one it got. Here a
-  "GRIPPER FLIPPED" can be wrong too. An edited `binarize_gripper_actions` or `rel2abs_gripper_actions` is also not
-  read, because Lampic uses its own copy of the original.
-- **OpenVLA, eval:** a gripper change inside or around the function that gets the action from the model, or behind an
-  `if` that depends on a setting.
-- **OpenPI, ALOHA:** changes in `AlohaInputs` itself. Only its helper functions are replayed.
-- **GR00T:** a gripper change in or above the `np.concatenate` line of the eval wrapper.
-- **LeRobot:** a checkpoint without `train_config.json` doesn't say what it was trained on. Task text and cameras are
-  then compared with the dataset you gave, so give the one it was trained on.
+- **What the model itself gives.** Reading starts at the call that gets the action (`get_action`, `get_vla_action`, a
+  request to your server). A flip inside that function, or on the server, is not seen.
+- **The arm.** `setup-check` judges the gripper. A sign or a scale that is wrong for the arm is not found, except in an
+  OpenPI ALOHA config, where what goes in must come back out for every joint.
+- **GR00T, training.** Only the eval wrapper is read.
+- **LeRobot:** a checkpoint without `train_config.json` doesn't say what it was trained on. Task text and cameras are then
+  "not checked", until you name the training set with `--train-dataset ID`.
 
 ### LeRobot policies: task text and cameras
 
@@ -188,7 +186,11 @@ lampic setup-check lerobot/robocasa_target_human_unified --stack lerobot \
   away, with no video needed.
   Two fixed cameras (left vs right) are harder to tell apart; when the margin is small it says
   "could not tell".
-- **Inputs.** Every input the policy expects is there after renaming, with none missing or doubled.
+- **Inputs.** Every input the policy expects is there after renaming, with none missing or doubled, and the state and
+  the action have as many numbers as the policy was built for (SIZE MISMATCH). Policies that fill up a shorter state,
+  such as SmolVLA and pi0, get "cannot tell" for that.
+
+If the checkpoint doesn't say which dataset it was trained on, add `--train-dataset ID`.
 
 The verdict names only what it checked: without a prompt it says the task text was not checked.
 
@@ -228,6 +230,16 @@ The page is one file with no outside links and prints on A4. Dollar figures appe
 pass both cost flags, and the page says they are estimates from those flags. Pass `--target` to the
 audit to have the page say which model's gripper convention the data was checked against. Pointed
 at a batch audit folder (one with `summary.json`), it writes one report covering every dataset.
+
+### Verdicts you can send when the data has to stay (`lampic safe-copy`)
+
+```bash
+lampic safe-copy audit/ --out safe-to-send.json
+```
+
+The file has the verdict per episode, the kind of fault, frame numbers, measured numbers and the time of the run. It has no
+pictures, paths or file names, and it says `joint 1` and `camera 2` for what your joints and cameras are called. The command
+shows you which is which, and writes that nowhere. Nothing is sent. The file is plain text, so read it before you send it.
 
 ## What changed between a good run and a bad one (`lampic diff-runs`)
 
@@ -295,7 +307,8 @@ not compare, or nothing differs but half or more of the settings could not be co
    start or end, and a dataset that is mostly still. A long episode that mostly waits between short
    moves (a policy thinking, an operator pausing) is flagged for trimming, not thrown out. One joint
    that moves on its own (a lift, a neck) or a base that drives counts as moving.
-9. **Stuck sensor.** A joint reading that stays on one value for 1 s or more while its command moves.
+9. **Stuck sensor.** A joint reading that stays on one value for 1 s or more while its command moves. A hand whose finger
+   readings hardly change in whole episodes, while their commands do.
 10. **Glitches.** One-to-three-frame spikes, exact-zero dropouts, all-zero frames, NaN or Inf values.
     In hand-tracking data, zeros that a 0/1 column (such as `observation.hands.valid`) marks as "hand
     not found" are not called glitches. You get one line for the dataset instead.
@@ -325,8 +338,22 @@ them, so the joint, gripper and command checks are marked as not run. Instead:
   drift apart during a recording. Frozen video is only an error while the gyroscope shows the camera turning.
 - **Bad video.** Black, torn and dropped frames. A few dropped frames in minutes of video are not reported.
 
+**On recordings of a person stored row by row** (LeRobot and the other row formats, when `robot_type` names a person, a
+glove or a hand-held gripper, or when the data holds hand keypoints):
+
+- **Lost hands.** How much of each episode a hand was not found, and the longest stretch before it was found again,
+  from the column that says so. Zeros that no column explains, for 1 s or more, hold the episode. Lampic doesn't look
+  for hands in the picture, so video without hand tracking gets nothing here.
+- **Frozen gloves, trackers and motion sensors.** One exact reading repeated for 1 s or more. A hand-held gripper can also
+  lie still, so that is a warning.
+- **One clock.** The picture against the head's turn rate, from its gyroscope or else its pose: a delay that changes
+  during the recording, one recording unlike the rest, and timestamps that run at another speed than the pictures. It
+  needs a head that moves and about 10 s on both sides of the change, 25 s when it is longer than half a second.
+  Changes of more than 4 s are not found. Only cameras that ride with the sensor count.
+
 **Other commands:** `lampic export` writes only the clean episodes as a new LeRobot v3.0 dataset;
-`lampic watch` checks each teleop take as it is recorded and offers keep / re-record / discard.
+`lampic watch` checks each teleop take as it is recorded and offers keep / re-record / discard;
+`lampic safe-copy` writes the verdicts of an audit without pictures, paths or names.
 
 Every threshold is relative to that joint's own behaviour across the dataset, so the same
 defaults work for degrees, radians or raw ticks. Thresholds live in `src/lampic/config.py` and
@@ -408,6 +435,9 @@ It runs in two modes:
   each episode once it is on disk. It suits v2.x datasets and MCAP files. A LeRobot v3 dataset
   that `lerobot-record` is still writing can't be read until the recording ends, so its takes
   are checked after that, and folder mode cannot ask for a re-record.
+  On Windows, a recorder of your own that replaces `meta/info.json` or `meta/episodes.jsonl` with a
+  new copy can be refused for a few milliseconds while lampic reads the file, so let it try again.
+  Recorders that write into the file, as `lerobot-record` does, are not affected.
 
 After each take, a terminal panel prints `PASS`, `WARN`, or `FAIL` with a one-line reason
 (for example `top cam froze 2.0 s at 00:02; joint_6.pos command/state sign inverted`),

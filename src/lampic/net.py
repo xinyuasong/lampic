@@ -60,7 +60,7 @@ def _open(url: str, headers: dict, timeout: float = 120):
         sess = get_session()
     except Exception:
         sess = None
-    if sess is not None and hasattr(sess, "stream"):  # httpx-style client
+    if sess is not None and callable(getattr(sess, "stream", None)):  # httpx-style client
         with sess.stream("GET", url, headers=headers, follow_redirects=True, timeout=timeout) as r:
             yield r.status_code, r.headers, r.iter_bytes()  # as received: nothing lost on a cut
         return

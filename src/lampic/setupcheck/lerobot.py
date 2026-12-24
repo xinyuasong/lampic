@@ -21,6 +21,10 @@ from .check import SetupResult
 _ROLE_WEIGHT = 60.0       # 0.50 wrist-vs-fixed changing-share gap ~= 30 L1 image distance
 _MIN_SLOT_DELTA = 8.0     # minimum per-swapped-slot cost improvement to call CAMERAS SWAPPED
 _MIN_REL_GAIN = 0.15      # minimum relative total-cost improvement to call CAMERAS SWAPPED
+_MIN_MARGIN = 2.0         # how much worse, per exchanged slot, every other order must fit to call this one right
+# policies that fill up a shorter state or action to a fixed size, so another size doesn't stop them
+_FILLS_UP = {"smolvla", "pi0", "pi05", "pi0_fast", "groot", "xvla", "wall_x"}
+_NOT_SAID = "the checkpoint has no train_config.json that names its training set, pass it with --train-dataset"
 
 
 @dataclass
@@ -40,9 +44,13 @@ class LeRobotPolicy:
         name = self.train_dataset_id
         if not name:
             return typed, revision
-        if on_another_computer(name) and name != typed:
-            raise ValueError(f"the checkpoint says it was trained on {name!r}, which is on another computer, so it was "
-                             f"not opened")
+        if on_another_computer(name):
+            if name != typed:
+                raise ValueError(f"the checkpoint says it was trained on {name!r}, which is on another computer, so it was "
+                                 f"not opened")
+        elif not _is_local(name) and (os.path.isabs(name) or name.startswith((".", "~")) or "\\" in name or name.count("/") > 1):
+            raise FileNotFoundError(f"the checkpoint says it was trained on the folder {name!r}, which isn't on this computer. "
+                                    f"Pass the same data with --train-dataset")
         return name, repo_revision(self.train_dataset_revision)
 
 
@@ -190,6 +198,14 @@ def _task_tokens(text: str) -> list[str]:
     return [t.lower() for t in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|\d+", text)]
 
 
+def _width(feature: object) -> int | None:
+    """How many numbers a state or an action has. None for a picture, or when the file doesn't say."""
+    shape = feature.get("shape") if isinstance(feature, dict) else None
+    if isinstance(shape, (list, tuple)) and len(shape) == 1 and isinstance(shape[0], int):
+        return shape[0]
+    return None
+
+
 def closest_task(query: str, train_tasks: list[str]) -> tuple[str, float]:
     """Return (best_matching_train_task, score) using CamelCase-aware tokens + SequenceMatcher."""
     q_norm = _norm_task(query)
@@ -297,8 +313,12 @@ def _score_camera_assignment(
     per_slot_delta = delta / len(swapped_slots) if swapped_slots else 0.0
     rel_gain = delta / max(curr_cost, 1e-6)
 
+    # how clearly this order beats the closest other one, for each slot that the two fill differently
+    margin = min(((c - best_cost) / sum(a != b for a, b in zip(perm, best_perm, strict=True))
+                  for c, perm in scored[1:]), default=float("inf"))
+
     if not swapped_slots:
-        verdict = "ok"
+        verdict = "ok" if margin >= _MIN_MARGIN else "ambiguous"
     elif per_slot_delta >= _MIN_SLOT_DELTA and rel_gain >= _MIN_REL_GAIN:
         verdict = "swapped"
     else:
@@ -309,6 +329,7 @@ def _score_camera_assignment(
         "curr_cost": curr_cost,
         "best_cost": best_cost,
         "second_cost": second_cost,
+        "margin": round(margin, 3) if np.isfinite(margin) else None,
         "delta": delta,
         "per_slot_delta": per_slot_delta,
         "rel_gain": rel_gain,
@@ -335,22 +356,29 @@ def check_lerobot(
     revision: str | None = None,
     n_episodes: int = 6,
     skip_video: bool = False,
+    train_dataset: str | None = None,
 ) -> SetupResult:
-    """Check LeRobot train-vs-eval compatibility: inputs after rename, task text, and camera mapping."""
+    """Check LeRobot train-vs-eval compatibility: inputs after rename, task text, and camera mapping. What the policy
+    was trained on is what its checkpoint names, or TRAIN_DATASET. Without either, task text and cameras can't be
+    compared: DATASET would be compared with itself."""
     r = SetupResult("unknown")
     policy = open_lerobot_policy(policy_id, revision=None)
     active_map = dict(policy.embedded_rename_map) if rename_map is None else dict(rename_map)
     map_src = "checkpoint policy_preprocessor.json" if rename_map is None else "--rename-map"
 
     r.lines.append(f"setup      LeRobot policy {policy.source!r} (type: {policy.policy_type})")
-    if policy.train_dataset_id:
-        r.lines.append(f"trained on {policy.train_dataset_id}")
+    trained_on = train_dataset or policy.train_dataset_id
+    if trained_on:
+        r.lines.append(f"trained on {trained_on}" + (" (you said so)" if train_dataset else ""))
+
+    def training_set() -> tuple[str | None, str | None]:
+        return (train_dataset, None) if train_dataset else policy.training_set(dataset, revision)
     r.lines.append(f"rename_map {json.dumps(active_map)} (from {map_src})")
 
     r.data.update(
         policy=policy.source,
         policy_type=policy.policy_type,
-        train_dataset=policy.train_dataset_id,
+        train_dataset=trained_on,
         embedded_rename_map=policy.embedded_rename_map,
         active_rename_map=active_map,
     )
@@ -358,6 +386,7 @@ def check_lerobot(
     mismatches: list[str] = []
     unknowns: list[str] = []
     checked: list[str] = []
+    not_checked = {"cameras": 'needs pip install "lampic[video]" and 2+ cameras'}      # what, and why
 
     # 1. Inputs after renaming (missing / extra / duplicate targets)
     ds_info = _load_info_json(dataset, revision=revision)
@@ -404,13 +433,37 @@ def check_lerobot(
         mismatches.append(f"INPUT MISMATCH ({msg})")
     else:
         r.lines.append(f"inputs     all {len(expected_keys)} policy inputs present after renaming")
+
+    # how many numbers the state has that goes in, and the action that comes out
+    sizes = []
+    for key, said, have in [(k, v, mapped_to_sources[k][0]) for k, v in policy.input_features.items() if k in actual_keys] + [
+            (k, v, k) for k, v in policy.output_features.items() if k in ds_features]:
+        want, got = _width(said), _width(ds_features[have])
+        if want and got and want != got:
+            sizes.append(f"{key}: the policy has {want} numbers, the dataset {got}")
+    r.data["other_sizes"] = sizes
+    if sizes:
+        r.lines += [f"inputs     {s}" for s in sizes]
+        if policy.policy_type in _FILLS_UP:
+            unknowns.append(f"{'; '.join(sizes)}. A {policy.policy_type} policy fills up what is missing, so it may still run, but "
+                            f"it was trained on another robot or another choice of joints")
+        else:
+            mismatches.append(f"SIZE MISMATCH ({'; '.join(sizes)})")
+            r.fixes.append("Use the policy with data of the robot and the joints it was trained on.")
+    elif not mismatches:
         checked.append("inputs")
 
     # 2. Task text check
-    train_ds_for_tasks = policy.train_dataset_id or dataset
-    if eval_prompt is not None or eval_dataset is not None:
+    train_ds_for_tasks = trained_on
+    if eval_prompt is None and eval_dataset is None:
+        not_checked["task text"] = "pass --eval-prompt or --eval-dataset"
+    elif not trained_on:
+        r.lines.append(f"tasks      not checked: {_NOT_SAID}")
+        not_checked["task text"] = _NOT_SAID
+    else:
         try:
-            name, train_rev = policy.training_set(dataset, revision)
+            name, train_rev = training_set()
+            assert name is not None
             train_tasks = load_tasks(name, revision=train_rev)
         except (FileNotFoundError, OSError, ValueError, KeyError, RuntimeError) as ex:
             r.lines.append(f"tasks      could not read training tasks from {train_ds_for_tasks!r}: {ex}")
@@ -512,12 +565,16 @@ def check_lerobot(
             mismatches.append(
                 f"CAMERAS SWAPPED on {swapped_short} (--rename-map disagrees with checkpoint policy_preprocessor.json)"
             )
+        elif not trained_on:
+            r.lines.append(f"cameras    not checked: {_NOT_SAID}")
+            not_checked["cameras"] = _NOT_SAID
         elif skip_video:
             r.lines.append('cameras    not checked: needs the video extra (pip install "lampic[video]"), '
                            'or --no-video was passed')
         else:
             try:
-                train_ds_cam, train_cam_rev = policy.training_set(dataset, revision)
+                train_ds_cam, train_cam_rev = training_set()
+                assert train_ds_cam is not None
                 total_eps = int(ds_info.get("total_episodes") or n_episodes)
                 if train_ds_cam == dataset:
                     n_use = min(max(n_episodes, 2), total_eps)
@@ -579,15 +636,20 @@ def check_lerobot(
                     r.fixes.append(f"Use --rename_map '{corr_json}'")
                     mismatches.append(f"CAMERAS SWAPPED on {swapped_short}")
                 elif cam_res["verdict"] == "ambiguous":
-                    swapped_short = ", ".join(_short_slot(s) for s in cam_res["swapped_slots"])
+                    close = cam_res["swapped_slots"] or camera_slots
+                    swapped_short = ", ".join(_short_slot(s) for s in close)
                     r.lines.append(
+                        f"cameras    could not tell: these look alike, and another order fits about as well "
+                        f"(cost {cam_res['curr_cost']:.1f}, next best {cam_res['second_cost']:.1f})"
+                        if not cam_res["swapped_slots"] else
                         f"cameras    ambiguous on {swapped_short} "
                         f"(cost {cam_res['curr_cost']:.1f} vs {cam_res['best_cost']:.1f}, "
                         f"per-slot gain {cam_res['per_slot_delta']:.1f} is too small to call a swap)"
                     )
                     unknowns.append(
                         f"camera mapping margin on {swapped_short} is too small to tell "
-                        f"(cost {cam_res['curr_cost']:.1f} vs {cam_res['best_cost']:.1f})"
+                        f"(cost {cam_res['curr_cost']:.1f} vs "
+                        f"{cam_res['best_cost' if cam_res['swapped_slots'] else 'second_cost']:.1f})"
                     )
                 else:
                     checked.append("cameras")
@@ -609,13 +671,10 @@ def check_lerobot(
         r.status = "unknown"
         r.lines.append("verdict    CANNOT TELL: " + "; ".join(unknowns))
     else:
-        r.status = "ok"
         what = ", ".join(checked[:-1]) + (" and " if len(checked) > 1 else "") + checked[-1] if checked else "nothing"
-        not_checked = [n for n in ("inputs", "cameras", "task text") if n not in checked]
-        note = ""
-        if not_checked:
-            hints = {"task text": "pass --eval-prompt or --eval-dataset", "cameras": 'needs pip install "lampic[video]" and 2+ cameras',
-                     "inputs": "see above"}
-            note = " (not checked: " + "; ".join(f"{n}, {hints[n]}" for n in not_checked) + ")"
-        r.lines.append(f"verdict    OK: {what} match the policy's training setup{note}")
+        left = [f"{n}, {why}" for n, why in not_checked.items() if n not in checked]
+        if len({why for n, why in not_checked.items() if n not in checked}) == 1 < len(left):
+            left = [f"{' and '.join(n for n in not_checked if n not in checked)}, {next(iter(not_checked.values()))}"]
+        r.status = "ok"
+        r.lines.append(f"verdict    OK: {what} match the policy's training setup" + (f" (not checked: {'; '.join(left)})" if left else ""))
     return r

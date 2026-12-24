@@ -55,12 +55,12 @@ class OperatorUI:
             badge = Text(r.verdict.upper(), style=_BADGE_STYLE.get(r.verdict, ""))
             tbl.add_row(
                 str(r.episode),
-                (r.label or "").replace("take ", ""),
+                Text((r.label or "").replace("take ", "")),     # a Text, so [left] in a name is no colour
                 f"{r.duration_s:.1f}s",
                 badge,
                 f"{r.audit_s:.2f}s",
                 r.decision,
-                r.reason,
+                Text(r.reason),
             )
 
         title = (

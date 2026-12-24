@@ -8,6 +8,7 @@ Unsupported with the file and line, so a result is never guessed."""
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
 import operator
 import os
@@ -42,6 +43,7 @@ class Module:
     lines: list[str]
     funcs: dict[str, ast.FunctionDef] = field(default_factory=dict)
     name: str = ""       # how messages name the file: its path inside the checkout
+    imports: dict[str, tuple[str, str]] = field(default_factory=dict)    # name here -> (module, name there)
 
     @classmethod
     def parse(cls, path: str, root: str | None = None) -> Module:
@@ -62,10 +64,49 @@ class Module:
         for node in tree.body:
             if isinstance(node, ast.FunctionDef):
                 m.funcs[node.name] = node
+            else:       # a name that is given something else further down is no longer that function
+                for name in stored(node) & set(m.funcs):
+                    del m.funcs[name]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                m.imports.update({a.asname or a.name: (node.module or "", a.name) for a in node.names})
         return m
 
     def src(self, node: ast.AST) -> str:
         return " ".join(self.lines[node.lineno - 1].split())
+
+
+def base(node: ast.AST) -> ast.AST:
+    """The `x` of x[0], x.y and x.y[0]."""
+    while isinstance(node, (ast.Subscript, ast.Attribute, ast.Starred)):
+        node = node.value
+    return node
+
+
+def stored(node: ast.AST) -> set[str]:
+    """Every name that running NODE may set or change: x = 1, x[0] = 1, x.y = 1, for x in ..., def x(), import x."""
+    out: set[str] = set()
+    for n in ast.walk(node):
+        if isinstance(getattr(n, "ctx", None), ast.Store) and isinstance(b := base(n), ast.Name):
+            out.add(b.id)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.add(n.name)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            out |= {(a.asname or a.name).split(".")[0] for a in n.names}
+    return out
+
+
+def body_hash(fn: ast.FunctionDef) -> str:
+    """The same for two functions that differ only in layout, comments, docstring and annotations, on every Python."""
+    def flat(x) -> str:
+        if isinstance(x, ast.AST):
+            inside = ((k, flat(v)) for k, v in ast.iter_fields(x) if k not in ("ctx", "kind", "annotation", "returns"))
+            return f"{type(x).__name__}({','.join(f'{k}={v}' for k, v in inside if v)})"
+        if isinstance(x, list):
+            return ";".join(map(flat, x))
+        return "" if x is None else repr(x)
+    body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+    return hashlib.sha256(flat([fn.args, *fn.decorator_list, *body]).encode()).hexdigest()[:16]
 
 
 def relative(path: str, root: str) -> str:
@@ -94,6 +135,7 @@ MAX_ITEMS = 100_000
 MAX_BITS = 4096
 MAX_POW = 64
 MAX_DEPTH = 40
+MAX_TURNS = 200_000
 
 
 def _fits(shape) -> None:
@@ -116,6 +158,11 @@ def _cast(x, dtype=None):
     if name not in _DTYPES:
         raise ValueError(f"unknown dtype {name[:40]}")
     return np.asarray(x).astype(np.float64 if name in _FLOATS else name)
+
+
+def _array(x, dtype=None):
+    """np.array: always a copy, so a change to it leaves the original alone."""
+    return np.array(_cast(x, dtype))
 
 
 def _clip(x, lo=None, hi=None, **k):
@@ -151,6 +198,26 @@ ARRAY_METHODS: types.MappingProxyType[str, Callable] = types.MappingProxyType({
     "tolist": lambda x: x.tolist(),
 })
 
+DICT_METHODS: types.MappingProxyType[str, Callable] = types.MappingProxyType({
+    "copy": lambda x: x.copy(),
+    "get": lambda x, key, other=None: x.get(key, other),
+    "items": lambda x: [[k, v] for k, v in x.items()],
+    "keys": lambda x: list(x),
+    "values": lambda x: list(x.values()),
+})
+_KINDS = {"floating": np.floating, "integer": np.integer}
+
+
+def _pad_to_dim(x, target_dim, axis=-1, value=0.0):
+    """OpenPI's transforms.pad_to_dim."""
+    x = np.asarray(x)
+    more = target_dim - x.shape[axis]
+    _fits(x.size + max(more, 0) * x.size // max(x.shape[axis], 1))
+    widths = [(0, 0)] * x.ndim
+    widths[axis] = (0, max(more, 0))
+    return np.pad(x, widths, constant_values=value)
+
+
 # tf/np functions used in action transforms, mapped to numpy. Keys are the last attribute name.
 BUILTINS: types.MappingProxyType[str, Callable] = types.MappingProxyType({
     "clip_by_value": _clip,
@@ -166,7 +233,7 @@ BUILTINS: types.MappingProxyType[str, Callable] = types.MappingProxyType({
     "minimum": np.minimum,
     "logical_not": np.logical_not,
     "asarray": _cast,
-    "array": _cast,
+    "array": _array,
     "float32": lambda x: _cast(x, "float32"),
     "arcsin": np.arcsin,
     "arctan2": np.arctan2,
@@ -175,6 +242,11 @@ BUILTINS: types.MappingProxyType[str, Callable] = types.MappingProxyType({
     "ones": _filled(np.ones),
     "sqrt": np.sqrt,
     "isfinite": np.isfinite,
+    "issubdtype": lambda a, kind: np.issubdtype(a, _KINDS[kind]),
+    "pad_to_dim": _pad_to_dim,
+    "set": lambda x=(): set(_known(x)),
+    "list": lambda x=(): list(_known(x)),
+    "tuple": lambda x=(): list(_known(x)),
     "len": len,
     "float": float,
 })
@@ -182,6 +254,13 @@ BUILTINS: types.MappingProxyType[str, Callable] = types.MappingProxyType({
 # Attributes replayed code may read on arrays. Everything else, and any name starting with "_", stops the replay,
 # so code from a training checkout can never reach Python internals (obj.__init__.__globals__ ...).
 ARRAY_ATTRS = {"shape", "ndim", "T", "size", "dtype"}
+
+
+def _known(x):
+    """X, if it is something with a known and small number of items."""
+    if not isinstance(x, (list, tuple, dict, set, np.ndarray)) or len(x) > MAX_ITEMS:
+        raise TypeError(f"a loop over {type(x).__name__}")
+    return x
 
 
 def _readable(base, attr: str) -> bool:
@@ -244,6 +323,10 @@ def _line(m: Module, node: ast.AST) -> Iterator[None]:
         raise Unsupported(f"this line: {str(e)[:200] or type(e).__name__}", m.name, node.lineno) from None
 
 
+# Decorators that leave what a function gives alone.
+_PLAIN_DECORATORS = {"staticmethod", "no_grad", "inference_mode", "cache", "lru_cache", "override", "wraps"}
+
+
 class _Return(Exception):
     def __init__(self, value):
         self.value = value
@@ -252,27 +335,41 @@ class _Return(Exception):
 class Replayer:
     """Runs functions from the given modules. `natives` replaces functions whose bodies use
     tf.scan/tf.cond (written out in numpy following their source), by name. Everything that can't be replayed,
-    for whatever reason, raises Unsupported."""
+    for whatever reason, raises Unsupported.
+
+    With `tensors`, arrays follow TensorFlow's rule instead of numpy's: `x *= 2` makes a new x, and other names for
+    the old one keep it."""
 
     def __init__(self, modules: list[Module], natives: dict[str, Callable] | None = None,
-                 on_assign: Callable[[Module, ast.stmt, Any], None] | None = None):
+                 on_assign: Callable[[Module, ast.stmt, Any], None] | None = None, tensors: bool = False):
         self.modules = modules
         self.on_assign = on_assign or (lambda m, st, value: None)     # told the array after each line that changes one
         self.natives = natives or {}
         self.steps: list[Step] = []
         self.depth = 0
+        self.turns = 0
+        self.tensors = tensors
 
-    def find(self, name: str) -> tuple[Module, ast.FunctionDef] | None:
-        for m in self.modules:
-            if name in m.funcs:
-                return m, m.funcs[name]
-        return None
+    def find(self, name: str, here: Module | None = None) -> tuple[Module, ast.FunctionDef] | None:
+        """The function that NAME stands for in the module HERE."""
+        if here is not None and name in here.funcs:
+            return here, here.funcs[name]
+        modules = self.modules
+        if here is not None and name in here.imports:
+            where, name = here.imports[name]
+            stem = where.rsplit(".", 1)[-1]
+            modules = [m for m in modules if stem in ("", os.path.splitext(os.path.basename(m.path))[0])]
+        return next(((m, m.funcs[name]) for m in modules if name in m.funcs), None)
 
     # ---- statements
     def _run_func(self, m: Module, fn: ast.FunctionDef, args: list, kwargs: dict | None = None,
                   extra_env: dict[str, Any] | None = None):
         if self.depth >= MAX_DEPTH:
             raise RecursionError("calls nested too deep to replay")
+        for d in fn.decorator_list:
+            f = d.func if isinstance(d, ast.Call) else d
+            if (f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")) not in _PLAIN_DECORATORS:
+                raise Unsupported(f"{fn.name}(), which has the decorator @{ast.unparse(d)}", m.name, fn.lineno)
         env: dict[str, Any] = dict(extra_env or {})
         params = [a.arg for a in fn.args.args]
         defaults = fn.args.defaults
@@ -294,14 +391,20 @@ class Replayer:
             self.depth -= 1
         return None
 
-    def call_function(self, name: str, args: list, kwargs: dict | None = None):
-        if name in self.natives:
-            return self.natives[name](*args, **(kwargs or {}))
-        hit = self.find(name)
+    def call_function(self, name: str, args: list, kwargs: dict | None = None, here: Module | None = None):
+        if native := self.native(name, here):
+            return native(*args, **(kwargs or {}))
+        hit = self.find(name, here)
         if hit is None:
             raise KeyError(name)
         m, fn = hit
         return self._run_func(m, fn, args, kwargs)
+
+    def native(self, name: str | None, here: Module | None = None) -> Callable | None:
+        """Lampic's own version of the function NAME, unless the module HERE has another one under that name."""
+        if here is not None and name in here.imports:
+            name = here.imports[name][1]
+        return self.natives.get(name)
 
     def block(self, m: Module, body: list[ast.stmt], env: dict):
         for st in body:
@@ -339,7 +442,11 @@ class Replayer:
             if op is None:
                 raise Unsupported(type(st.op).__name__, m.name, st.lineno)
             self.steps.append(Step(m.path, st.lineno, m.src(st)))
-            self.assign(m, st.target, op(cur, self.expr(m, st.value, env)), env)
+            new = op(cur, self.expr(m, st.value, env))
+            if isinstance(cur, np.ndarray) and not self.tensors:    # in place: every other name for it sees the change
+                cur[...] = new
+                new = cur
+            self.assign(m, st.target, new, env)
             self._tell(m, st, st.target, env)
             return
         if isinstance(st, ast.Return):
@@ -349,7 +456,21 @@ class Replayer:
             return
         if isinstance(st, (ast.Assert, ast.Pass)):
             return
+        if isinstance(st, ast.For) and not st.orelse:
+            for v in self._loop(m, st.iter, env):
+                self.assign(m, st.target, v, env)
+                self.block(m, st.body, env)
+            return
+        if isinstance(st, ast.Raise):
+            raise Unsupported("code that stops here with an error", m.name, st.lineno)
         raise Unsupported(type(st).__name__, m.name, st.lineno)
+
+    def _loop(self, m: Module, node: ast.expr, env: dict) -> Iterator:
+        for v in list(_known(self.expr(m, node, env))):
+            self.turns += 1
+            if self.turns > MAX_TURNS:
+                raise OverflowError("a loop too long to replay")
+            yield v
 
     def _tell(self, m: Module, st: ast.stmt, target: ast.expr, env: dict):
         while isinstance(target, ast.Subscript):
@@ -407,6 +528,8 @@ class Replayer:
                 return getattr(base, node.attr)
             if node.attr in _DTYPES:
                 return node.attr
+            if node.attr in _KINDS:
+                return node.attr
             if node.attr == "True_":
                 return True
             if node.attr == "False_":
@@ -444,7 +567,22 @@ class Replayer:
         if isinstance(node, (ast.List, ast.Tuple)):
             return [self.expr(m, e, env) for e in node.elts]
         if isinstance(node, ast.Dict):
-            return {self.expr(m, k, env): self.expr(m, v, env) for k, v in zip(node.keys, node.values, strict=False) if k is not None}
+            made: dict = {}
+            for k, v in zip(node.keys, node.values, strict=True):
+                if k is None:
+                    made.update(self.expr(m, v, env))       # {**this, ...}
+                else:
+                    made[self.expr(m, k, env)] = self.expr(m, v, env)
+            return made
+        if isinstance(node, (ast.DictComp, ast.ListComp)) and len(node.generators) == 1:
+            gen, inner = node.generators[0], dict(env)
+            pairs = []
+            for v in self._loop(m, gen.iter, env):
+                self.assign(m, gen.target, v, inner)
+                if all(self.expr(m, c, inner) for c in gen.ifs):
+                    pairs.append((self.expr(m, node.key, inner), self.expr(m, node.value, inner))
+                                 if isinstance(node, ast.DictComp) else self.expr(m, node.elt, inner))
+            return dict(pairs) if isinstance(node, ast.DictComp) else pairs
         if isinstance(node, ast.IfExp):
             return self.expr(m, node.body, env) if self.expr(m, node.test, env) else self.expr(m, node.orelse, env)
         if isinstance(node, ast.Call):
@@ -456,9 +594,13 @@ class Replayer:
                 if isinstance(nfn, ast.FunctionDef):
                     self.steps.append(Step(m.path, node.lineno, m.src(node)))
                     return self._run_func(nm, nfn, args, kwargs)
-            if name in self.natives or (name and self.find(name)):
+            if self.native(name, m) or (name and self.find(name, m)):
                 self.steps.append(Step(m.path, node.lineno, m.src(node)))
-                return self.call_function(name, args, kwargs)
+                return self.call_function(name, args, kwargs, m)
+            if (isinstance(node.func, ast.Attribute) and name in DICT_METHODS
+                    and not (isinstance(node.func.value, ast.Name) and node.func.value.id not in env)
+                    and isinstance(base := self.expr(m, node.func.value, env), dict)):
+                return DICT_METHODS[name](base, *args, **kwargs)
             if (isinstance(node.func, ast.Attribute) and name in ARRAY_METHODS
                     and not (isinstance(node.func.value, ast.Name) and node.func.value.id not in env)):
                 base = self.expr(m, node.func.value, env)

@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 
+from ..checks.gripper import is_gripper
 from ..checks.norm import load_norm_stats
 from ..schema import Dataset
 from .evalpath import EvalPath
@@ -42,6 +43,16 @@ def make_bool_mask(*dims: int) -> tuple[bool, ...]:
     return tuple(out)
 
 
+class _Unknown:
+    """A setting whose value Lampic can't read."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+UNKNOWN = _Unknown()
+
+
 @dataclass
 class TrainConfigSpec:
     name: str
@@ -50,6 +61,7 @@ class TrainConfigSpec:
     data_line: int
     data_kwargs: dict[str, Any] = field(default_factory=dict)
     data_node: ast.Call | None = None
+    model: tuple[str, Any] = ("PI0", UNKNOWN)
 
 
 @dataclass
@@ -70,6 +82,13 @@ class PipelineSpec:
     repack_actions_key: str = "actions"
     repack_state_key: str = "state"
     unread: list[str] = field(default_factory=list)     # transforms behind a condition lampic can't evaluate
+    undone: bool = True         # does AbsoluteActions turn the differences back into commands at deploy?
+
+
+_MODEL_TYPES = ("PI0", "PI05", "PI0_FAST")
+# transforms that leave the numbers of the action alone, or that are read on their own
+_KNOWN_TRANSFORMS = {"DeltaActions", "AbsoluteActions", "RepackTransform", "PadStatesAndActions", "ResizeImages",
+                     "InjectDefaultPrompt", "TokenizePrompt"}
 
 
 def _literal(node: ast.AST) -> tuple[bool, Any]:
@@ -89,6 +108,41 @@ class OpenPI:
         self.config_mod = Module.parse(self.config_path, self.repo)
         self._configs: dict[str, TrainConfigSpec] | None = None
         self._classes: dict[str, ast.ClassDef] | None = None
+        given: dict[str, int] = {}
+        for n in ast.walk(self.config_mod.tree):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                given[n.id] = given.get(n.id, 0) + 1
+        self.constants = {t.id: v for st in self.config_mod.tree.body if isinstance(st, ast.Assign) and len(st.targets) == 1
+                          and isinstance(t := st.targets[0], ast.Name) and given[t.id] == 1
+                          for ok, v in [_literal(st.value)] if ok}
+
+    def _setting(self, node: ast.expr, fields: dict[str, Any], model: tuple[str, Any] = ("PI0", UNKNOWN)) -> Any:
+        """The value of NODE where a config is put together, or UNKNOWN. MODEL: the config's model type and action width."""
+        ok, v = _literal(node)
+        if ok:
+            return v
+        if isinstance(node, ast.Name):
+            return self.constants.get(node.id, UNKNOWN)
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "self":
+                return fields.get(node.attr, UNKNOWN)
+            if node.attr in _MODEL_TYPES and ast.unparse(node.value).endswith("ModelType"):
+                return node.attr
+            if node.attr in ("model_type", "action_dim"):
+                return model[node.attr == "action_dim"]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            v = self._setting(node.operand, fields, model)
+            return UNKNOWN if v is UNKNOWN else not v
+        return UNKNOWN
+
+    @staticmethod
+    def _model(node: ast.AST | None) -> tuple[str, Any]:
+        """(which of OpenPI's models a TrainConfig trains, how many numbers its actions have), as far as it says."""
+        if not isinstance(node, ast.Call):
+            return "PI0", UNKNOWN
+        kw = {k.arg: _literal(k.value)[1] for k in node.keywords if k.arg}
+        kind = "PI0_FAST" if "FAST" in ast.unparse(node.func) else "PI05" if kw.get("pi05") else "PI0"
+        return kind, kw.get("action_dim") or 32
 
     def rel(self, path: str) -> str:
         return relative(path, self.repo)
@@ -126,11 +180,8 @@ class OpenPI:
                 data_cls = df.id if isinstance(df, ast.Name) else (df.attr if isinstance(df, ast.Attribute) else "")
                 data_line = data_node.lineno
                 for dk in data_node.keywords:
-                    if not dk.arg:
-                        continue
-                    dok, dv = _literal(dk.value)
-                    if dok:
-                        data_kwargs[dk.arg] = dv
+                    if dk.arg:
+                        data_kwargs[dk.arg] = self._setting(dk.value, {})
             out[cname] = TrainConfigSpec(
                 name=cname,
                 line=node.lineno,
@@ -138,6 +189,7 @@ class OpenPI:
                 data_line=data_line,
                 data_kwargs=data_kwargs,
                 data_node=data_node if isinstance(data_node, ast.Call) else None,
+                model=self._model(kw.get("model")),
             )
         self._configs = out
         return out
@@ -171,6 +223,9 @@ class OpenPI:
         rel_cfg = self.rel(self.config_path)
         cls_map = self.classes()
 
+        if spec.data_node is not None and (spec.data_node.args or any(k.arg is None for k in spec.data_node.keywords)):
+            raise Unsupported(f"{ast.unparse(spec.data_node.func)}(...) with settings that have no name", rel_cfg, spec.data_line)
+
         # SimpleDataConfig with inline data_transforms=lambda ...
         if spec.data_cls == "SimpleDataConfig" and spec.data_node is not None:
             return self._resolve_simple_data_config(spec)
@@ -185,10 +240,8 @@ class OpenPI:
         repack_state = "state"
         for st in cdef.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
-                ok, val = _literal(st.value)
-                if ok:
-                    fields[st.target.id] = val
-                elif st.target.id == "repack_transforms":
+                fields[st.target.id] = self._setting(st.value, {})
+                if st.target.id == "repack_transforms":
                     ra, rs = self._extract_repack_keys(st.value)
                     if ra:
                         repack_actions = ra
@@ -201,130 +254,92 @@ class OpenPI:
         if create_fn is None:
             raise Unsupported(f"{spec.data_cls}.create() not found", rel_cfg, cdef.lineno)
 
-        policy_mod: str | None = None
-        inputs_cls: str | None = None
-        outputs_cls: str | None = None
-        inputs_kw: dict[str, Any] = {}
-        outputs_kw: dict[str, Any] = {}
-        delta_mask: tuple[bool, ...] | None = None
-        delta_line: int | None = None
-        unread: list[str] = []
+        pipe = self._read_transforms(create_fn.body, fields, spec, rel_cfg)
+        if not pipe.inputs_cls or not pipe.policy_module:
+            raise Unsupported(
+                f"could not find policy Inputs transform in {spec.data_cls}.create()",
+                rel_cfg,
+                create_fn.lineno,
+            )
+        pipe.data_line = cdef.lineno
+        pipe.repo_id = str(fields["repo_id"]) if fields.get("repo_id") else None
+        pipe.repack_actions_key = pipe.repack_actions_key or repack_actions
+        pipe.repack_state_key = pipe.repack_state_key or repack_state
+        return pipe
 
-        # Walk create() statements in order
-        def _eval_flag(test: ast.expr) -> bool | None:
-            if isinstance(test, ast.Attribute) and isinstance(test.value, ast.Name) and test.value.id == "self":
-                val = fields.get(test.attr)
-                return bool(val) if val is not None else None
-            if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-                sub = _eval_flag(test.operand)
-                return (not sub) if sub is not None else None
-            ok, v = _literal(test)
-            return bool(v) if ok else None
+    def _resolve_simple_data_config(self, spec: TrainConfigSpec) -> PipelineSpec:
+        rel_cfg = self.rel(self.config_path)
+        assert spec.data_node is not None
+        pipe = self._read_transforms([ast.copy_location(ast.Expr(spec.data_node), spec.data_node)], {}, spec, rel_cfg)
+        if not pipe.inputs_cls or not pipe.policy_module:
+            raise Unsupported("SimpleDataConfig without readable policy Group", rel_cfg, spec.data_line)
+        pipe.repo_id = str(spec.data_kwargs["repo_id"]) if spec.data_kwargs.get("repo_id") else None
+        pipe.repack_actions_key = pipe.repack_actions_key or "actions"
+        pipe.repack_state_key = pipe.repack_state_key or "state"
+        return pipe
 
-        def _scan_block(stmts: list[ast.stmt]) -> None:
-            nonlocal policy_mod, inputs_cls, outputs_cls, inputs_kw, outputs_kw
-            nonlocal delta_mask, delta_line, repack_actions, repack_state
+    def _read_transforms(self, body: list[ast.stmt], fields: dict[str, Any], spec: TrainConfigSpec, rel_cfg: str) -> PipelineSpec:
+        """The transforms that BODY puts together, in order."""
+        pipe = PipelineSpec(spec.name, rel_cfg, spec.line, spec.data_cls, spec.data_line, None, None, None, None,
+                            repack_actions_key="", repack_state_key="")
+        masks: dict[str, tuple[bool, ...]] = {}         # names given a make_bool_mask(...)
+
+        def mask_of(call: ast.Call) -> tuple[bool, ...]:
+            node = call.args[0] if len(call.args) == 1 and not call.keywords else next((k.value for k in call.keywords), None)
+            if isinstance(node, ast.Name) and node.id in masks:
+                return masks[node.id]
+            if isinstance(node, ast.Call) and self._call_name(node) == "make_bool_mask":
+                dims = [self._setting(a, fields, spec.model) for a in node.args]
+                if dims and all(isinstance(d, int) for d in dims):
+                    return make_bool_mask(*dims)
+            v = self._setting(node, fields, spec.model) if node is not None else UNKNOWN
+            if isinstance(v, (list, tuple)):
+                return tuple(bool(x) for x in v)
+            raise Unsupported(f"{ast.unparse(call)}: its mask", rel_cfg, call.lineno)
+
+        back: tuple[bool, ...] | None = None
+
+        def scan(stmts: list[ast.stmt]) -> None:
+            nonlocal back
             for st in stmts:
                 if isinstance(st, ast.If):
-                    cond = _eval_flag(st.test)
-                    if cond is True:
-                        _scan_block(st.body)
-                    elif cond is False:
-                        _scan_block(st.orelse)
-                    else:
-                        made = {self._call_name(c) for c in ast.walk(st) if isinstance(c, ast.Call)}
-                        if "Group" in made and any(n.endswith("Inputs") or n.endswith("Outputs") for n in made):
-                            raise Unsupported(f"transforms that depend on {ast.unparse(st.test)}", rel_cfg, st.lineno)
-                        if made & {"DeltaActions", "make_bool_mask", "RepackTransform"}:
-                            unread.append(f"{rel_cfg}:{st.lineno}: if {ast.unparse(st.test)}: ...")
+                    cond = self._setting(st.test, fields, spec.model)
+                    if cond is not UNKNOWN:
+                        scan(st.body if cond else st.orelse)
+                        continue
+                    made = {self._call_name(c) for c in ast.walk(st) if isinstance(c, ast.Call)}
+                    if "Group" in made and any(n.endswith("Inputs") or n.endswith("Outputs") for n in made):
+                        raise Unsupported(f"transforms that depend on {ast.unparse(st.test)}", rel_cfg, st.lineno)
+                    if made & {"DeltaActions", "AbsoluteActions", "make_bool_mask", "RepackTransform", "push"}:
+                        pipe.unread.append(f"{rel_cfg}:{st.lineno}: if {ast.unparse(st.test)}: ...")
                     continue
-                # Check for RepackTransform inside create()
+                if isinstance(st, ast.Assign) and isinstance(st.value, ast.Call) and self._call_name(st.value) == "make_bool_mask":
+                    masks.update({t.id: mask_of(ast.copy_location(ast.Call(st.value.func, [st.value], []), st))
+                                  for t in st.targets if isinstance(t, ast.Name)})
                 for call in ast.walk(st):
                     if not isinstance(call, ast.Call):
                         continue
                     cname = self._call_name(call)
                     if cname == "RepackTransform":
                         ra, rs = self._extract_repack_keys(call)
-                        if ra:
-                            repack_actions = ra
-                        if rs:
-                            repack_state = rs
-                    elif cname == "Group":
-                        pm, ic, ik, oc, okw = self._extract_group_transforms(call, fields, rel_cfg)
-                        if pm:
-                            policy_mod = pm
-                        if ic:
-                            inputs_cls, inputs_kw = ic, ik
-                        if oc:
-                            outputs_cls, outputs_kw = oc, okw
-                    elif cname == "make_bool_mask":
-                        dims = []
-                        for a in call.args:
-                            ok, v = _literal(a)
-                            if ok and isinstance(v, int):
-                                dims.append(v)
-                        if dims:
-                            delta_mask = make_bool_mask(*dims)
-                            delta_line = call.lineno
-                    elif cname == "DeltaActions" and call.args:
-                        # Direct DeltaActions(make_bool_mask(...)) already handled above, or explicit tuple
-                        ok, v = _literal(call.args[0])
-                        if ok and isinstance(v, (list, tuple)):
-                            delta_mask = tuple(bool(x) for x in v)
-                            delta_line = call.lineno
+                        pipe.repack_actions_key = ra or pipe.repack_actions_key
+                        pipe.repack_state_key = rs or pipe.repack_state_key
+                    elif cname in ("Group", "push"):
+                        self._read_group(call, fields, spec, rel_cfg, pipe)
+                    elif cname == "DeltaActions":
+                        if pipe.delta_mask is not None:
+                            raise Unsupported("a second DeltaActions", rel_cfg, call.lineno)
+                        pipe.delta_mask, pipe.delta_line = mask_of(call), call.lineno
+                    elif cname == "AbsoluteActions":
+                        back = mask_of(call)
 
-        _scan_block(create_fn.body)
-
-        if not inputs_cls or not policy_mod:
-            raise Unsupported(
-                f"could not find policy Inputs transform in {spec.data_cls}.create()",
-                rel_cfg,
-                create_fn.lineno,
-            )
-
-        return PipelineSpec(
-            config_name=spec.name,
-            config_file=rel_cfg,
-            config_line=spec.line,
-            data_cls=spec.data_cls,
-            data_line=cdef.lineno,
-            repo_id=str(fields["repo_id"]) if fields.get("repo_id") else None,
-            policy_module=policy_mod,
-            inputs_cls=inputs_cls,
-            outputs_cls=outputs_cls,
-            inputs_kwargs=inputs_kw,
-            outputs_kwargs=outputs_kw,
-            delta_mask=delta_mask,
-            delta_line=delta_line,
-            unread=unread,
-            repack_actions_key=repack_actions,
-            repack_state_key=repack_state,
-        )
-
-    def _resolve_simple_data_config(self, spec: TrainConfigSpec) -> PipelineSpec:
-        rel_cfg = self.rel(self.config_path)
-        assert spec.data_node is not None
-        pm = ic = oc = None
-        ik: dict[str, Any] = {}
-        okw: dict[str, Any] = {}
-        for call in ast.walk(spec.data_node):
-            if isinstance(call, ast.Call) and self._call_name(call) == "Group":
-                pm, ic, ik, oc, okw = self._extract_group_transforms(call, {}, rel_cfg)
-        if not ic or not pm:
-            raise Unsupported("SimpleDataConfig without readable policy Group", rel_cfg, spec.data_line)
-        return PipelineSpec(
-            config_name=spec.name,
-            config_file=rel_cfg,
-            config_line=spec.line,
-            data_cls=spec.data_cls,
-            data_line=spec.data_line,
-            repo_id=str(spec.data_kwargs["repo_id"]) if spec.data_kwargs.get("repo_id") else None,
-            policy_module=pm,
-            inputs_cls=ic,
-            outputs_cls=oc,
-            inputs_kwargs=ik,
-            outputs_kwargs=okw,
-        )
+        scan(body)
+        if pipe.delta_mask is not None and not any(pipe.delta_mask):
+            pipe.delta_mask = None
+        pipe.undone = (pipe.delta_mask or ()) == (back or ()) or pipe.delta_mask is None and not any(back or ())
+        if back is not None and pipe.delta_mask is None and any(back):
+            raise Unsupported("AbsoluteActions without DeltaActions", rel_cfg, spec.data_line)
+        return pipe
 
     def _call_name(self, call: ast.Call) -> str:
         if isinstance(call.func, ast.Name):
@@ -347,45 +362,35 @@ class OpenPI:
                         state = mapping["observation/state"]
         return act, state
 
-    def _extract_group_transforms(
-        self, call: ast.Call, fields: dict[str, Any], rel_cfg: str
-    ) -> tuple[str | None, str | None, dict[str, Any], str | None, dict[str, Any]]:
-        pm = ic = oc = None
-        ik: dict[str, Any] = {}
-        okw: dict[str, Any] = {}
+    def _read_group(self, call: ast.Call, fields: dict[str, Any], spec: TrainConfigSpec, rel_cfg: str, pipe: PipelineSpec) -> None:
+        """The policy's own Inputs and Outputs in Group(inputs=[...], outputs=[...]), into PIPE."""
         for kw in call.keywords:
-            if kw.arg not in ("inputs", "outputs") or not isinstance(kw.value, (ast.List, ast.Tuple)):
+            if kw.arg not in ("inputs", "outputs"):
                 continue
+            if not isinstance(kw.value, (ast.List, ast.Tuple)):
+                if any(isinstance(n, ast.Call) and self._call_name(n) in _KNOWN_TRANSFORMS for n in ast.walk(kw.value)):
+                    continue
+                raise Unsupported(f"{kw.arg}={ast.unparse(kw.value)}", rel_cfg, kw.value.lineno)
             for elt in kw.value.elts:
-                if not isinstance(elt, ast.Call):
+                cname = self._call_name(elt) if isinstance(elt, ast.Call) else ""
+                if cname in _KNOWN_TRANSFORMS:
                     continue
-                cname = self._call_name(elt)
-                mod = elt.func.value.id if (isinstance(elt.func, ast.Attribute) and isinstance(elt.func.value, ast.Name)) else None
-                if cname in ("DeltaActions", "AbsoluteActions", "RepackTransform", "PadStatesAndActions"):
-                    continue
+                func = elt.func if isinstance(elt, ast.Call) else elt
+                mod = func.value.id if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) else ""
                 # Must be a policy module call like libero_policy.LiberoInputs(...)
-                if not mod or not mod.endswith("_policy"):
-                    raise Unsupported(f"transform {ast.unparse(elt.func)}", rel_cfg, elt.lineno)
-                t_kw: dict[str, Any] = {}
-                for k in elt.keywords:
-                    if not k.arg:
-                        continue
-                    ok, val = _literal(k.value)
-                    if ok:
-                        t_kw[k.arg] = val
-                    elif (
-                        isinstance(k.value, ast.Attribute)
-                        and isinstance(k.value.value, ast.Name)
-                        and k.value.value.id == "self"
-                        and k.value.attr in fields
-                    ):
-                        t_kw[k.arg] = fields[k.value.attr]
-                pm = mod
+                if not cname or not mod.endswith("_policy"):
+                    raise Unsupported(f"transform {ast.unparse(func)}", rel_cfg, elt.lineno)
+                if any(k.arg is None for k in elt.keywords):
+                    raise Unsupported(f"{cname}(**...)", rel_cfg, elt.lineno)
+                if (pipe.inputs_cls if kw.arg == "inputs" else pipe.outputs_cls) or pipe.policy_module not in (None, mod):
+                    raise Unsupported(f"transform {ast.unparse(func)}, which comes on top of another one", rel_cfg, elt.lineno)
+                settings = {k.arg: self._setting(k.value, fields, spec.model) for k in elt.keywords if k.arg}
+                settings |= {i: self._setting(a, fields, spec.model) for i, a in enumerate(elt.args)}   # by position
+                pipe.policy_module = mod
                 if kw.arg == "inputs":
-                    ic, ik = cname, t_kw
+                    pipe.inputs_cls, pipe.inputs_kwargs = cname, settings
                 else:
-                    oc, okw = cname, t_kw
-        return pm, ic, ik, oc, okw
+                    pipe.outputs_cls, pipe.outputs_kwargs = cname, settings
 
     def _policy_module(self, pipe: PipelineSpec) -> Module:
         assert pipe.policy_module
@@ -402,63 +407,63 @@ class OpenPI:
                         return n, sub
         raise Unsupported(f"{cls_name}.{method}() not found", self.rel(mod.path), 1)
 
-    def _class_defaults(self, cdef: ast.ClassDef) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for st in cdef.body:
-            if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
-                ok, v = _literal(st.value)
-                if ok:
-                    out[st.target.id] = v
-        return out
+    def _self(self, cdef: ast.ClassDef, given: dict[Any, Any]) -> StandIn:
+        """The `self` of the policy class: its defaults and what the config GIVES it, by name or by position. A setting
+        whose value isn't known is left out, so a line that needs it can't be replayed."""
+        fields = [st for st in cdef.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name)]
+        order = [st.target.id for st in fields if "ClassVar" not in ast.unparse(st.annotation)]
+        out = {st.target.id: v for st in fields if st.value is not None for ok, v in [_literal(st.value)] if ok}
+        out |= {order[k] if isinstance(k, int) else k: v for k, v in given.items() if not isinstance(k, int) or k < len(order)}
+        return StandIn(**{k: v for k, v in out.items() if v is not UNKNOWN})
 
     def replay_inputs(
         self,
         pipe: PipelineSpec,
         state: np.ndarray,
         actions: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, list[Step]]:
-        """Replay policy Inputs + DeltaActions on (state, actions) using the user's policy source."""
+        need_state: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[Step]]:
+        """Replay policy Inputs + DeltaActions on (state, actions) using the user's policy source: (the states, the actions
+        that the model is taught, the same before DeltaActions, the lines that touched them). Without NEED_STATE the states
+        may be left as they were recorded, which is quicker."""
         mod = self._policy_module(pipe)
         assert pipe.inputs_cls
         cdef, call_fn = self._find_class_method(mod, pipe.inputs_cls, "__call__")
-        attrs = self._class_defaults(cdef)
-        attrs.update(pipe.inputs_kwargs)
-        attrs.setdefault("model_type", "PI0")
-
+        me = self._self(cdef, {"model_type": "PI0", **pipe.inputs_kwargs})
         dummy_img = np.zeros((4, 4, 3), dtype=np.uint8)
-        if pipe.policy_module == "aloha_policy":
-            # Replay _decode_state and _encode_actions_inv from user's aloha_policy.py
-            adapt = bool(attrs.get("adapt_to_pi", True))
-            rep = Replayer([mod])
-            st_out = np.asarray(state, dtype=np.float64).copy()
-            ac_out = np.asarray(actions, dtype=np.float64).copy()
-            # Apply per-frame _decode_state and batched _encode_actions_inv
-            st_rows = [rep.call_function("_decode_state", [st_out[i].copy()], {"adapt_to_pi": adapt}) for i in range(len(st_out))]
-            st_out = np.asarray(st_rows, dtype=np.float64)
-            ac_out = np.asarray(rep.call_function("_encode_actions_inv", [ac_out.copy()], {"adapt_to_pi": adapt}), dtype=np.float64)
-            steps = rep.steps
-        else:
-            # Generic replay of Inputs.__call__ (e.g. LiberoInputs)
-            natives = {
-                "_parse_image": lambda x: np.asarray(x, dtype=np.uint8),
-                "rearrange": lambda x, *a, **k: x,
-            }
-            rep = Replayer([mod], natives=natives)
-            data_in = {
+        natives = {
+            "_parse_image": lambda x: np.asarray(x, dtype=np.uint8),
+            "rearrange": lambda x, *a, **k: x,
+        }
+        rep = Replayer([mod], natives=natives)
+        env = {"_model": StandIn(ModelType=StandIn(**{t: t for t in _MODEL_TYPES}))}
+        state, actions = np.asarray(state, dtype=np.float64), np.asarray(actions, dtype=np.float64)
+        cameras = ("cam_high", "cam_low", "cam_left_wrist", "cam_right_wrist")
+
+        def call(state: np.ndarray, actions: np.ndarray):
+            return rep._run_func(mod, call_fn, [me, {
                 "observation/image": dummy_img,
                 "observation/wrist_image": dummy_img,
-                "observation/state": np.asarray(state, dtype=np.float64).copy(),
-                "state": np.asarray(state, dtype=np.float64).copy(),
-                "actions": np.asarray(actions, dtype=np.float64).copy(),
+                "observation/state": state.copy(),
+                "images": {c: dummy_img for c in cameras},
+                "state": state.copy(),
+                "actions": actions.copy(),
                 "prompt": "task",
-            }
-            model_types = {t: t for t in ("PI0", "PI05", "PI0_FAST")}
-            res = rep._run_func(mod, call_fn, [StandIn(**attrs), data_in],
-                                extra_env={"_model": StandIn(ModelType=StandIn(**model_types))})
+            }], extra_env=env)
+
+        if pipe.policy_module == "aloha_policy":        # its code indexes the state of one frame: state[[6, 13]]
+            ac_out = self._array(call(state[0], actions), "actions", mod, call_fn)
+            steps = list(rep.steps)
+            st_out = state
+            if need_state:
+                st_out = self._array({"state": [call(row, actions[:1])["state"] for row in state]}, "state", mod, call_fn)
+        else:
+            res = call(state, actions)
             st_out, ac_out = (self._array(res, key, mod, call_fn) for key in ("state", "actions"))
             steps = rep.steps
 
         # Apply DeltaActions(mask) if configured
+        plain = ac_out
         if pipe.delta_mask is not None:
             m = min(len(pipe.delta_mask), ac_out.shape[-1], st_out.shape[-1])
             mask_arr = np.asarray(pipe.delta_mask[:m], dtype=bool)
@@ -471,7 +476,7 @@ class OpenPI:
                     f"DeltaActions(mask={list(pipe.delta_mask)})",
                 )
             )
-        return st_out, ac_out, steps
+        return st_out, ac_out, plain, steps
 
     def replay_outputs(self, pipe: PipelineSpec, actions: np.ndarray) -> tuple[np.ndarray, list[Step]]:
         """Replay policy Outputs.__call__ on model-predicted actions."""
@@ -479,11 +484,8 @@ class OpenPI:
             return np.asarray(actions, dtype=np.float64), []
         mod = self._policy_module(pipe)
         cdef, call_fn = self._find_class_method(mod, pipe.outputs_cls, "__call__")
-        attrs = self._class_defaults(cdef)
-        attrs.update(pipe.outputs_kwargs)
-
         rep = Replayer([mod])
-        res = rep._run_func(mod, call_fn, [StandIn(**attrs), {"actions": np.asarray(actions, dtype=np.float64).copy()}])
+        res = rep._run_func(mod, call_fn, [self._self(cdef, pipe.outputs_kwargs), {"actions": np.asarray(actions, dtype=np.float64).copy()}])
         return self._array(res, "actions", mod, call_fn), rep.steps
 
     @staticmethod
@@ -559,8 +561,10 @@ def _check(ds: Dataset, r: SetupResult, opi: OpenPI, pipe: PipelineSpec, explici
         raise NotTold(f"{g.why}. Pass --closes-at VALUE")
 
     # 2. the policy's Inputs and DeltaActions, replayed on every episode
+    need_state = bool(norm_stats_path) or pipe.delta_mask is not None and not pipe.undone
     try:
-        states, actions, steps = zip(*(opi.replay_inputs(pipe, e.state, e.action) for e in g.episodes), strict=True)
+        states, actions, plain, steps = zip(*(opi.replay_inputs(pipe, e.state, e.action, need_state) for e in g.episodes),
+                                            strict=True)
     except Unsupported as ex:
         r.lines.append(f"train      could not replay {pipe.inputs_cls}: {ex}")
         raise
@@ -575,8 +579,13 @@ def _check(ds: Dataset, r: SetupResult, opi: OpenPI, pipe: PipelineSpec, explici
         return _other_verdict(r, pipe, g, None, stats_ok, norm_stats_path)
 
     # 3. what the model is taught, and what the policy's Outputs make of it at deploy
+    delta = pipe.delta_mask or ()
+    if any(delta) and pipe.undone:
+        actions = plain         # AbsoluteActions adds the state again before the policy's Outputs get them
     tc, to = g.per_state([a[:, g.column] for a in actions], "what the model is taught")
-    r.lines.append(f"           -> model is taught {_fmt(tc)} while closing, {_fmt(to)} while open")
+    r.lines.append(f"           -> model is taught {_fmt(tc)} while closing, {_fmt(to)} while open"
+                   + (", as differences from the state that deploy adds again" if any(delta[g.column:g.column + 1]) and pipe.undone
+                      else ""))
     probe = np.zeros((2, actions[0].shape[1]))
     probe[:, g.column] = tc, to
     try:
@@ -590,9 +599,44 @@ def _check(ds: Dataset, r: SetupResult, opi: OpenPI, pipe: PipelineSpec, explici
     dc, do = (float(v) for v in sent[:, g.column])
     r.lines.append(f"deploy     {pipe.outputs_cls} -> robot receives {_fmt(dc)} for close, {_fmt(do)} for open")
     r.data.update(taught_close=tc, taught_open=to, deploy_close=dc, deploy_open=do)
+    if any(delta) and not pipe.undone and not delta[g.column:g.column + 1] == (True,):
+        raise Unsupported(f"DeltaActions: no AbsoluteActions with the same mask in the outputs, so the robot gets the "
+                          f"differences of columns {', '.join(str(i) for i, d in enumerate(delta) if d)} and not the commands",
+                          pipe.config_file, pipe.delta_line or pipe.data_line)
     if pipe.policy_module == "libero_policy":
         return _libero_verdict(r, opi, pipe, g, act_steps, sent)
-    return _other_verdict(r, pipe, g, (dc, do), stats_ok, norm_stats_path)
+    return _other_verdict(r, pipe, g, (dc, do), stats_ok, norm_stats_path) if (dc > do) != (g.close > g.open) or (
+        abs(dc - do) < 0.25 * abs(g.close - g.open)) else _round_trip(r, opi, pipe, g, plain) or _other_verdict(
+        r, pipe, g, (dc, do), stats_ok, norm_stats_path)
+
+
+def _round_trip(r: SetupResult, opi: OpenPI, pipe: PipelineSpec, g: Gripper, plain) -> SetupResult | None:
+    """Every column of the recorded commands must come back out of the policy's Outputs as it went into its Inputs.
+    None when it does."""
+    went_in = np.concatenate([e.action for e in g.episodes])
+    came_out, _ = opi.replay_outputs(pipe, np.concatenate(plain))
+    names = g.episodes[0].names.get("action") or [str(i) for i in range(went_in.shape[1])]
+    n = min(went_in.shape[1], came_out.shape[1])
+    a, b = went_in[:, :n], came_out[:, :n]
+    span = np.ptp(a, axis=0)
+    off = np.flatnonzero(np.abs(a - b).max(axis=0) > np.maximum(0.02 * span, 1e-6 * np.maximum(np.abs(a).max(axis=0), 1)))
+    grips = [c for c in off if is_gripper(names[c]) and span[c] > 0]
+    for c in grips:
+        turned = np.sum((a[:, c] - a[:, c].mean()) * (b[:, c] - b[:, c].mean())) < 0
+        if turned:
+            return r.end("mismatch", f"GRIPPER FLIPPED: '{names[c]}' (column {c}) comes out of {pipe.outputs_cls} the other way "
+                                     f"round than it was recorded.")
+    if len(off):
+        c = int(grips[0] if grips else off[0])
+        more = f", and {len(off) - 1} more column{'s' if len(off) > 2 else ''}" if len(off) > 1 else ""
+        return r.cannot_tell(
+            f"what goes into {pipe.inputs_cls} doesn't come out of {pipe.outputs_cls}: '{names[c]}' (column {c}) was recorded from "
+            f"{_fmt(a[:, c].min())} to {_fmt(a[:, c].max())} and the robot gets {_fmt(b[:, c].min())} to {_fmt(b[:, c].max())}{more}. "
+            f"That is right only if your robot takes another unit than the recording has.")
+    if went_in.shape[1] > n:
+        r.warnings.append(f"{pipe.outputs_cls} sends {n} of the {went_in.shape[1]} recorded action columns: "
+                          f"{', '.join(names[n:])} never reach the robot")
+    return None
 
 
 def _norm_stats(r: SetupResult, pipe: PipelineSpec, g: Gripper, states, actions, path: str) -> bool | None:
@@ -607,7 +651,11 @@ def _norm_stats(r: SetupResult, pipe: PipelineSpec, g: Gripper, states, actions,
     taught = np.concatenate(actions)
     if "mean" in ns.get("action", {}):
         mean, std = ns["action"]["mean"], ns["action"].get("std")
+        width = g.episodes[0].action.shape[1]
         d = min(len(mean), taught.shape[1])
+        if len(mean) < min(width, taught.shape[1]):
+            r.warnings.append(f"norm_stats has {len(mean)} action numbers and this recording has {width}: it belongs to another robot")
+            return False
         gap = np.abs(taught[:, :d].mean(axis=0) - mean[:d])
         raw = np.concatenate([e.action for e in g.episodes])[:, :d].mean(axis=0)
         raw_diff, diff = float(np.max(np.abs(raw - mean[:d]))), float(np.max(gap))
@@ -621,6 +669,14 @@ def _norm_stats(r: SetupResult, pipe: PipelineSpec, g: Gripper, states, actions,
             fits = z <= 3.0
             if not fits:
                 r.warnings.append(f"transformed actions mean differs from norm_stats by {z:.1f} sigma")
+            spread = taught[:, :d].std(axis=0)
+            moves = spread > 1e-3
+            if moves.any():     # one joint may move less here than in the data of a shared file. All of them don't
+                ratio = float(np.median(np.maximum(std[:d], 1e-9)[moves] / spread[moves]))
+                r.data["norm_stats_actions_spread_ratio"] = round(ratio, 3)
+                if not 0.1 <= ratio <= 10:
+                    fits = False
+                    r.warnings.append(f"the spread (std) in norm_stats is {ratio:.3g} times that of the transformed actions")
     if "mean" in ns.get("observation.state", {}):
         mean, state = ns["observation.state"]["mean"], np.concatenate(states)
         d = min(len(mean), state.shape[1])
@@ -662,7 +718,8 @@ def _libero_verdict(r: SetupResult, opi: OpenPI, pipe: PipelineSpec, g: Gripper,
     r.lines.append(f"eval       {how} (LIBERO expects -1 open, +1 close)")
     r.data.update(deploy_close=close, deploy_open=open_)
     if close > 0 > open_:
-        return r.end("ok", "OK: the gripper reaches the model and LIBERO the right way round.")
+        return r.end("ok", "OK: the gripper reaches the model and LIBERO the right way round."
+                     + (f" (not checked: transforms behind {'; '.join(pipe.unread)})" if pipe.unread else ""))
     by = LIBERO_EVAL_REL if sent[0, -1] > 0 > sent[1, -1] else pipe.outputs_cls
     r.fixes.append(f"convert gripper actions to LIBERO convention (-1 open, +1 close) before training with "
                    f"{pipe.config_name}" if np.isclose(close, g.close) and np.isclose(open_, g.open) else
@@ -684,7 +741,8 @@ def _other_verdict(r: SetupResult, pipe: PipelineSpec, g: Gripper, sent: tuple[f
     if stats_ok is False:
         return r.end("mismatch", "NORM STATS MISMATCH: transformed actions do not match the supplied norm_stats.json.")
     checked = ["the gripper comes back out of the policy the way the recording closes it"] if sent is not None else []
-    not_checked = [] if sent is not None else ["gripper direction (no clear grasps; pass --closes-at VALUE)"]
+    not_checked = [f"transforms behind {u}" for u in pipe.unread]
+    not_checked += [] if sent is not None else ["gripper direction (no clear grasps; pass --closes-at VALUE)"]
     if stats_ok:
         checked.append("the transformed actions match the supplied norm_stats.json")
     else:

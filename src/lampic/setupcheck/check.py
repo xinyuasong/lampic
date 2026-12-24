@@ -248,7 +248,7 @@ def _train(r: SetupResult, ov: OpenVLA, reg: Registry, g: Gripper) -> _Taught:
                    f"({OPENVLA.source})")
     r.data.update(key=reg.key, transform=reg.func, registry_line=reg.line, transform_line=reg.def_line,
                   recording_close=g.close, recording_open=g.open, taught_close=close, taught_open=open_,
-                  train_matches_pretrained=t.right_way)
+                  train_matches_pretrained=t.right_way, transform_code=[x.text for x in steps])
     return t
 
 
@@ -319,7 +319,8 @@ def _deploy(r: SetupResult, ov: OpenVLA, taught: _Taught, scale: _Scale, heads: 
                                for h in heads)
                    + f" of {int(taught.clear.sum()):,} frames where the demonstrator's gripper is clearly open or closed")
     r.data.update(robot_close=close, robot_open=open_, end_to_end_ok=d.ok, frame_agreement=d.agree,
-                  deploy_lines=[e.line for e in lines], deploy_file=ov.eval_script)
+                  deploy_lines=[e.line for e in lines],
+                  deploy_code=[e.text for e in lines], deploy_file=ov.eval_script)
     return d
 
 

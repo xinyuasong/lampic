@@ -25,12 +25,12 @@ class _LazyVideo:
 
 
 vd = _LazyVideo()
-from .checks import capture, gripper, integrity, kinematics, norm, split, stats, sync
+from .checks import capture, gripper, integrity, kinematics, norm, person, split, stats, sync
 from .checks import video as video_checks
 from .checks._util import _runs
 from .config import Thresholds
 from .context import Context, build_context
-from .schema import ERROR, INFO, SEVERITY_RANK, WARN, Dataset, Episode, Finding, VideoFeatures
+from .schema import ERROR, INFO, SEVERITY_RANK, WARN, Dataset, Episode, Finding, VideoFeatures, declared_camera_fps
 
 # Quick-look screen (episodes left out of the video sample). Two looks half a second apart show the
 # same picture when their mean gray-level change (0-255, 80x60) is at or below SCREEN_SAME: a repeated
@@ -94,8 +94,22 @@ class AuditResult:
         return any(SEVERITY_RANK[f.severity] >= lim for f in self.findings)
 
 
+def _own_rate(t: np.ndarray, rows: int | None, fps: float, declared: float | None) -> float | None:
+    """The rate of a camera that doesn't take one picture per row (30 a second beside 50 rows), else None. The dataset
+    has to DECLARE that rate, the clock T of the video has to run at it, and the number of pictures has to fit it: a
+    recorder that wrote a picture per row on a wrong clock, or lost two of five, is judged by its rows."""
+    if not (declared and rows and fps > 0) or len(t) < 3 or abs(declared / fps - 1) <= 0.05:
+        return None
+    steps = np.diff(t)
+    steps = steps[steps > 0]
+    if not len(steps) or abs(1 / (float(np.median(steps)) * declared) - 1) > 0.05:
+        return None
+    fits = len(t) <= rows * declared / fps + 2 if declared < fps else len(t) > rows + 2
+    return declared if fits else None
+
+
 def _video_job(args) -> tuple[int, VideoFeatures]:
-    ei, ref, fps, expected, th = args
+    ei, ref, fps, expected, declared, th = args
     dec = vd.decode(ref, fps)
     luma, lstd, diff, flow, cells, coh = vd.frame_signals(dec)
     px, torn = vd.frame_extras(dec)
@@ -106,6 +120,9 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
             if 0 < i < len(flow):
                 flow[i], cells[i], coh[i], px[i] = flow[k - 1], cells[k - 1], coh[k - 1], px[k - 1]
     n = len(dec.t)
+    own_fps = _own_rate(dec.t, expected, fps, declared) if ref.kind == "mp4" else None
+    if own_fps:
+        expected = round(expected * own_fps / fps)
     cand: set[int] = set()
     for k, L in torn[:3]:
         cand.update([k - 1, k, k + L])
@@ -118,7 +135,7 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
         if b - a + 2 >= th.frozen_min_frames:
             cand.update([max(a - 1, 0), (a + b) // 2, b])
     if n > 2:
-        period = 1.0 / fps if ref.kind in ("mp4", "hdf5") else float(np.median(np.diff(dec.t)))
+        period = 1.0 / (own_fps or fps) if ref.kind in ("mp4", "hdf5") else float(np.median(np.diff(dec.t)))
         for i in np.nonzero(np.diff(dec.t) > th.video_gap_periods * period)[0][:3]:
             cand.update([int(i), int(i) + 1])
     thumbs = {i: vd.jpeg(dec.thumbs[i]) for i in sorted(cand) if i < n}
@@ -139,7 +156,7 @@ def _video_job(args) -> tuple[int, VideoFeatures]:
         mean_img = (acc / k).astype(np.float32)
     vf = VideoFeatures(camera=ref.key, kind=ref.kind, t=dec.t, luma=luma, luma_std=lstd, diff=diff,
                        flow=flow, flow_cells=cells, flow_coh=coh, changed_px=px, torn=torn, changing=changing, expected=expected, errors=dec.errors, thumbs=thumbs, strip=strip,
-                       mean_img=mean_img)
+                       mean_img=mean_img, own_fps=own_fps)
     return ei, vf
 
 
@@ -187,39 +204,63 @@ def _camera_names(ds: Dataset) -> list[str]:
     return sorted(names)
 
 
+class OutOfMemory(str):
+    """Why a job failed, when it wasn't the job's fault."""
+
+
 def _try(fn, job) -> tuple:
     try:
         return fn(job), None
     except Exception as e:  # noqa: BLE001  one unreadable video must not lose the others
+        if vd.out_of_memory(e):
+            return None, OutOfMemory("this computer ran out of memory")
         return None, f"{type(e).__name__}: {e}"
+
+
+def _ready() -> None:
+    """Asked of a new worker: it has loaded this module, and with it the video decoder."""
 
 
 def _map_jobs(fn, jobs: list, workers: int, chunksize: int = 1) -> Iterator[tuple]:
     """(result, None), or (None, why it failed), for every job in order, worked out in WORKERS processes.
 
     A job that takes its process down (a crash in the video decoder, out of memory) breaks the whole pool.
-    The next few jobs then run one at a time, which shows the job to blame, and the rest go on as before."""
+    The next few jobs then run one at a time, which shows the job to blame, and the rest go on as before. When none of
+    them is to blame there were too many at once, and half as many go on. So too for a job that ran out of memory."""
     run = functools.partial(_try, fn)
-    done, careful = 0, False
-    while workers > 1 and done < len(jobs):
+    done, careful, blamed, pooled = 0, False, False, workers > 1
+    while pooled and done < len(jobs):
         before, started = done, False
+        alone = careful or workers == 1
         try:
             # spawn, not fork: forking a process that already runs decoder threads can deadlock
-            with ProcessPoolExecutor(max_workers=1 if careful else workers,
+            with ProcessPoolExecutor(max_workers=1 if alone else workers,
                                      mp_context=multiprocessing.get_context("spawn")) as pool:
-                pool.submit(os.getpid).result()
+                pool.submit(_ready).result()
                 started = True
                 batch = jobs[done:done + 3 * workers * chunksize] if careful else jobs[done:]
-                for result in pool.map(run, batch, chunksize=1 if careful else chunksize):
+                results = pool.map(run, batch, chunksize=1 if alone else chunksize)
+                for result in results:
+                    if isinstance(result[1], OutOfMemory):
+                        if not alone:
+                            results.close()        # drops the jobs that have not begun
+                            break
+                        blamed = True
                     yield result
                     done += 1
-            careful = False
+                else:
+                    if careful and not blamed:
+                        workers = max(1, workers // 2)
+                    careful = blamed = False
+                    continue
+            careful = True
         except (BrokenProcessPool, OSError):
             if not started:
                 break       # no worker can start here: do the work in this process
-            if careful and done == before:
+            if alone and done == before:
                 yield None, "the process that read it stopped (out of memory, or a crash in the video decoder)"
                 done += 1
+                blamed = True
             careful = True
     yield from map(run, jobs[done:])
 
@@ -297,6 +338,7 @@ def joint_checks(checks: Checks, ds: Dataset, ctx: Context, th: Thresholds, targ
                  grippers: list[str] | None = None, norm_stats: dict | None = None) -> None:
     """The checks on joints and commands that `audit` and `watch` have in common."""
     checks.run("integrity", integrity.check_frozen_encoder, ds, ctx)
+    checks.run("integrity", integrity.check_hand_updates, ds, ctx)
     checks.run("integrity", integrity.check_marked_missing, ds, ctx)
     checks.run("flat", stats.check_flat, ds, ctx)
     checks.run("flat", norm.check_norm, ds, ctx, norm_stats)
@@ -348,6 +390,9 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         checks_run = ["schema", "integrity"]
     else:
         joint_checks(checks, ds, ctx, th, target, grippers, norm_stats)
+        checks.run("integrity", person.check_hands, ds)
+        checks.run("integrity", person.check_worn_sensors, ds)
+        checks.run("integrity", person.check_worn_poses, ds)
         checks.run("integrity", integrity.check_duplicate_episodes, ds, ctx)
         checks.run("flat", stats.check_stats_file, ds, ctx)
         checks_run = ["schema", "integrity", "flat", "idle", "spikes", "sign", "gripper"]
@@ -412,13 +457,18 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
             vids = [vids[i] for i in pick]
         for ep in vids:
             for ref in ep.videos:
-                jobs.append((ep.index, ref, ep.fps, _expected_pictures(ds.fmt, ep), th))
+                jobs.append((ep.index, ref, ep.fps, _expected_pictures(ds.fmt, ep),
+                             declared_camera_fps(ds.features, ref.key), th))
     if jobs:
         if on_joints_done is not None:
             on_joints_done(list(findings))
         workers = workers or max(1, min(os.cpu_count() or 1, 8))
         for i, ((ei, ref, *_), (got, failed)) in enumerate(zip(jobs, _map_jobs(_video_job, jobs, workers), strict=True), 1):
-            if failed:
+            if isinstance(failed, OutOfMemory):
+                findings.append(Finding("video", "video.not_checked", WARN,
+                                        f"{ref.key}: not checked, because {failed} while reading it. Close other programs, or "
+                                        "try again with --workers 1", episode=ei, camera=ref.key))
+            elif failed:
                 findings.append(Finding("video", "video.decode_error", ERROR,
                                         f"{ref.key}: could not be checked: {failed}", episode=ei, camera=ref.key))
             else:
@@ -444,6 +494,13 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         roles, rf = checks.value("video", video_checks.check_camera_roles, pooled, still_episodes=still, parked=parked,
                             otherwise=({}, []))
         checks.run("video", video_checks.check_video, ds, ctx, videos, th, sees, roles)
+        blind = {e.index for e in ds.episodes if e.state is None and e.action is None} & videos.keys()
+        if blind:
+            checks.run("video", capture.check_frozen_view, ds, {ei: videos[ei] for ei in blind}, th)
+            findings.append(Finding("video", "video.no_joints", INFO,
+                                    f"{len(blind)} episode{'s have' if len(blind) > 1 else ' has'} no joints or commands to "
+                                    "compare the pictures with: a camera that is late, or stuck for a second or two, "
+                                    "can't be found there"))
         # frames lost while recording show up twice: the metadata segment is short (schema) and the
         # decoded video is short (video). The video finding names the cause and where; keep that one.
         lost = {(f.episode, f.camera) for f in findings if f.code == "video.missing_frames"}
@@ -453,9 +510,17 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         findings[:] = [f for f in findings if not (f.code in ("video.missing_frames", "video.dropped_frames")
                                                    and (f.episode, f.camera) in empty)]
         checks.run("video", video_checks.check_camera_swap, pooled)
+        checks.run("video", video_checks.check_frame_rate, ds, videos)
         findings += rf
         checks.run("video", video_checks.check_scene_change, ds, ctx, pooled, th, roles)
-        lf, lag = checks.value("lag", sync.check_lag, ds, ctx, pooled, th, roles, otherwise=([], []))
+        if person.person_data(ds) and any(person.turn_rate(e) for e in ds.episodes if e.index in videos):
+            lf, lag = checks.value("lag", person.check_clock, ds, videos, th, otherwise=([], []))
+            rest = person.not_on_head(pooled, lag)
+            if any(rest.values()):      # cameras that don't ride on the head are judged by the joints, as on a robot
+                lf2, lag2 = checks.value("lag", sync.check_lag, ds, ctx, rest, th, roles, otherwise=([], []))
+                lf, lag = lf + lf2, lag + lag2
+        else:
+            lf, lag = checks.value("lag", sync.check_lag, ds, ctx, pooled, th, roles, otherwise=([], []))
         findings += lf
         checks_run += ["video", "lag"]
     else:

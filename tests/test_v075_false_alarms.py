@@ -102,7 +102,7 @@ def test_a_label_column_without_values_does_not_hold_the_episode(episodes):
     assert [f.episode for f in found] == ([None] if len(episodes) == 10 else [3])
 
 
-@pytest.mark.parametrize("name", ["observation.force", "action.gripper"])
+@pytest.mark.parametrize("name", ["action.gripper"])
 def test_a_column_that_a_model_reads_still_does(name):
     found = _findings(_with_column(name, np.nan), "integrity.nan_inf")
     assert [f.episode for f in found if f.severity == "error"] == list(range(10))

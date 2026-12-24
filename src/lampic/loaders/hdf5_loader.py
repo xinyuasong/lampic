@@ -392,18 +392,23 @@ def _load_episode_group(
             joint_keys.sort(key=lambda k: (1 if "gripper" in k.lower() else 0, k))
             if not joint_keys:
                 joint_keys = [k for k in lowdim if k.startswith("robot") and "vel" not in k]
+            readings = bool(joint_keys)     # by their names. Of the rest, some may not have a row for each frame
             if not joint_keys:
                 joint_keys = [k for k in lowdim if k not in ("object", "timestamps", "timestamp")]
             if joint_keys:
-                lengths = {lowdim[k].shape[0] for k in joint_keys}
-                if len(lengths) == 1:
-                    S = np.concatenate([lowdim[k] for k in joint_keys], axis=1)
-                    snames = []
-                    for k in joint_keys:
-                        d = lowdim[k].shape[1]
-                        snames.extend(f"{k}[{j}]" for j in range(d))
-                    signals["observation.state"] = S
-                    names["observation.state"] = snames
+                rows = {k: lowdim[k].shape[0] for k in joint_keys}
+                if len(set(rows.values())) > 1:
+                    # one row per command is the right length; without commands, the length most of them have
+                    n = len(signals["action"]) if "action" in signals else None
+                    if n not in rows.values():
+                        n = max(rows.values(), key=lambda m: (list(rows.values()).count(m), m))
+                    joint_keys = [k for k in joint_keys if rows[k] == n]
+                    if readings:
+                        findings.append(Finding(
+                            "schema", "schema.shape_mismatch", ERROR,
+                            f"signal lengths disagree: {rows}. Only those with {n} rows were checked", episode=ep_index))
+                signals["observation.state"] = np.concatenate([lowdim[k] for k in joint_keys], axis=1)
+                names["observation.state"] = [f"{k}[{j}]" for k in joint_keys for j in range(lowdim[k].shape[1])]
 
     # Optional auxiliary signals (qvel, effort)
     for path_key, feat_name in _AUX_SIGNALS:

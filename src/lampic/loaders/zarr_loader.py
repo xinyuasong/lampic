@@ -24,8 +24,10 @@ import numpy as np
 
 from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding
 
-# image-like arrays are skipped: UMI stores JPEG-XL frames, Push-T raw float images
-_MAX_LOWDIM = 64
+# image-like arrays are skipped: UMI stores JPEG-XL frames, Push-T raw float images. A joint reading or a command has
+# one row of numbers per frame, and a humanoid with hands has more of them than anything else that small.
+_MAX_LOWDIM, _MAX_JOINTS = 64, 512
+_READING = re.compile(r"(qpos|joint|eef|gripper|state|agent_pos|proprio)")
 _SKIP = re.compile(r"(demo_(start|end)_pose|timestamp)$")
 
 
@@ -235,8 +237,13 @@ def load_zarr(path: str, episodes=None, max_episodes=None, fps: float | None = N
     starts = np.concatenate([[0], ends[:-1]])
     keys = store.arrays("data")
     metas = {k: json.loads(store.get(f"data/{k}/.zarray")) for k in keys}
-    lowdim = [k for k in keys if int(np.prod(metas[k]["shape"][1:] or [1])) <= _MAX_LOWDIM
-              and np.dtype(metas[k]["dtype"]).kind in "fiub" and not _SKIP.search(k)]
+
+    def is_lowdim(k: str) -> bool:
+        shape, moves = metas[k]["shape"], k == "action" or _READING.search(k)
+        return (int(np.prod(shape[1:] or [1])) <= (_MAX_JOINTS if moves and len(shape) == 2 else _MAX_LOWDIM)
+                and np.dtype(metas[k]["dtype"]).kind in "fiub" and not _SKIP.search(k))
+
+    lowdim = [k for k in keys if is_lowdim(k)]
     images = [k for k in keys if k not in lowdim and len(metas[k]["shape"]) >= 3]
     guessed = _guess_fps(keys, root)
     rate = fps or guessed
@@ -247,11 +254,19 @@ def load_zarr(path: str, episodes=None, max_episodes=None, fps: float | None = N
     if images:
         findings.append(Finding("schema", "schema.zarr", INFO,
                                 f"camera arrays not decoded for Zarr yet: {', '.join(images)} (video checks skipped)"))
+    if unread := [f"{k} ({' x '.join(map(str, metas[k]['shape']))})" for k in keys
+                  if k not in lowdim and k not in images and not _SKIP.search(k)]:
+        findings.append(Finding("schema", "schema.not_checked", WARN if "action" in keys and "action" not in lowdim else INFO,
+                                f"not read, so not checked: {', '.join(unread)}. Lampic reads one row of numbers per frame"))
     if "action" in keys:
-        state_keys = ["state"] if "state" in lowdim else [k for k in lowdim if k not in ("action",) and
-                                                          re.search(r"(qpos|joint|eef|gripper|state)", k)]
+        state_keys = ["state"] if "state" in lowdim else [k for k in lowdim if k != "action" and _READING.search(k)]
+        if not state_keys:
+            others = [k for k in lowdim if k != "action"]
+            findings.append(Finding("schema", "schema.no_state", WARN,
+                                    "no array is named like a joint reading (state, qpos, agent_pos, eef, gripper), so the "
+                                    "robot's state was not checked" + (f". The other arrays are {', '.join(others)}" if others else "")))
     else:
-        state_keys = [k for k in lowdim if re.search(r"(qpos|joint|eef|gripper|state)", k)]
+        state_keys = [k for k in lowdim if _READING.search(k)]
         findings.append(Finding("schema", "schema.zarr", INFO,
                                 "no 'action' array (UMI stores poses only; actions are derived at training time): "
                                 "command-vs-state checks skipped"))
@@ -329,6 +344,10 @@ def load_zarr(path: str, episodes=None, max_episodes=None, fps: float | None = N
         return [k] if width == 1 else [f"{k}[{j}]" for j in range(width)]
 
     total = min((int(metas[k]["shape"][0]) for k in lowdim), default=0)
+    if (last := int(ends.max(initial=0))) < total:
+        findings.append(Finding("schema", "schema.not_checked", WARN,
+                                f"the data has {total} rows, but the last episode in meta/episode_ends stops at row {last}: "
+                                f"the {total - last} rows after it belong to no episode and were not checked"))
     eps: list[Episode] = []
     for i in ids:
         n = int(ends[i] - starts[i])

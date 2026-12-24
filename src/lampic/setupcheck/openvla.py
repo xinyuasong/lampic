@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .evalpath import Edit, EvalPath
-from .pyreplay import Module, Replayer, StandIn, Step, Unsupported, relative
+from .pyreplay import Module, Replayer, StandIn, Step, Unsupported, body_hash, relative, stored
 
 TRANSFORMS = "prismatic/vla/datasets/rlds/oxe/transforms.py"
 DATA_UTILS = "prismatic/vla/datasets/rlds/utils/data_utils.py"
@@ -74,6 +74,9 @@ def _bool_list(node):
 
 NATIVES = {"binarize_gripper_actions": binarize_gripper_actions,
            "rel2abs_gripper_actions": rel2abs_gripper_actions}
+# The published functions that the two above stand for (body_hash). An edited one is not them.
+PUBLISHED = {"binarize_gripper_actions": "c7404d5efde4c341", "rel2abs_gripper_actions": "655c71c80469f17d"}
+REGISTRY = "OXE_STANDARDIZATION_TRANSFORMS"
 
 
 @dataclass
@@ -93,6 +96,8 @@ class OpenVLA:
             raise FileNotFoundError(f"not an OpenVLA checkout (missing {', '.join(missing)}): {repo}")
         self.transforms = self._read(TRANSFORMS)
         self.data_utils = self._read(DATA_UTILS)
+        self.natives = {n: f for n, f in NATIVES.items() if all(
+            body_hash(m.funcs[n]) == PUBLISHED[n] for m in (self.transforms, self.data_utils) if n in m.funcs)}
         self.env = env
         script = EVAL_SCRIPTS.get(env or "")
         self.eval_script = script if script and self._has(script) else None
@@ -161,52 +166,85 @@ class OpenVLA:
 
     # ---- train side
     def registry(self) -> dict[str, Registry]:
+        """What each dataset key stands for once the file has been read to its end."""
         out: dict[str, Registry] = {}
-        for node in ast.walk(self.transforms.tree):
-            if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "OXE_STANDARDIZATION_TRANSFORMS"
-                                                    for t in node.targets) and isinstance(node.value, ast.Dict):
-                for k, v in zip(node.value.keys, node.value.values, strict=False):
-                    if isinstance(k, ast.Constant) and isinstance(v, ast.Name):
-                        fn = self.transforms.funcs.get(v.id)
-                        out[k.value] = Registry(k.value, v.id, self.rel(self.transforms.path), k.lineno,
-                                                fn.lineno if fn else 0)
+        rel, m = self.rel(self.transforms.path), self.transforms
+
+        def put(k: ast.expr | None, v: ast.expr) -> None:
+            if not isinstance(k, ast.Constant):
+                raise Unsupported(f"this line, which adds to {REGISTRY}", rel, v.lineno)
+            fn = m.funcs.get(v.id) if isinstance(v, ast.Name) else None
+            out[k.value] = Registry(k.value, ast.unparse(v), rel, k.lineno, fn.lineno if fn else 0)
+
+        for st in m.tree.body:
+            if REGISTRY not in stored(st) and not (isinstance(st, ast.Expr) and REGISTRY in ast.unparse(st)):
+                continue
+            target = st.targets[0] if isinstance(st, ast.Assign) else getattr(st, "target", None)
+            call = st.value if isinstance(st, ast.Expr) else None
+            if isinstance(target, ast.Name) and isinstance(st.value, ast.Dict):
+                if not isinstance(st, ast.AugAssign):
+                    out.clear()
+                table = st.value
+            elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                put(target.slice, st.value)
+                continue
+            elif isinstance(call, ast.Call) and ast.unparse(call.func) == f"{REGISTRY}.update" and len(call.args) == 1 \
+                    and not call.keywords and isinstance(call.args[0], ast.Dict):
+                table = call.args[0]
+            else:
+                raise Unsupported(f"this line, which changes {REGISTRY}", rel, st.lineno)
+            for k, v in zip(table.keys, table.values, strict=True):
+                put(k, v)
         return out
 
     def train_gripper(self, key: str, action: np.ndarray, state: np.ndarray | None) -> tuple[np.ndarray, list[Step]]:
+        out, steps = self.train_action(key, action, state)
+        return out[:, -1], steps
+
+    def train_action(self, key: str, action: np.ndarray, state: np.ndarray | None) -> tuple[np.ndarray, list[Step]]:
+        """What the model is taught, every column of it, and the lines that made it."""
         reg = self.registry().get(key)
         if reg is None:
             raise KeyError(key)
-        rp = Replayer([self.transforms, self.data_utils], NATIVES)
+        fn = self.transforms.funcs.get(reg.func)
+        if fn is None:
+            raise Unsupported(f"{reg.func}, which is not a function of this file", reg.file, reg.line)
+        rp = Replayer([self.transforms, self.data_utils], self.natives, tensors=True)
         traj = {"action": np.array(action, dtype=np.float64),
                 "observation": {} if state is None else {"state": np.array(state, dtype=np.float64)}}
-        rp.call_function(reg.func, [traj])
+        traj = rp.call_function(reg.func, [traj])      # the pipeline goes on with what it returns
+        if not isinstance(traj, dict) or not isinstance(traj.get("action"), np.ndarray):
+            raise Unsupported(f'{reg.func}(), which returns no trajectory with an "action"', reg.file, reg.def_line)
         out = np.asarray(traj["action"], dtype=np.float64)
         if out.ndim != 2:
             raise Unsupported("an action that is not a 2-D array after the transform", reg.file, reg.def_line)
         if len(out) != len(action) or not np.isfinite(out[:, -1]).all():
             raise Unsupported("a transform that drops frames or gives a gripper value that is not a number",
                               reg.file, reg.def_line)
-        fn = self.transforms.funcs[reg.func]
         end = max(getattr(n, "lineno", 0) for n in ast.walk(fn))
         steps, seen = [], set()
         for s in rp.steps:
             if s.file == self.transforms.path and fn.lineno <= s.line <= end and (s.line, s.text) not in seen:
                 seen.add((s.line, s.text))
                 steps.append(s)
-        return out[:, -1], steps
+        return out, steps
 
     # ---- deploy side
     def deploy_edits(self, value: float, width: int = 7) -> tuple[float, list[Edit]]:
         """(the gripper command env.step() gets when the model says VALUE, the lines that made it)."""
+        a = np.zeros(width)
+        a[-1] = value
+        out, edits = self.deploy_action(a)
+        return float(out[-1]), edits
+
+    def deploy_action(self, action: np.ndarray) -> tuple[np.ndarray, list[Edit]]:
+        """(what env.step() gets when the model says ACTION, the lines that made it)."""
         if self._path is None:
             assert self.eval_script is not None
             helpers = [m for m in [self._opt(ROBOT_UTILS)] if m is not None]
             cfg = StandIn(model_family="openvla")
-            self._path = EvalPath(self._read(self.eval_script), helpers, {"cfg": cfg, "args": cfg}, NATIVES)
-        a = np.zeros(width)
-        a[-1] = value
-        out, edits = self._path.run(a)
-        return float(out[-1]), edits
+            self._path = EvalPath(self._read(self.eval_script), helpers, {"cfg": cfg, "args": cfg}, self.natives)
+        return self._path.run(np.array(action, dtype=np.float64))
 
     def deploy(self, values: np.ndarray, most: int = 2000) -> np.ndarray:
         """The gripper command for each of VALUES. The script handles one action at a time, so each different value

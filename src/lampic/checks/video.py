@@ -111,6 +111,14 @@ def locate_slip(starts: list[int], px: np.ndarray, miss: int, fps: float) -> dic
     return best[1] if best else None
 
 
+def another_changes(vfs: list[VideoFeatures], vf: VideoFeatures, when: np.ndarray, th: Thresholds) -> str | None:
+    """A camera of the same episode whose picture keeps changing at the times WHEN, in which VF repeats one."""
+    for v2 in vfs:
+        if v2 is not vf and len(v2.t) >= 3 and np.mean(v2.diff[_robot_frame(v2.t, when)] > 2 * th.frozen_diff) >= 0.8:
+            return v2.camera
+    return None
+
+
 def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
                 th: Thresholds, sees_motion: dict[str, bool],
                 roles: dict[str, str] | None = None) -> list[Finding]:
@@ -120,7 +128,7 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
     for ei, vfs in videos.items():
         ep = eps[ei]
         motion = ctx.motion.get(ei, np.zeros(ep.length))
-        starts = movement_starts(ep, ctx) if any(v.expected and v.expected > len(v.t) for v in vfs) else None
+        starts = movement_starts(ep, ctx) if any(v.expected and v.expected > len(v.t) and not v.own_fps for v in vfs) else None
         for vf in vfs:
             cam = vf.camera
             if vf.torn:
@@ -143,7 +151,17 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                                    episode=ei, camera=cam))
                 continue
             # frame count vs joint rows
-            if vf.expected:
+            if vf.expected and vf.own_fps:
+                miss = vf.expected - n
+                if abs(miss) >= 3:          # up to 2: the camera starts and stops a little beside the rows
+                    lost = miss > 0
+                    out.append(Finding("video", "video.missing_frames" if lost else "video.extra_frames",
+                                       ERROR if lost else WARN,
+                                       f"{cam}: {n} video frames for {ep.length / ep.fps:.1f} s at {vf.own_fps:g} pictures a "
+                                       f"second ({abs(miss)} {'missing' if lost else 'extra'})"
+                                       + (": frames and joints misalign" if lost else ""),
+                                       episode=ei, camera=cam, value=float(abs(miss))))
+            elif vf.expected:
                 miss = vf.expected - n
                 gaps_in_t = n > 2 and bool(np.any(np.diff(vf.t) > th.video_gap_periods / max(ep.fps, 1e-9)))
                 if miss > 0 and not gaps_in_t:
@@ -265,14 +283,7 @@ def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]
                     # still scene can repeat for a moment, so this needs a longer run.
                     if L / cam_fps < th.frozen_still_s:
                         continue
-                    other = None
-                    for v2 in vfs:
-                        if v2 is vf or len(v2.t) < 3:
-                            continue
-                        j = _robot_frame(v2.t, vf.t[a0: b + 1])
-                        if np.mean(v2.diff[j] > 2 * th.frozen_diff) >= 0.8:
-                            other = v2.camera
-                            break
+                    other = another_changes(vfs, vf, vf.t[a0: b + 1], th)
                     if other is None:
                         continue
                     why = f"{other} keeps changing"
@@ -477,6 +488,31 @@ def camera_sees_motion(ctx: Context, videos: dict[int, list[VideoFeatures]], ds:
                 rates.setdefault(vf.camera, []).append(float((mv & ok & keep & same).sum()) / n)
     return {c: n >= 50 and bool(rates.get(c)) and float(np.median(rates[c])) < 0.02
             for c, n in moving_frames.items()}
+
+
+def check_frame_rate(ds: Dataset, videos: dict[int, list[VideoFeatures]]) -> list[Finding]:
+    """A camera with a rate of its own loses nothing, but LeRobot's loader wants a picture within 0.1 ms of every row."""
+    eps = {e.index: e for e in ds.episodes}
+    off: dict[str, tuple[float, float]] = {}
+    for ei, vfs in videos.items():
+        for vf in vfs:
+            if vf.own_fps:
+                t = eps[ei].t
+                away = np.abs(vf.t[_robot_frame(vf.t, t)] - t)
+                away = away[away <= 1.0 / vf.own_fps]        # further away: a picture is missing, which has its own finding
+                off[vf.camera] = (vf.own_fps, max(off.get(vf.camera, (0.0, 0.0))[1], float(away.max(initial=0.0))))
+    out = []
+    for own in sorted({r for r, s in off.values() if s > 1e-4}):
+        cams = sorted(c for c, (r, s) in off.items() if r == own and s > 1e-4)
+        seen = max(off[c][1] for c in cams)
+        need = max(seen, 0.5 / own)      # half a picture, which an episode that wasn't looked at can reach
+        out.append(Finding(
+            "video", "video.frame_rate", WARN,
+            f"{', '.join(cams)}: {own:g} pictures a second beside {ds.fps:g} rows, so a row is up to {1000 * seen:.0f} ms away "
+            f"from its picture. LeRobot's loader stops there with FrameTimestampError: train with tolerance_s="
+            f"{np.ceil(need * 200 - 1e-6) / 200:g}, or let `lampic export` write one picture per row",
+            camera=cams[0] if len(cams) == 1 else None, value=seen))
+    return out
 
 
 def check_camera_swap(videos: dict[int, list[VideoFeatures]], min_episodes: int = 5) -> list[Finding]:

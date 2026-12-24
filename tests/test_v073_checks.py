@@ -128,7 +128,7 @@ def test_videos_are_read_here_when_no_worker_can_start(monkeypatch):
 
 def test_video_that_stops_its_reader_is_reported(monkeypatch):
     def reader(job):
-        raise MemoryError("too big")
+        raise RuntimeError("too big")
 
     monkeypatch.setattr(engine, "_video_job", reader)
     eps = [_arm(i) for i in range(5)]

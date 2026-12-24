@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 
-from ..context import Context, lone_motion, travelling
-from ..schema import ERROR, INFO, WARN, Dataset, Finding
-from ._util import model_input
+from ..context import Context, lone_motion, position_columns, travelling
+from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding
+from ._util import _runs, model_input
+from .person import carried, person_data
 
 
 def check_flat(ds: Dataset, ctx: Context) -> list[Finding]:
@@ -107,6 +110,16 @@ def nonfinite_stats(feat: str, st: dict, names: list[str], where: str) -> list[F
         for j in np.nonzero(~np.isfinite(x))[0]:
             bad.setdefault(int(j), []).append(key)
     channel = {j: names[j] if j < len(names) else f"{feat}[{j}]" for j in bad}
+    if len(bad) > 4:        # a whole table without numbers, such as the second person in a set with one: say it once
+        alike: dict[tuple, np.ndarray] = {}
+        for j, keys in bad.items():
+            alike.setdefault(tuple(keys), np.zeros(max(bad) + 1, dtype=bool))[j] = True
+        what = "; ".join(f"{', '.join(keys)} of channel " + ", ".join(f"{a}-{b}" if b > a else f"{a}" for a, b in _runs(at))
+                         for keys, at in alike.items())
+        return [Finding("flat", "flat.nonfinite_stats", ERROR,
+                        f"{where} {feat} is NaN or infinite in {len(bad)} of its channels, counted from 0 ({what}): normalising with it "
+                        f"turns these channels into NaN or 0 on every frame. Recompute the stats, or drop the channels if they hold "
+                        f"no readings", joint=channel[min(bad)], value=float(len(bad)))]
     return [Finding("flat", "flat.nonfinite_stats", ERROR,
                     f"{where} {feat} '{channel[j]}' has a {', '.join(keys)} that is NaN or infinite: normalising with it "
                     f"turns this channel into NaN or 0 on every frame. Recompute the stats", joint=channel[j])
@@ -116,9 +129,45 @@ def nonfinite_stats(feat: str, st: dict, names: list[str], where: str) -> list[F
 RL_BOOKKEEPING = {"discrete_penalty", "reward", "done", "success", "is_terminal", "is_first", "is_last"}
 
 
+def _at_rest(ep: Episode, ctx: Context, travels: dict[str, np.ndarray], end: bool, tol: float = 0.02) -> int:
+    """How many frames at the start (END: at the end) every joint stays within TOL of its range from where it rests. An arm
+    that creeps by a few thousandths of a radian per frame passes the test of steps, but over seconds it goes somewhere."""
+    feat = "observation.state" if ep.state is not None else "action"
+    x, sc = ctx.readings(ep, feat), ctx.scales.get(feat, [])
+    w = min(len(travels.get(feat, ())), x.shape[1])
+    cols = np.nonzero(travels[feat][:w] & position_columns(ep.names.get(feat), x.shape[1])[:w])[0] if w else []
+    if not len(cols):
+        return len(x)
+    k = max(1, int(round(0.2 * ep.fps)))        # a mean over 0.2 s, so one wrong reading does not end the rest
+    y = np.pad(x[:, cols], ((k // 2, k - 1 - k // 2), (0, 0)), mode="edge")
+    y = np.lib.stride_tricks.sliding_window_view(y, k, axis=0).mean(axis=-1)
+    y = y[::-1] if end else y
+    first = y[np.argmax(np.isfinite(y), axis=0), np.arange(y.shape[1])]     # where it rests, also when the first readings are missing
+    away = (np.abs(y - first) > tol * np.array([sc[j].range for j in cols])).any(axis=1)
+    # leaving and coming back within half a second is a wrong reading or a twitch
+    return next((a for a, b in _runs(away) if b - a + 1 >= 0.5 * ep.fps or b == len(away) - 1), len(x))
+
+
+def _extent(ep: Episode, ctx: Context, travels: dict[str, np.ndarray]) -> float:
+    """How far the busiest joint goes in this episode, as a share of its range. A jump in one row is not a way it went."""
+    feat = "observation.state" if ep.state is not None else "action"
+    x, sc = ctx.readings(ep, feat), ctx.scales.get(feat, [])
+    if x is None or len(x) < 2:
+        return 0.0
+    w = min(len(travels.get(feat, ())), x.shape[1])
+    cols = np.nonzero(travels[feat][:w] & position_columns(ep.names.get(feat), x.shape[1])[:w])[0] if w else []
+    far = []
+    for j in cols:
+        d = np.diff(x[np.isfinite(x[:, j]), j])
+        d = d[np.abs(d) <= max(10 * sc[j].dabs_p99, 0.1 * sc[j].range)]
+        far.append(np.ptp(np.cumsum(d)) / sc[j].range if len(d) else 0.0)
+    return float(max(far, default=0.0))
+
+
 def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: float = 2.0,
                min_tail_frac: float = 0.25, max_idle_share: float = 0.5) -> list[Finding]:
     out = []
+    person = person_data(ds)
     n_idle = n_all = 0
     travels = {f: travelling(ds, ctx, f) for f in ("observation.state", "action") if f in ctx.scales}
     for ep in ds.episodes:
@@ -135,6 +184,9 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
         k = max(1, int(round(0.2 * ep.fps)))
         ms = np.convolve(m, np.ones(k) / k)[(k - 1) // 2:][:len(m)]
         idle = (ms < deadband) & ~ctx.unseen(ep)   # nothing found in view is not "standing still"
+        moving = carried(ep) if person else None
+        if moving is not None:
+            idle &= ~moving   # the state holds only how far the grippers are open: where they go is in other columns
         base = getattr(ctx, "base", {}).get(ep.index)
         if base is not None and len(base) == len(idle):
             idle &= ~base   # a mobile base driving (constant velocity command) is not waiting
@@ -150,7 +202,8 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
                                "robot moves here, but many times slower than in the rest of the dataset: a policy trained "
                                "on both learns two speeds for one move", episode=ep.index, value=float(np.mean(slow))))
             continue
-        if frac_idle > 0.9 and moving_s < 2.0:
+        if frac_idle > 0.9 and moving_s < 2.0 and not (moving_s >= 1.0 and _extent(ep, ctx, travels) >= 0.25):
+            # one short reach at the end of a long wait is a task. Takes in which nothing happened go under 1% of the range
             out.append(Finding("idle", "idle.dead_episode", ERROR,
                                f"robot is still for {100 * frac_idle:.0f}% of the episode: nothing was demonstrated",
                                episode=ep.index, value=frac_idle))
@@ -158,14 +211,18 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
         if frac_idle > 0.9:
             # long episodes where the robot waits between short moves (a policy thinking, an operator
             # pausing): there IS a demonstration, it is just mostly waiting. Say so; don't quarantine.
+            long = f"{n / ep.fps / 60:.1f}-minute" if n / ep.fps >= 60 else f"{n / ep.fps:.0f}-second"
             out.append(Finding("idle", "idle.mostly_still", WARN,
-                               f"robot moves for only {moving_s:.0f} s of this {n / ep.fps / 60:.1f}-minute episode "
+                               f"robot moves for only {moving_s:.0f} s of this {long} episode "
                                f"({100 * frac_idle:.0f}% waiting): trim the waits before training, or the policy "
                                f"mostly learns to stand still",
                                episode=ep.index, value=frac_idle))
             continue
         lead = int(np.argmax(~idle)) if (~idle).any() else n
         trail = int(np.argmax(~idle[::-1])) if (~idle).any() else n
+        # still by where it is, not only by its steps. An arm that sags under a command that rests is waiting too
+        told = [ep] if ep.action is None or ep.state is None else [ep, dataclasses.replace(ep, signals={"action": ep.action})]
+        lead, trail = (min(L, max(_at_rest(e, ctx, travels, end) for e in told)) for L, end in ((lead, False), (trail, True)))
         for name, L, rng in (("leading", lead, (0, lead - 1)), ("trailing", trail, (n - trail, n - 1))):
             secs = L / ep.fps
             if L > 0 and (secs >= min_tail_s or (L / n >= min_tail_frac and secs >= 0.5)):

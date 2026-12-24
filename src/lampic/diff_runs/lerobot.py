@@ -70,8 +70,10 @@ class LeRobotRun:
     model_config: dict[str, Any]
     stated: dict[str, Any]                      # the run file
     slots: dict[str, str]                       # model input -> camera that feeds it
+    others: dict[str, str]                      # the same for what is no picture, where the rename map says so
     rename_map: dict[str, str]
     rename_source: str
+    dataset_at: str | None                      # the folder the run file means, or the name on the Hub
     dataset_keys: list[str]                     # empty: not known
     task: TaskText
     processors: list[dict[str, Any]] | None     # None: the checkpoint has no processor files
@@ -312,6 +314,7 @@ def resolve(run: RunFile) -> LeRobotRun:
     feeds = {slot: camera for camera, slot in rename.items()}
     slots = {s: feeds.get(s, s) for s, v in sorted(policy.input_features.items())
              if (isinstance(v, dict) and v.get("type") == "VISUAL") or s.startswith("observation.images.")}
+    others = {slot: column for slot, column in sorted(feeds.items()) if slot not in slots and slot != column}
     steps, step_source, files = _processors(name, revision)
     stats, stats_source = _norm_stats(name, revision, files)
     train, model = (_read_model_json(name, f, revision=revision) for f in ("train_config.json", "config.json"))
@@ -319,9 +322,9 @@ def resolve(run: RunFile) -> LeRobotRun:
         name=run.get("name") or name, policy=name, policy_type=policy.policy_type, sha=sha,
         checkpoint_source=f"{name}/config.json" if sha == "local" else f"HF model_info + {name}/config.json", weights=weights,
         train_config=train if isinstance(train, dict) else None, model_config=model if isinstance(model, dict) else {},
-        stated=run.stated, slots=slots, rename_map=rename,
+        stated=run.stated, slots=slots, others=others, rename_map=rename,
         rename_source="stated in run file (rename_map)" if "rename_map" in run.stated else f"{name}/policy_preprocessor.json",
-        dataset_keys=keys, task=_tasks(run, policy, dataset), processors=steps, processor_source=step_source, stats=stats,
+        dataset_at=run.identity("dataset"), dataset_keys=keys, task=_tasks(run, policy, dataset), processors=steps, processor_source=step_source, stats=stats,
         stats_source=stats_source, train_dataset=policy.train_dataset_id, train_revision=policy.train_dataset_revision,
         camera_strips=_camera_strips(run, slots, dataset))
 
@@ -373,12 +376,26 @@ def _camera_row(g: LeRobotRun, b: LeRobotRun) -> Row:
                None if same else f"Use --rename_map '{json.dumps(g.rename_map)}'")
 
 
+def _other_input_row(g: LeRobotRun, b: LeRobotRun) -> Row | None:
+    if not g.others and not b.others:
+        return None
+    slots = sorted({*g.others, *b.others})
+    good, bad = (", ".join(f"{s} <- {r.others.get(s, s)}" for s in slots) for r in (g, b))
+    same = g.others == b.others
+    return Row("Other inputs", good, bad, SAME if same else DIFFERS, both_sources(g.rename_source, b.rename_source),
+               None if same else f"Use --rename_map '{json.dumps(g.rename_map)}'")
+
+
 def _input_dataset_row(g: LeRobotRun, b: LeRobotRun) -> Row | None:
     sides = [(r.stated.get("dataset"), r.stated.get("revision")) for r in (g, b)]
     if not any(name for name, _ in sides):
         return None
-    good, bad = (f"{n}" + (f" @ {rev}" if rev else "") if n else "not stated" for n, rev in sides)
-    status = NOT_COMPARED if not all(n for n, _ in sides) else SAME if sides[0] == sides[1] else DIFFERS
+    where = [r.dataset_at if name else None for r, (name, _) in zip((g, b), sides, strict=True)]
+    one_name = sides[0][0] == sides[1][0] and where[0] != where[1]      # two folders: say which
+    good, bad = (f"{at if one_name else n}" + (f" @ {rev}" if rev else "") if n else "not stated"
+                 for (n, rev), at in zip(sides, where, strict=True))
+    status = (NOT_COMPARED if not all(where) else
+              SAME if where[0] == where[1] and sides[0][1] == sides[1][1] else DIFFERS)
     return Row("Input dataset", good, bad, status, "stated in run file",
                f"Feed the bad run from {good}." if status == DIFFERS else None)
 
@@ -438,8 +455,26 @@ def _processor_row(g: LeRobotRun, b: LeRobotRun) -> Row:
                "Match the preprocessor and postprocessor steps to the good run's checkpoint.")
 
 
-def _stats_differ(g: dict[str, np.ndarray], b: dict[str, np.ndarray]) -> tuple[str, str] | None:
-    """Where two sets of stats of one feature are furthest apart, for the good and the bad run. None: nowhere."""
+_USED_BY = {"IDENTITY": (), "MEAN_STD": ("mean", "std"), "MIN_MAX": ("min", "max"), "QUANTILES": ("q01", "q99"),
+            "QUANTILE10": ("q10", "q90")}
+
+
+def _scaled_with(feature: str, *runs: LeRobotRun) -> set[str]:
+    """The stats that the processors of these runs scale FEATURE with. The files often hold more: other versions of
+    LeRobot write more of them."""
+    out: set[str] = set()
+    for config in (st["config"] for r in runs for st in r.processors or []):
+        features, modes = config.get("features"), config.get("norm_map")
+        if isinstance(features, dict) and isinstance(modes, dict) and isinstance(features.get(feature), dict):
+            out.update(_USED_BY.get(str(modes.get(features[feature].get("type"), "IDENTITY")), _STATS))
+    return out or {"mean", "std", "min", "max"}
+
+
+def _stats_differ(g: dict[str, np.ndarray], b: dict[str, np.ndarray], used: set[str]) -> tuple[str, str] | None:
+    """Where two sets of stats of one feature are furthest apart, for the good and the bad run. None: nowhere.
+    USED: those that must be there on both sides."""
+    if missing := sorted((g.keys() ^ b.keys()) & used):
+        return tuple(f"{'has' if missing[0] in side else 'has no'} {missing[0]}" for side in (g, b))
     worst = (0.0, "", "")
     for stat in sorted(g.keys() & b.keys()):
         x, y = np.atleast_1d(g[stat]), np.atleast_1d(b[stat])
@@ -448,8 +483,9 @@ def _stats_differ(g: dict[str, np.ndarray], b: dict[str, np.ndarray]) -> tuple[s
         size = np.maximum(np.abs(x), np.abs(y))
         if (std := g.get("std")) is not None and np.shape(std) == x.shape:
             size = np.maximum(size, np.abs(std))        # a mean near 0 is judged against the spread
-        gap = np.where((x == y) | (np.isnan(x) & np.isnan(y)), 0.0, np.nan_to_num(np.abs(x - y), nan=np.inf))
-        gap = np.where(gap <= 1e-5 * size, 0.0, gap)
+        gap = np.where((x == y) | (np.isnan(x) & np.isnan(y)), 0.0, np.abs(x - y))
+        gap = np.where(np.isnan(gap), np.inf, gap)
+        gap = np.where(np.isfinite(gap) & (gap <= 1e-5 * size), 0.0, gap)
         if gap.size and gap.max() > worst[0]:
             i = np.unravel_index(int(gap.argmax()), gap.shape)
             at = f"{stat}[{', '.join(map(str, i))}]"
@@ -466,10 +502,16 @@ def _stats_row(g: LeRobotRun, b: LeRobotRun) -> Row:
     if not g.stats or not b.stats:
         return Row("Normalization stats", features(g), features(b), NOT_COMPARED if g.stats or b.stats else NOT_AVAILABLE, source)
     good, bad = [], []
+    for label in sorted(g.stats.keys() ^ b.stats.keys()):
+        what = "stats for the model's output" if label else "stats for the model's input"
+        for side, r in ((good, g), (bad, b)):
+            side.append(what if label in r.stats else f"no {what}")
+    if good and (g.processors is None or b.processors is None):     # an older checkpoint keeps them elsewhere
+        return Row("Normalization stats", listed(good), listed(bad), NOT_COMPARED, source)
     for label in sorted(g.stats.keys() & b.stats.keys()):
         x, y = g.stats[label], b.stats[label]
         for f in sorted({*x, *y}):
-            at = _stats_differ(x[f], y[f]) if f in x and f in y else ("has stats" if f in x else "no stats",
+            at = _stats_differ(x[f], y[f], _scaled_with(f, g, b)) if f in x and f in y else ("has stats" if f in x else "no stats",
                                                                      "has stats" if f in y else "no stats")
             if at and not (label and f"{f} {at[1]}" in bad):        # the output side often repeats the input side
                 good.append(f"{label}{f} {at[0]}")
@@ -545,7 +587,7 @@ _COPY_OF = {"policy.optimizer_lr": "optimizer.lr", "policy.optimizer_betas": "op
             "policy.optimizer_grad_clip_norm": "optimizer.grad_clip_norm",
             "policy.scheduler_warmup_steps": "scheduler.num_warmup_steps",
             "policy.scheduler_decay_steps": "scheduler.num_decay_steps", "policy.scheduler_decay_lr": "scheduler.decay_lr"}
-_SHOWN_AS = {"rename_map": "Camera mapping", "policy.normalization_mapping": "Processors"}
+_SHOWN_AS = {"rename_map": {"Camera mapping", "Other inputs"}, "policy.normalization_mapping": {"Processors"}}
 _WHOLE = ("rename_map", "policy.input_features", "policy.output_features", "policy.normalization_mapping",
           "dataset.image_transforms.tfs", "env.features", "env.features_map")
 _BOOKKEEPING = {"output_dir", "job_name", "dataset.root", "checkpoint_path", "log_freq", "save_freq", "device", "wandb",
@@ -627,7 +669,7 @@ def _other_rows(g: LeRobotRun, b: LeRobotRun, shown: set[str]) -> tuple[list[Row
             if file == "train_config.json":
                 bookkeeping.append({"setting": key, "good": fmt(x), "bad": fmt(y), "source": f"{file}: {key}"})
         elif ((file == "config.json" and same_as(full, x, y)) or same_as(_COPY_OF.get(full, ""), x, y)
-              or _SHOWN_AS.get(full) in shown):
+              or _SHOWN_AS.get(full, set()) & shown):
             continue
         elif x is MISSING or y is MISSING:
             one_sided.append((key if file == "train_config.json" else f"config.json: {key}", x, y))
@@ -648,7 +690,7 @@ def _other_rows(g: LeRobotRun, b: LeRobotRun, shown: set[str]) -> tuple[list[Row
 
 def compare(good: LeRobotRun, bad: LeRobotRun) -> tuple[list[Row], list[dict[str, str]]]:
     """The rows, and the differences that say nothing about the policy (paths, logging)."""
-    core = (_checkpoint_row, _camera_row, _input_dataset_row, _task_row, _processor_row, _stats_row, _train_dataset_row)
+    core = (_checkpoint_row, _camera_row, _other_input_row, _input_dataset_row, _task_row, _processor_row, _stats_row, _train_dataset_row)
     rows = [row for make in core if (row := make(good, bad))]
     for setting, parts in SETTINGS.items():
         rows.append(_setting_row(setting, parts, good, bad))

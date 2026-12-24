@@ -20,7 +20,7 @@ from ..config import Thresholds
 from ..schema import ERROR, INFO, WARN, Dataset, Finding, VideoFeatures
 from ._util import _runs
 from .sync import LagEstimate, estimate_lag
-from .video import _cam_rate, _clock, _thumbs
+from .video import _cam_rate, _clock, _thumbs, another_changes
 
 GAP_S = 0.25          # a hole in a sensor log worth reporting (and at least 10 sample periods)
 COVER_S = 1.0         # sensor log starting or ending this far from the video's start or end
@@ -264,7 +264,8 @@ def _bridge(still: np.ndarray, diff: np.ndarray, most: int = 3, blip: float = 2.
 
 def check_frozen_view(ds: Dataset, videos: dict[int, list[VideoFeatures]], th: Thresholds) -> list[Finding]:
     """The same picture again and again. With a gyroscope it is a fault only while the camera turns;
-    without one, a long stretch is worth a look (a camera on a person's head never holds that still)."""
+    without one, a long stretch is worth a look (a camera on a person's head never holds that still), and a shorter
+    one while another camera goes on."""
     out: list[Finding] = []
     eps = {e.index: e for e in ds.episodes}
     for ei, vfs in videos.items():
@@ -285,7 +286,8 @@ def check_frozen_view(ds: Dataset, videos: dict[int, list[VideoFeatures]], th: T
                     sel = (turn[0] >= vf.t[a0]) & (turn[0] <= vf.t[b])
                     if held >= 0.5 and sel.any() and float(np.mean(turn[1][sel])) > TURNING:
                         hits.append((a0, b, held))
-                elif held >= 2 * th.frozen_still_s:
+                elif held >= 2 * th.frozen_still_s or (held >= th.frozen_still_s
+                                                       and another_changes(vfs, vf, vf.t[a0: b + 1], th)):
                     hits.append((a0, b, held))
             if not hits:
                 continue

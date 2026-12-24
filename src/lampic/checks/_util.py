@@ -82,6 +82,20 @@ def orientation_channels(X: np.ndarray, names: list[str]) -> set[int]:
     return out
 
 
+_WXYZ = re.compile(r"^(.*?)(w|wx|wy|wz)$", re.I)
+
+
+def quaternion_groups(names: list[str]) -> dict[str, list[int]]:
+    """prefix -> columns (x, y, z, w) of quaternions named 'hand_w', 'hand_wx', 'hand_wy', 'hand_wz', in that order and next
+    to each other. Speeds around an axis (wx, wy, wz) have no 'w' of their own before them."""
+    out = {}
+    for j in range(len(names) - 3):
+        m = [_WXYZ.match(str(n)) for n in names[j:j + 4]]
+        if all(m) and len({x.group(1) for x in m}) == 1 and [x.group(2).lower() for x in m] == ["w", "wx", "wy", "wz"]:
+            out[m[0].group(1)] = [j + 1, j + 2, j + 3, j]
+    return out
+
+
 def discrete_channel(x: np.ndarray, max_levels: int = 3) -> bool:
     """A flag or mode channel (e.g. -1/+1): almost all values sit on a few levels."""
     fx = x[np.isfinite(x)]
@@ -213,10 +227,71 @@ def side_of(name: str) -> str | None:
     return "left" if s.startswith("l") else "right"
 
 
-_FOUND_FLAG = re.compile(r"(?:^|[._\[])(?:is_?)?(valid|visible|detected|tracked|present|found)(?:$|[._\]])", re.I)
+_FOUND_FLAG = re.compile(r"(?:^|[._\[])(?:is_?)?(valid|visible|detected|tracked|present|found|mask)(?:$|[._\]])", re.I)
 # only tracking of people: a hand out of view is normal there. A robot arm whose own "valid" column drops
 # has lost its encoder, and that must stay a fault.
 _PERSON = re.compile(r"hand|finger|palm|body|skeleton|keypoint|human|person", re.I)
+
+
+# a column that says how sure something is (a glove's guess of a gesture), not where something is
+GUESS = re.compile(r"gesture|probab|confidence|likelihood", re.I)
+# robot_type of a recording of a person: it says human, or names a headset, a glove or a motion capture system
+_WHO = re.compile(r"(?:^|[^a-z])(?:humans?|person|people|ego\w*|headset|smart_?glass(?:es)?|(?:project_?)?aria|(?:meta_?)?quest_?\d?|vision_?pro|"
+                  r"hololens\d?|pico\d?|manus|rokoko|stretchsense|xsens|optitrack|vicon|dexcap)(?:$|[^a-z])|hand[-_ ]?held", re.I)
+# these words are also used for robots that carry such a gripper or copy such a recording ("umi_flexiv", "mocap_atlas"),
+# so nothing but words from the second list may stand next to them
+_MAYBE = re.compile(r"^(?:(?:fast|hand|dex|active|legato|mv)?umi|mocap|motion|capture|gloves?)$", re.I)
+_BESIDE = re.compile(r"^(?:(?:fast|hand|dex|active|legato|mv)?umi|mocap|motion|capture|gloves?|hands?|grippers?|bimanual|dual|single|left|right|two|stereo|head|wrist|cameras?|data|"
+                     r"dataset|demos?|sample|raw|real|sensexperience|tactile|touch|v?\d+|parallel|box|cup|cloth|folding|packing|kitchen)$", re.I)
+# a robot driven or taught by a person, or one that carries such a gripper, is a robot
+_ROBOT = re.compile(r"robot|humanoid|humanplus|teleop|in_the_loop|franka|panda|(?:^|[^a-z])fr3|xarm|(?:^|[^a-z])ur\d|so-?_?10\d|leap_?(?:hand|glove)|"
+                    r"shadow|allegro|xhand|inspire|ability|(?:^|[^a-z])(?:legs?|dogs?|g1|t1|h1|h2|go[12]|gr\d|arx\w*|hsr|yumi|spot)(?:$|[^a-z])|glovebox|"
+                    r"unitree|aloha|koch|kuka|iiwa|sawyer|widow|viper|tiago|follower|leader|agibot|galaxea|trossen|kinova|gen3|flexiv|rizon|dobot|piper|"
+                    r"atlas|booster|fourier|realman|jaka|aubo|fanuc|yaskawa|abb(?:$|[^a-z])|digit|optimus|apollo", re.I)
+_MOTOR = re.compile(r"shoulder|elbow|waist|(?:^|[^a-z])(?:hip|knee|torso|motor|joint)(?:$|[^a-z])", re.I)
+_PLACE = re.compile(r"[_.\- ]q?[xyzw]$", re.I)        # left_shoulder_x is where a shoulder is, not how far a motor turned
+
+
+def named_robot(ds) -> bool:
+    return bool(_ROBOT.search(str(getattr(ds, "robot_type", None) or ""))) or has_motors(ds)
+
+
+def named_person(ds) -> bool:
+    """True when robot_type says that a person was recorded, and neither it nor the joint names speak of a robot."""
+    who = str(getattr(ds, "robot_type", None) or "")
+    if getattr(ds, "fmt", None) == "rlds" or named_robot(ds):
+        return False      # RLDS has no robot_type: the loader puts the name of the folder there
+    words = [x for x in re.split(r"[^A-Za-z0-9]+", who) if x]
+    return bool(_WHO.search(who)) or any(_MAYBE.match(x) for x in words) and all(_BESIDE.match(x) for x in words)
+
+
+def has_motors(ds) -> bool:
+    ep = next(iter(ds.episodes), None)
+    return ep is not None and any(_MOTOR.search(str(n)) and not _PLACE.search(str(n))
+                                  for k in ("observation.state", "action") for n in ep.names.get(k) or [])
+
+
+def found_flags(ds, any_name: bool = True) -> list[tuple[str, str, int]]:
+    """[(side or 'all', feature, column)] of every column that says whether a hand or body was found. 0 is "not
+    found" and anything up to 1 is found: some trackers write a confidence, or 0.5 for a hand they filled in.
+    In a recording of a person the column need not name a hand ("state_valid"), unless ANY_NAME is off."""
+    eps = [e for e in ds.episodes if e.signals]
+    out: list[tuple[str, str, int]] = []
+    human = named_person(ds)
+    robot = str(getattr(ds, "robot_type", None) or "unknown").lower() != "unknown" and not human
+    for key in sorted({k for e in eps for k in e.signals}):
+        cn = next((e.names.get(key) for e in eps if e.names.get(key)), None) or []
+        whole = bool(_FOUND_FLAG.search(key))
+        for c, n in enumerate(cn):
+            if not (whole or _FOUND_FLAG.search(str(n))) or not ((human and any_name) or _PERSON.search(f"{key} {n}")):
+                continue
+            if robot and not _FOUND_FLAG.search(f"{key}.{n}".lower().replace("mask", "")):
+                continue      # on a robot a "mask" can be anything
+            cols = [e.signals[key][:, c] for e in eps
+                    if key in e.signals and e.signals[key].ndim == 2 and e.signals[key].shape[1] > c]
+            if len(cols) == len(eps) and all(((x >= 0) & (x <= 1)).all() for x in cols):
+                out.append((side_of(str(n)) or side_of(key) or "all", key, c))
+    return out
 
 
 def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str, str, float]]]:
@@ -251,24 +326,15 @@ def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str
         if sd:
             groups.setdefault(sd, []).append(j)
     groups["all"] = list(range(D))
-    groups = {g: c for g, c in groups.items() if len(c) >= 3}   # one or two zeros can be a real reading
+    # a single zero can be a real reading, and so can two joints of a robot at once
+    few = 3 if str(getattr(ds, "robot_type", None) or "unknown").lower() != "unknown" and not named_person(ds) else 2
+    groups = {g: c for g, c in groups.items() if len(c) >= few}
     zero = {g: [np.all(e.signals[feat][:, c] == 0, axis=1) for e in eps] for g, c in groups.items()}
     groups = {g: c for g, c in groups.items() if any(z.any() for z in zero[g])}
     if not groups:
         return cache[feat]
 
-    # columns from 0 to 1 named like a "found" flag, by the side they speak for
-    flags: list[tuple[str, str, int]] = []
-    for key in sorted({k for e in eps for k in e.signals}):
-        cn = next((e.names.get(key) for e in eps if e.names.get(key)), None) or []
-        whole = bool(_FOUND_FLAG.search(key))
-        for c, n in enumerate(cn):
-            if not (whole or _FOUND_FLAG.search(str(n))) or not _PERSON.search(f"{key} {n}"):
-                continue
-            cols = [e.signals[key][:, c] for e in eps
-                    if key in e.signals and e.signals[key].ndim == 2 and e.signals[key].shape[1] > c]
-            if len(cols) == len(eps) and all(((x >= 0) & (x <= 1)).all() for x in cols):
-                flags.append((side_of(str(n)) or side_of(key) or "all", key, c))
+    flags = found_flags(ds)
 
     for g, cols in groups.items():
         best = None
@@ -287,7 +353,9 @@ def marked_missing(ds, feat: str) -> tuple[dict[int, np.ndarray], list[tuple[str
                     both += int((x & z).sum())
                     nz += int(z.sum())
                     ng += int(x.sum())
-                if len(gone) == len(eps) and both and both >= 0.9 * ng and both >= 0.5 * nz:
+                # two columns (a wrist in the picture) reach 0 by chance more easily: there the flag must match closely
+                sure = 0.9 if len(cols) >= 3 else 0.98
+                if len(gone) == len(eps) and both and both >= sure * ng and both >= (0.5 if len(cols) >= 3 else sure) * nz:
                     score = both / nz + both / ng
                     if best is None or score > best[0]:
                         best = (score, key, gone, both)

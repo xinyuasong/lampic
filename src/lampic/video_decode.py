@@ -8,6 +8,7 @@ enough to measure *when* the scene moves, which is all the lag check needs.
 from __future__ import annotations
 
 import contextlib
+import errno
 import re
 from dataclasses import dataclass
 
@@ -82,6 +83,13 @@ def _length(c, s) -> float:
     return c.duration / 1e6 if c.duration and len(c.streams) == 1 else 0.0
 
 
+def out_of_memory(e: BaseException) -> bool:
+    """E says that this computer is short of memory, which says nothing about the video. PyAV, OpenCV and Windows each
+    have their own way."""
+    return (isinstance(e, MemoryError) or getattr(e, "errno", None) == errno.ENOMEM or getattr(e, "winerror", None) in (8, 14, 1455)
+            or "Insufficient memory" in str(e) or "Cannot allocate memory" in str(e))
+
+
 def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> Decoded:
     ts, thumbs, gray, errors = [], Thumbs(), [], []
     try:
@@ -91,6 +99,8 @@ def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> De
         c.seek(max(0, int((from_ts - 1.0) / tb)), stream=s, backward=True, any_frame=False)
     except Exception as e:  # missing, truncated or not a video file
         _containers.pop(path, None)
+        if out_of_memory(e):
+            raise
         errors.append(f"cannot open video: {type(e).__name__}: {e}")
         return Decoded(np.zeros(0), [], [], errors)
     half = 0.5 / fps
@@ -115,6 +125,9 @@ def decode_mp4(path: str, from_ts: float, to_ts: float | None, fps: float) -> De
         if ts and said - ts[-1] > max(1.0, 3 / fps):
             errors.append(f"the file says it lasts {said:.1f} s, but its pictures end at {ts[-1]:.1f} s: it was cut off")
     except Exception as e:  # corrupt packets
+        if out_of_memory(e):
+            _containers.pop(path, None)
+            raise
         errors.append(f"decode error after {len(ts)} frames: {e}")
     return Decoded(np.asarray(ts, dtype=np.float64), thumbs, gray, errors)
 
@@ -143,8 +156,10 @@ def mean_image_mp4(path: str, from_ts: float, to_ts: float | None, n: int = 12) 
                     k += 1
                     break
         return (acc / k).astype(np.float32) if k else None
-    except Exception:
+    except Exception as e:
         _containers.pop(path, None)
+        if out_of_memory(e):
+            raise
         return None
 
 
@@ -194,8 +209,10 @@ def looks_mp4(path: str, from_ts: float, to_ts: float | None, step_s: float = 0.
                     break
             else:
                 return
-    except Exception:
+    except Exception as e:
         _containers.pop(path, None)
+        if out_of_memory(e):
+            raise
         return
 
 
@@ -322,6 +339,8 @@ def decode_hdf5(
                 gray.append(cv2.resize(cv2.cvtColor(th, cv2.COLOR_RGB2GRAY), (SMALL_W, SMALL_H),
                                        interpolation=cv2.INTER_AREA))
     except Exception as e:
+        if out_of_memory(e):
+            raise
         errors.append(f"hdf5 decode error after {len(ts)} frames: {e}")
     if bad:
         errors.append(f"{bad} images could not be decoded")

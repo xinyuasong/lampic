@@ -12,7 +12,8 @@ import os
 import numpy as np
 
 from ..schema import Dataset
-from .pyreplay import Module, Replayer, Step, Unsupported, find_up, relative
+from .evalpath import EvalPath
+from .pyreplay import Module, Step, Unsupported, find_up, relative
 from .recording import NotTold, closes_line, how_known, read_gripper
 from .result import SetupResult
 from .result import fmt as _fmt
@@ -57,42 +58,15 @@ class GR00T:
         return None
 
     def replay_libero_deploy(self, close_val: float, open_val: float) -> tuple[float, float, list[Step]]:
-        """Replay the action_vector transforms inside LiberoEnv.step() before self._env.step()."""
-        step_fn: ast.FunctionDef | None = None
-        for node in self.env_mod.tree.body:
-            if isinstance(node, ast.ClassDef) and node.name == "LiberoEnv":
-                for sub in node.body:
-                    if isinstance(sub, ast.FunctionDef) and sub.name == "step":
-                        step_fn = sub
-                        break
-        if step_fn is None:
-            raise Unsupported("LiberoEnv.step() not found", self.rel(self.libero_env_path), 1)
-
-        # what step() does between `action_vector = np.concatenate(...)` and `self._env.step(...)`
-        first = sent = None
-        for i, st in enumerate(step_fn.body):
-            line = ast.unparse(st)
-            if first is None:
-                if "action_vector" in line and "concatenate" in line:
-                    first = i + 1
-                continue
-            sent = next((c for c in ast.walk(st) if isinstance(c, ast.Call) and c.args
-                         and ast.unparse(c.func) == "self._env.step"), None)
-            if sent is not None:
-                body = step_fn.body[first:i]
-                break
-        if first is None:
-            raise Unsupported("action_vector assembly in LiberoEnv.step()", self.rel(self.libero_env_path), step_fn.lineno)
-        if sent is None:
-            raise Unsupported("LiberoEnv.step(): no self._env.step(...)", self.rel(self.libero_env_path), step_fn.lineno)
-
-        out, rep = [], Replayer([self.env_mod])
+        """What LiberoEnv.step(action) does to the gripper before self._env.step() gets it."""
+        way = EvalPath(self.env_mod, [], {})
+        keys = {n.slice.value for n in ast.walk(self.env_mod.tree) if isinstance(n, ast.Subscript)
+                and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)}
+        out = []
         for v in (close_val, open_val):
-            rep.steps = []
-            env = {"action_vector": np.array([0.0] * 6 + [v])}
-            rep.block(self.env_mod, body, env)
-            out.append(float(np.ravel(rep.value(self.env_mod, sent.args[0], env))[-1]))
-        return out[0], out[1], rep.steps
+            given = {k: np.array([v if "gripper" in k else 0.0]) for k in keys}
+            out.append(float(np.ravel(way.run(given)[0])[-1]))
+        return out[0], out[1], way.steps
 
 
 def check_groot(
@@ -119,6 +93,10 @@ def _check(ds: Dataset, r: SetupResult, gr: GR00T, explicit: list[str] | None, c
     example = found is None or found[2] == LIBERO_MODALITY_REL     # the dataset itself doesn't name its gripper
     g = read_gripper(ds, r, lambda width: found[0] if found and found[0] < width else width - 1, explicit,
                      others=(lambda by: by[min(by)] if by else None) if example else None)
+    width = g.episodes[0].action.shape[1]
+    if found and not example and not 0 <= found[0] < found[1] <= width:
+        raise Unsupported(f"meta/modality.json: it says that the gripper is action [{found[0]}:{found[1]}], and this recording "
+                          f"has {width} action columns, 0 to {width - 1}", found[2], 1)
     if example and found and g.column != found[0]:
         r.warnings.append(f"the dataset has no meta/modality.json, and the checkout's example reads the gripper from action "
                           f"[{found[0]}:{found[1]}]. This recording has it in column {g.column}, so its modality.json needs "
