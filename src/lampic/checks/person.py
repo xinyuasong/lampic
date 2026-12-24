@@ -39,6 +39,9 @@ _NOT_HAND = re.compile(r"^action|object|robot|humanoid|target|scene|goal", re.I)
 _HUMAN_HAND = re.compile(r"hand.*(?:keypoint|(?:^|[^a-z])kp)|keypoint.*hand|(?:^|[^a-z])mano(?:$|[^a-z])", re.I)
 _TELLS = re.compile(r"(?:^|[^a-z])(?:is_?)?(?:valid|visible|visibility|detected|tracked|tracking|present|found|mask|conf|confidence|lost|missing|"
                     r"status|source|score|ok)(?:$|[^a-z])", re.I)
+# columns beside the points that tell whether the hand, or one point of it, was found. "tracked_hand_x" is a point
+_BESIDE = re.compile(r"score|valid|visible|present|conf|(?:^|[^a-z])(?:is_?)?(?:visibility|quality|detected|tracked|tracking|found|mask|"
+                     r"lost|missing|status|ok)(?:[^a-z]*\d+[^a-z]*)?$", re.I)
 _SCORE = re.compile(r"conf|score|visib|quality", re.I)       # the only marks that may take any value
 _NOT_WORN = re.compile(r"object|robot|target|scene|goal|task|table|base|exo|extrin|third|world_?cam|static|^action", re.I)
 _MIXED = ("observation.state", "action")     # everything glued together: the parts are looked at on their own
@@ -81,6 +84,28 @@ def _s(x: float) -> str:
 # ------------------------------------------------------------------ hands
 
 
+def _sides(ep, key: str) -> dict[str, tuple[list[int], list[int]]]:
+    """'left' / 'right' / ... -> (columns of the pose, columns beside them that tell whether it was found) in one feature."""
+    X = ep.signals[key]
+    names = [str(n) for n in ep.names.get(key) or []]
+    cols: dict[str, list[int]] = {}
+    for j in range(X.shape[1]):
+        cols.setdefault((side_of(names[j]) if j < len(names) else None) or side_of(key) or "both", []).append(j)
+    if list(cols) == ["both"] and X.shape[1] >= 60 and X.shape[1] % 2 == 0:
+        h = X.shape[1] // 2
+        cols = {"half 1": list(range(h)), "half 2": list(range(h, 2 * h))}
+    tells = {j for j, n in enumerate(names[:X.shape[1]]) if _BESIDE.search(n)}
+    if not tells and X.shape[1] in (84, 168) and len(X) and not any(re.search(r"[xyzw]$", n, re.I) for n in names):
+        # 21 points of four numbers without names: x, y, z and a confidence from 0 to 1, unless the four are a rotation
+        # or two places in the picture
+        P = X.reshape(len(X), -1, 4)
+        size = np.linalg.norm(P, axis=2)
+        unit = (P >= 0) & (P <= 1)
+        if unit[..., 3].all() and not unit[..., :3].all() and np.mean(np.abs(size[size > 0] - 1) < 0.01) < 0.5:
+            tells = set(range(3, X.shape[1], 4))
+    return {side: ([j for j in c if j not in tells], [j for j in c if j in tells]) for side, c in cols.items()}
+
+
 def hand_columns(ep) -> dict[str, list[tuple[str, list[int]]]]:
     """'left' / 'right' -> [(feature, its columns)] that hold a tracked hand. When a feature names no side and is wide
     enough for two hands, its two halves are looked at apart ('half 1', 'half 2'): one glove can fail alone."""
@@ -89,19 +114,29 @@ def hand_columns(ep) -> dict[str, list[tuple[str, list[int]]]]:
         if key in _MIXED or not _HANDS.search(key) or _NOT_HAND.search(key) or X.ndim != 2 or X.shape[1] < 6 or \
                 len(X) != ep.length:
             continue
-        names = [str(n) for n in ep.names.get(key) or []]
-        cols: dict[str, list[int]] = {}
-        for j in range(X.shape[1]):
-            cols.setdefault((side_of(names[j]) if j < len(names) else None) or side_of(key) or "both", []).append(j)
-        if list(cols) == ["both"] and X.shape[1] >= 60 and X.shape[1] % 2 == 0:
-            h = X.shape[1] // 2
-            cols = {"half 1": list(range(h)), "half 2": list(range(h, 2 * h))}
-        # flags and scores kept in the same feature are not part of the pose
-        for side, c in cols.items():
-            c = [j for j in c if j >= len(names) or not re.search(r"score|valid|visible|present|conf", names[j], re.I)]
-            if len(c) >= 6:
-                out.setdefault(side, []).append((key, c))
+        for side, (pose, _) in _sides(ep, key).items():
+            if len(pose) >= 6:
+                out.setdefault(side, []).append((key, pose))
     return out
+
+
+def _beside(ep, key: str, side: str, gone: np.ndarray, live: np.ndarray) -> list[tuple[str, np.ndarray]]:
+    """The mark that sits in the feature of the pose itself, as (x, y, z, confidence) for each point or once for the
+    hand. It keeps one value while the hand is GONE and hardly ever has it while the pose is LIVE. Marks of single
+    points are read together: a point can be hidden while the hand is there."""
+    if not gone.any() or not live.any():
+        return []
+    sides = _sides(ep, key)
+    cols = sides.get(side, ([], []))[1]
+    if side in ("left", "right"):
+        cols = cols + sides.get("both", ([], []))[1]
+    X = ep.signals[key]
+    first = int(np.argmax(gone))
+    for c in [[j] for j in cols] + ([cols] if len(cols) > 1 else []):
+        off = np.all(X[:, c] == X[first, c], axis=1)
+        if off[gone].mean() >= 0.98 and off[live].mean() <= 0.02:
+            return [(key, off)]
+    return []
 
 
 def _marks(ep, side: str, flags: list[tuple[str, str, int]], gone: np.ndarray, pose: str = "") -> list[tuple[str, np.ndarray]]:
@@ -174,11 +209,16 @@ def check_hands(ds: Dataset) -> list[Finding]:
                 name = who
                 if side.startswith("half"):
                     name = f"hand in columns {cols[0]} to {cols[-1]}"
-                here = _marks(ep, side, flags, zero, feat)
-                marks += [m for m in here if all(m[0] != k for k, _ in marks)]
-                told = np.any([g for _, g in here], axis=0) if here else np.zeros(len(X), bool)
                 same = np.r_[False, np.all(np.diff(X, axis=0) == 0, axis=1)]
-                alive.append((feat, ~zero & ~same))
+                live = ~zero & ~same
+                alive.append((feat, live))
+                # some trackers write zeros for a hand they lost, others keep its last pose
+                kept = np.zeros(len(X), bool)
+                for a, b in _held(same & ~zero, ep.fps):
+                    kept[a + 1:b + 1] = True
+                here = [m for g in (zero, kept) for m in _marks(ep, side, flags, g, feat) + _beside(ep, feat, side, g, live)]
+                marks += [m for i, m in enumerate(here) if all(m[0] != k for k, _ in marks + here[:i])]
+                told = np.any([g for _, g in here], axis=0) if here else np.zeros(len(X), bool)
                 bare = [(a, b) for a, b in _runs(zero & ~told) if b - a + 1 >= max(3, int(round(0.1 * ep.fps)))]
                 if bare:
                     n, longest, at = _held_s(bare, ep.fps)
@@ -239,8 +279,9 @@ def carried(ep) -> np.ndarray | None:
         a, b = X[np.maximum(i - k // 2, 0)], X[np.minimum(i + k - k // 2, len(X) - 1)]
         with np.errstate(invalid="ignore"):
             far = np.linalg.norm(b[:, :3] - a[:, :3], axis=1) > MOVED
-            turned = np.abs(np.sum(a[:, 3:] * b[:, 3:], axis=1)) < 0.9995      # about 4 degrees
-            real = np.all([np.abs(np.linalg.norm(q[:, 3:], axis=1) - 1) < 0.05 for q in (a, b)], axis=0)    # zeros are no pose
+            size = [np.linalg.norm(q[:, 3:], axis=1) for q in (a, b)]
+            turned = np.abs(np.sum(a[:, 3:] * b[:, 3:], axis=1)) < 0.9995 * size[0] * size[1]      # about 4 degrees
+            real = np.all([np.abs(n - 1) < 0.05 for n in size], axis=0)      # zeros are no pose
         far, turned = far & real, turned & real
         out = (far | turned) if out is None else out | far | turned
     return out
