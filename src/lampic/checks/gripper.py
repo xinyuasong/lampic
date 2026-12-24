@@ -389,6 +389,13 @@ def _cmd_rests(g: dict, k, share: float = 0.01) -> bool:
     return usual > 0 and cs[k][1] - cs[k][0] < share * usual
 
 
+def _peers(read: dict, k, size: dict, low: float = 0.0, high: float = np.inf) -> list[np.ndarray]:
+    """The readings of the episodes other than K that are on the usual scale: their SIZE is over LOW and up to HIGH. Only
+    they can show that a place is on that scale. In two sets that were merged, the episodes of the smaller one read alike
+    and would excuse each other."""
+    return [x for i, x in read.items() if i != k and low < size[i] <= high]
+
+
 def _seen_elsewhere(x: np.ndarray, others: list[np.ndarray]) -> bool:
     """An encoder has steps. When an episode moves over a few of them, and other episodes read exactly the same values, it
     is on their scale. (Whole numbers don't count, 0 and 1 are on many scales. Nor do many values: readings rounded to two
@@ -476,8 +483,8 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
         used = [mags[k] for k in widths if not _cmd_still(g, k)]
         if typical > 0 and len(widths) >= 4:
             for k, w in widths.items():
-                rest = [v for i, v in read.items() if i != k]
-                if len(used) >= 2 and _cmd_still(g, k) and mags[k] > 10 * float(np.median(used)) and not _reached(mags[k], rest):
+                if len(used) >= 2 and _cmd_still(g, k) and mags[k] > 10 * float(np.median(used)) and not _reached(
+                        mags[k], _peers(read, k, mags, high=10 * float(np.median(used)))):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
                                        f"gripper '{label_name}' rests at {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here, "
                                        f"while it stays under {max(used):.3g} in the episodes that use it: this episode uses a "
@@ -488,14 +495,15 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                 # (other units change both alike. Far more in the span than in the values: a gripper that sits still
                 # in the other episodes, and gives no scale to compare with)
                 idle = typical < NOT_USED * usual and w / typical > 3 * mags[k] / usual
-                if w > 0 and w / typical > 10 and mags[k] > 10 * usual and not idle and not _reached(mags[k], rest):
+                if w > 0 and w / typical > 10 and mags[k] > 10 * usual and not idle and not _reached(
+                        mags[k], _peers(read, k, mags, high=10 * usual)):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
                                        f"gripper '{label_name}' spans {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here "
                                        f"but {typical:.3g} wide in a typical episode: this episode uses a different scale",
                                        episode=k, joint=name, value=w / typical))
                 elif w > 0 and w / typical < 0.1 and (_cmd_still(g, k) or _cmd_rests(g, k) and _one_tick(
-                        read[k], [v for i, v in read.items() if i != k and widths[i] > 0.1 * typical], typical)
-                        or _cmd_rests(g, k, 0.05) and _seen_elsewhere(read[k], rest)):
+                        read[k], _peers(read, k, widths, low=0.1 * typical), typical)
+                        or _cmd_rests(g, k, 0.05) and _seen_elsewhere(read[k], _peers(read, k, widths, low=0.1 * typical))):
                     # the command never moved either: the gripper simply wasn't used this episode
                     # (a unit mix-up would show in the command too)
                     out.append(Finding("gripper", "gripper.unused", INFO,
