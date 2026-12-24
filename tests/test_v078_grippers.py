@@ -222,6 +222,27 @@ def test_a_used_gripper_on_another_scale_is_held(scale):
     assert _errors(ds) == [(3, "gripper.scale_mixed")]
 
 
+@pytest.mark.parametrize("episodes, wrong", [(10, 1), (10, 3), (10, 4), (20, 7), (20, 9)])
+@pytest.mark.parametrize("scale", [100, 57.3, 0.01])
+def test_episodes_on_another_scale_do_not_excuse_each_other(episodes, wrong, scale):
+    """Two sets were merged, and one of them logs the gripper from 0 to 100 instead of 0 to 1."""
+    ds = _grasps(n=episodes)
+    for e in ds.episodes[:wrong]:
+        for k in ("observation.state", "action"):
+            e.signals[k][:, 2] *= scale
+    assert _errors(ds) == [(i, "gripper.scale_mixed") for i in range(wrong)]
+
+
+@pytest.mark.parametrize("wrong", [1, 3, 4])
+def test_the_same_few_readings_on_another_scale_excuse_nothing(wrong):
+    """Jaws that only ever stand in three places read the same three numbers in every episode of their set."""
+    ds = _grasps(n=10)
+    for e in ds.episodes:
+        x = np.select([np.arange(e.length) % 90 < 30, np.arange(e.length) % 90 < 60], [0.913, 0.421], 0.037)
+        _set(ds, e.index, state=x * (1 if e.index < wrong else 100), action=x * (1 if e.index < wrong else 100))
+    assert _errors(ds) == [(i, "gripper.scale_mixed") for i in range(wrong)]
+
+
 @pytest.mark.parametrize("name, severity", [("gripper.pos", "error"), ("motor_6", "warn")])
 def test_small_numbers_on_a_joint_that_only_acts_like_a_gripper_are_a_warning(name, severity):
     """It snaps between two places, as a gripper does. A flag that is off for a whole episode looks the same."""
