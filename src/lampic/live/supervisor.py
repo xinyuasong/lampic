@@ -13,13 +13,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import NamedTuple
 
+import numpy as np
+
 from .. import __version__
 from ..checks import integrity, norm, sync
 from ..checks import video as video_checks
+from ..checks._util import action_is_delta, row_clock
 from ..config import Thresholds
-from ..context import Context, build_context
+from ..context import Context, build_context, no_place
 from ..engine import Checks, _drop_misshapen, _expected_pictures, _video_job, joint_checks
 from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding, VideoFeatures, declared_camera_fps
+from .stream import own_command
 
 KEEP = "keep"
 RERECORD = "re-record"
@@ -66,15 +70,22 @@ def _fmt_ts(sec: float) -> str:
     return f"{int(sec // 60):02d}:{int(sec % 60):02d}"
 
 
-def format_one_line(f: Finding, fps: float) -> str:
-    """Turn a Finding into a short operator-friendly one-line reason."""
+def format_one_line(f: Finding, fps: float, clock: np.ndarray | None = None) -> str:
+    """Turn a Finding into a short operator-friendly one-line reason. CLOCK: the second at which each row begins, and the last
+    one ends, for a recording in which rows are missing. No picture needs to be missing there."""
+    if f.camera or f.code.startswith("video."):
+        clock = None
+
+    def second(row: int) -> float:
+        return row / fps if clock is None or not len(clock) else float(clock[min(max(row, 0), len(clock) - 1)])
+
     cam = f.camera.split(".")[-1] if f.camera else None
     at = ""
     if f.frames is not None and fps > 0:
-        at = f" at {_fmt_ts(f.frames[0] / fps)}"
+        at = f" at {_fmt_ts(second(f.frames[0]))}"
     dur = ""
     if f.frames is not None and fps > 0 and f.frames[1] > f.frames[0]:
-        dur = f" {(f.frames[1] - f.frames[0] + 1) / fps:.1f} s"
+        dur = f" {second(f.frames[1] + 1) - second(f.frames[0]):.1f} s"
 
     if f.code == "video.frozen":
         return f"{cam + ' cam' if cam else 'all cameras'} froze{dur}{at}"
@@ -97,6 +108,9 @@ def format_one_line(f: Finding, fps: float) -> str:
         return f"{f.joint or 'encoder'} stuck at 0.0{dur}{at}"
     if f.code == "integrity.frozen_encoder":
         return f"{f.joint or 'encoder'} frozen{dur}{at}"
+    if f.code == "integrity.froze_then_jumped":
+        then = f" at {_fmt_ts(second(f.frames[1] + 1))}" if f.frames is not None and fps > 0 else ""
+        return f"joint readings froze{dur}, then jumped{then}"
     if f.code == "integrity.nan_inf":
         return f"{f.joint or 'signal'} NaN/Inf{at}"
     if f.code in ("idle.dead_episode", "idle.leading", "idle.trailing", "idle.live_stretch"):
@@ -119,7 +133,7 @@ def format_one_line(f: Finding, fps: float) -> str:
 # (a flipped gripper also makes its action look like it tracks another joint: schema.key_swap).
 _REASON_FIRST = (
     "video.frozen", "video.black", "video.uniform", "video.dropped_frames", "video.missing_frames",
-    "integrity.nan_inf", "integrity.stuck_zero", "integrity.frozen_encoder",
+    "integrity.nan_inf", "integrity.stuck_zero", "integrity.froze_then_jumped", "integrity.frozen_encoder",
     "sign.inverted", "gripper.polarity_flip", "gripper.convention_mismatch",
     "spikes.glitch", "spikes.zero_dropout", "lag.desync",
 )
@@ -131,7 +145,7 @@ def _reason_rank(f: Finding) -> tuple[int, int]:
     return (sev, pri)
 
 
-def _reason_line(ranked: list[Finding], fps: float) -> str:
+def _reason_line(ranked: list[Finding], fps: float, clock: np.ndarray | None = None) -> str:
     """Up to two distinct problems of the top severity, e.g. 'top cam froze 2.0 s at 00:01; ...'."""
     if not ranked:
         return "clean"
@@ -140,7 +154,7 @@ def _reason_line(ranked: list[Finding], fps: float) -> str:
     for f in ranked:
         if f.severity != top:
             break
-        line = format_one_line(f, fps)
+        line = format_one_line(f, fps, clock)
         if line not in parts:
             parts.append(line)
     more = len(parts) - 2
@@ -261,6 +275,7 @@ class LiveSupervisor:
             features=self._features,
             robot_type=self._robot_type,
             episode_labels=dict(self._labels),
+            grippers=self.grippers or None,
         )
         # A check that fails is a warning here: a bug in Lampic must not throw an operator's take away.
         checks = Checks([*ep.load_findings, *(load_findings or ())], severity=WARN)
@@ -283,7 +298,13 @@ class LiveSupervisor:
         # Merge any live streaming findings not already represented by code
         if stream_findings:
             seen_codes = {(f.code, f.camera, f.joint) for f in ep_f}
+            told = [str(n) for n in ep.names.get("action") or []]
+            read = [str(n) for n in ep.names.get("observation.state") or []]
             for sf in stream_findings:
+                if sf.code == "integrity.frozen_encoder" and told:      # compared with a speed or a step, which is no place
+                    own = own_command(read.index(sf.joint), read, told) if sf.joint in read else len(told)
+                    if own < len(told) and no_place(told[own]) or not any(map(no_place, told)) and action_is_delta(ds):
+                        continue
                 key = (sf.code, sf.camera, sf.joint)
                 if key not in seen_codes:
                     ep_f.append(sf)
@@ -300,7 +321,7 @@ class LiveSupervisor:
 
         # Pick highest-severity finding for the one-line operator summary
         ranked = sorted(ep_f, key=_reason_rank)
-        reason = _reason_line(ranked, ep.fps)
+        reason = _reason_line(ranked, ep.fps, row_clock(ep) if ep.fps > 0 else None)
 
         duration_s = float(ep.length / ep.fps) if ep.fps > 0 else 0.0
         audit_s = time.perf_counter() - t0

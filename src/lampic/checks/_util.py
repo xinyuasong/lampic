@@ -89,9 +89,34 @@ DELTA_NAME = re.compile(r"(delta|vel|velocity|twist|world_vector|rel_)", re.I)
 ORIENT_NAME = re.compile(r"(quat|orient|rot(ation)?(_|\b|\[)|axis_angle|(^|[._\[])(q[wxyz]|r[0-2][0-2])($|[\]_.])|roll|pitch|yaw|euler)", re.I)
 
 
+_MOTOR_ANGLE = re.compile(r"(?:wrist|shoulder|elbow|forearm|hip|knee|ankle|waist|torso|neck|head|arm|joint|motor)\w*?[._\s-]?(roll|pitch|yaw)", re.I)
+
+
+# left_hip_roll_joint.dq, .tau_est and .current: a touch makes them swing for a row, and nothing is broken
+_SPEED = re.compile(r"(?:^|[^a-z])(?:d{1,3}q|qd{1,2}|omega|rpm|spd)(?:[^a-z]|$)", re.I)
+_NO_ANGLE = re.compile(r"torq|effort|current|load|vel|speed|temp|force|accel|volt|tau|" + _SPEED.pattern, re.I)
+
+
+_PLACE_PART = re.compile(r"[._\s-]*(?:(?:pos|position|trans|translation|xyz)[._\s-]*)?\[?[pt]?[xyz]\]?", re.I)
+
+
+def _is_motor(name: str, names: list[str]) -> bool:
+    """wrist_roll and left_shoulder_pitch_joint are motors with an angle of their own. A wrist that has a place too (wrist_x) has
+    a pose, and then they are parts of its rotation. torso_yaw and head_yaw can come from a sensor or a headset."""
+    m = _MOTOR_ANGLE.search(str(name))
+    if not m or _NO_ANGLE.search(name) or ORIENT_NAME.search(name[:m.start(1)] + name[m.end(1):]):
+        return False
+    if re.search(r"pose|(?:^|[^a-z])(?:eef?|tcp)(?:[^a-z]|$)", name, re.I):
+        return False
+    if m.group(0).lower().startswith(("torso", "neck", "head")) and not re.search("joint|motor", name, re.I):
+        return False
+    stem, end = name[:m.start(1)].rstrip("._- "), name[m.end(1):]
+    return not any(n.startswith(stem) and n.endswith(end) and _PLACE_PART.fullmatch(n[len(stem): len(n) - len(end)]) for n in map(str, names))
+
+
 def orientation_channels(X: np.ndarray, names: list[str]) -> set[int]:
     """Channel indexes that hold orientation: by name, or 4 adjacent channels of unit norm (a quaternion)."""
-    out = {j for j, n in enumerate(names[: X.shape[1]]) if ORIENT_NAME.search(n)}
+    out = {j for j, n in enumerate(names[: X.shape[1]]) if ORIENT_NAME.search(n) and not _is_motor(n, names)}
     for j in range(X.shape[1] - 3):
         nrm = np.linalg.norm(X[:, j:j + 4], axis=1)
         if len(nrm) and np.nanmedian(np.abs(nrm - 1)) < 0.01 and np.nanmax(np.abs(X[:, j:j + 4])) <= 1.0001:
@@ -235,9 +260,18 @@ def model_input(ds, feat: str) -> bool:
 _SIDE = re.compile(r"(?:^|[^a-z])(left|right)(?:[^a-z]|$)|^(l|r)_", re.I)
 
 
+def row_clock(ep) -> np.ndarray:
+    """Seconds from the start of the episode to each row, and to the end of the last one. By the clock of the recording, as rows
+    may be missing, unless that clock is broken."""
+    t = np.asarray(ep.t, dtype=np.float64)
+    if len(t) != ep.length or not len(t) or not np.isfinite(t).all() or (np.diff(t) <= 0).any():
+        return np.arange(ep.length + 1) / ep.fps
+    return np.append(t - t[0], t[-1] - t[0] + 1 / ep.fps)
+
+
 def side_of(name: str) -> str | None:
-    """'left' or 'right' when the name says so (left_x, observation.right_arm, l_wrist), else None."""
-    m = _SIDE.search(name)
+    """'left' or 'right' when the name says so (left_x, observation.right_arm, l_wrist, kRightShoulderPitch), else None."""
+    m = _SIDE.search(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", name))
     if not m:
         return None
     s = (m.group(1) or m.group(2)).lower()

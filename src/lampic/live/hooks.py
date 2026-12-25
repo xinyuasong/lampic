@@ -198,9 +198,12 @@ class _Attached:
         st = self.features.get("observation.state") or {}
         if isinstance(st, dict) and isinstance(st.get("names"), list):
             names = [str(n) for n in st["names"]]
+        act = self.features.get("action") or {}
+        told = [str(n) for n in act["names"]] if isinstance(act, dict) and isinstance(act.get("names"), list) else None
         self.capture = LiveEpisodeCapture(self.features, self.fps)
         self.monitor = StreamingMonitor(
             fps=self.fps, joint_names=names, th=session.supervisor.th, gripper_names=session.supervisor.grippers,
+            action_names=told,
         )
         self.take_start = time.perf_counter()
         self.pending: tuple[EpisodeSummary, str] | None = None

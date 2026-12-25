@@ -24,10 +24,12 @@ from ._util import (
     orientation_channels,
     paired_spaces,
     quaternion_groups,
+    row_clock,
     same_joints,
     side_of,
 )
 from .gripper import gripper_joints
+from .kinematics import ArmStop, froze_then_jumped
 
 
 def filled_clock(t: np.ndarray, fps: float) -> np.ndarray:
@@ -482,9 +484,24 @@ def _told_zero(ds: Dataset, ep: Episode, j: int, a: int, b: int, seen: dict[int,
                 and _glides_to_zero(ep.state[:, j], a, b, far))
 
 
+def _arm_froze(ep: Episode, stops: list[ArmStop]) -> list[Finding]:
+    """One finding for an episode, about its longest stop. The others are named in it."""
+    at = row_clock(ep)
+    when = lambda s: f"from {at[s.first]:.1f} s to {at[s.last + 1]:.1f} s"  # noqa: E731
+    worst = max(stops, key=lambda s: s.last - s.first)
+    more = [f"{f'the {s.side} arm ' if s.side and s.side != worst.side else ''}{when(s)}" for s in stops if s is not worst]
+    return [Finding("integrity", "integrity.froze_then_jumped", ERROR,
+                    f"all {worst.side + ' arm ' if worst.side else ''}joint readings froze {when(worst)}, then jumped {worst.far} in one "
+                    f"step ('{worst.joint}'), and the command went on meanwhile. Either the readings hung, or the arm ignored its command and then "
+                    f"caught up at once: leave the episode out, or cut it before the stop"
+                    + (f". Also {', '.join(more)}" if more else ""),
+                    episode=ep.index, frames=(worst.first, worst.last), joint=worst.joint, value=float(at[worst.last + 1] - at[worst.first]))]
+
+
 def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
-    """A joint reads exactly the same value for >= 1 s while its command moves."""
-    out = []
+    """A joint reads exactly the same value for >= 1 s while its command moves, or all joints of an arm do and then jump."""
+    stops = froze_then_jumped(ds, ctx)
+    out = [f for ep in ds.episodes if ep.index in stops for f in _arm_froze(ep, stops[ep.index])]
     guess = named_person(ds)
     mats = [e.state for e in ds.episodes if e.state is not None and len(e.state)]
     D = max((m.shape[1] for m in mats), default=0)
@@ -636,6 +653,9 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                 a = max(a - 1, 0)
                 if b - a + 1 < max(5, min_run // 2):
                     continue
+                near = max(2, 0.3 * ep.fps)
+                if any(j in s.cols and a >= s.first - near and b <= s.last + near for s in stops.get(ep.index, [])):
+                    continue        # it stood still with all the others, and that is one finding. One that was dead before is another
                 # a gripper holding an object reads the same value while its command keeps
                 # squeezing: that is a grasp, not a dead encoder
                 if follows and A is not None and A.shape[1] == S.shape[1] and not is_gripper(sn[j]) and j not in grip:

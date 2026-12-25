@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .checks._util import _runs, explained_rows, marked_missing
+from .checks._util import DELTA_NAME, _runs, explained_rows, marked_missing
 from .schema import Dataset, Episode
 
 GRIPPER = re.compile(r"(gripper|grip|claw|finger|hand)", re.I)
@@ -139,6 +139,13 @@ def is_rate(name: str) -> bool:
         if RATE_LIKE.search(part) or "tau" in words:
             return True
     return False
+
+
+def no_place(name: str) -> bool:
+    """A command that is a speed, a step or a force by its name: it can't be compared with where the joint is."""
+    # the "vel" in these is no velocity, wrist_twist.pos is where a wrist is, and delta_robot/j1 a kind of robot
+    name = re.sub(r"swivel|travel|level|delta_?robot|twist(?=\w*[._\s-]q?pos(?:ition)?$)", "", name, flags=re.I)
+    return is_rate(name) or bool(DELTA_NAME.search(name))
 
 
 def position_columns(names: list[str] | None, width: int) -> np.ndarray:
