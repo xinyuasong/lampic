@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.10
+
+New faults it finds:
+
+- Joint readings that freeze and then jump (`integrity.froze_then_jumped`, an error). Every joint of an arm reports the same
+  number for a second or longer while the command keeps changing, and in the next row they all have jumped. We wrote this
+  rule while looking at 43 episodes of `lerobot/droid_1.0.1`. It flags the 18 in which we had seen the fault and none of the 25
+  without it. The dataset marks all 18 as successful.
+- Rows in which every joint of an arm reads exactly 0 while its gripper still has a normal reading (`spikes.zero_frame`, an
+  error). It looks like a lost message. 57 of the first 60 episodes of `lerobot/austin_sirius_dataset` have it. Before, the
+  whole row had to be 0, so one normal gripper reading was enough to hide it.
+- One-row glitches in joints that are called roll, pitch or yaw, such as the wrist roll of an SO-100. Before, Lampic took these
+  joints for the rotation of a hand and skipped them.
+
+Good episodes that are no longer held back:
+
+- An angle can flip from 179.9 to -179.9 degrees and back while the arm hardly moves. That is a warning now and no glitch. A
+  policy still sees the jump. The same goes for an SO-101 wrist on LeRobot's scale from -100 to 100.
+- Rotation vectors and roll, pitch and yaw can write one rotation in more than one way. When the numbers switch for a few rows
+  and the rotation stays the same, that is a warning too.
+- `lampic watch` no longer compares the position of a joint with a command that is a speed or a change of position. It also
+  finds the command of a joint by its name.
+
+The README now reports a second run of the training test, and one with a camera that was black in most of the takes.
+
 ## 0.7.9
 
 **Run the audit again if you used a printed gripper direction, or a formula from `--target`.** When the command stands a

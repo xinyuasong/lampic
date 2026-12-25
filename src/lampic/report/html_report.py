@@ -199,6 +199,7 @@ _HEADINGS = {
     "Missing or infinite values": ("integrity.nan_inf",),
     "Sensor stuck or dropped out": ("integrity.frozen_encoder", "integrity.hand_not_updating", "integrity.stuck_zero",
                                     "integrity.sensor_stuck"),
+    "Joint readings froze, then jumped": ("integrity.froze_then_jumped",),
     "Picture and sensors drift apart": ("lag.slip", "lag.drift", "lag.timestamps"),
     "Hand tracking frozen or lost without a mark": ("integrity.hands_held", "integrity.hands_unmarked",
                                                     "integrity.pose_held"),

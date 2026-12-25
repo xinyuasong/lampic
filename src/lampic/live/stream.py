@@ -12,14 +12,17 @@ Heavy optical-flow desync stays an after-the-episode check in LiveSupervisor.
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
+from ..checks._util import _strip, quaternion_groups
+from ..checks.kinematics import _QUAT, _groups, _rotations, _same_turn
 from ..config import Thresholds
-from ..context import is_gripper, position_columns
+from ..context import is_gripper, no_place, position_columns
 from ..schema import ERROR, WARN, Finding
 
 
@@ -28,6 +31,17 @@ def _fmt_ts(sec: float) -> str:
     m = int(sec // 60)
     s = int(sec % 60)
     return f"{m:02d}:{s:02d}"
+
+
+def own_command(j: int, names: list[str], action_names: list[str]) -> int:
+    """The column of the command for reading J: the one with the same name, else the one in the same place. temperature[0] and
+    qpos[0] share no more than a number."""
+    word = lambda n: re.sub(r"^(?:observation\.)?state\[|^action\[", "[", n)  # noqa: E731
+    if j < len(names) and (j >= len(action_names) or _strip(action_names[j]) != _strip(names[j])):
+        same = [k for k, n in enumerate(action_names) if _strip(n) == _strip(names[j]) and (not _strip(n).startswith("[") or word(n) == word(names[j]))]
+        if len(same) == 1:
+            return same[0]
+    return j
 
 
 @dataclass
@@ -45,6 +59,17 @@ class _CamState:
     fps_drop_emitted: bool = False
 
 
+_RPY = re.compile(r"^(.*?)[._]?(roll|pitch|yaw)$", re.I)
+
+
+def _full_turn(a: float, b: float, least: float = 0.0) -> bool:
+    """Are A and B the two ends of an angle that starts again after a full turn, in radians or degrees? One that has been
+    below 0 (LEAST: its lowest reading) doesn't go from 0 to a full turn."""
+    lo, hi = min(a, b), max(a, b)
+    return any(abs(hi - lo - full) <= 0.01 * full and (abs(lo + hi) <= 0.01 * full or abs(lo) <= 0.01 * full and least >= -0.01 * full)
+               for full in (2 * np.pi, 360.0))
+
+
 class StreamingMonitor:
     """Stateful per-episode streaming checker fed one frame at a time during recording."""
 
@@ -56,9 +81,12 @@ class StreamingMonitor:
         idle_stretch_s: float | None = None,
         gripper_names: list[str] | None = None,
         expected_gripper_higher_open: bool | None = None,
+        action_names: list[str] | None = None,
     ) -> None:
         self.fps = float(fps)
         self.joint_names = list(joint_names or [])
+        self.action_names = list(map(str, action_names or []))
+        self._own: dict[int, int] = {}
         self.th = th or Thresholds()
         self.idle_stretch_s = float(idle_stretch_s if idle_stretch_s is not None else self.th.idle_tail_s)
         self.gripper_names = set(gripper_names or [])
@@ -67,6 +95,7 @@ class StreamingMonitor:
         # Cross-episode running scales (updated as clean motion is observed)
         self._step_hist: list[np.ndarray] = []
         self._joint_scale: np.ndarray | None = None
+        self._rotations: list[list[int]] | None = None      # the columns of each rotation, by name
         self._nonzero_seen: np.ndarray | None = None
         self.reset(episode_index=0)
 
@@ -185,6 +214,20 @@ class StreamingMonitor:
         self._down = np.where(ok & (gone <= -bar), self._down + 1, 0)
         return bool(max(self._up.max(), self._down.max()) >= 0.3 * self.fps)
 
+    def _same_rotation(self, j: int) -> bool:
+        """Is joint J a part of a rotation, and the jump of the last two rows only another way to write it?"""
+        if self._rotations is None:
+            names = [str(n) for n in self.joint_names]
+            self._rotations = [*quaternion_groups(names).values(), *_groups(names, _QUAT, "xyzw").values(), *_rotations(names),
+                               *_rotations(names, _RPY, ("roll", "pitch", "yaw"))]
+        for c in self._rotations:
+            if j not in c or self._prev2_state is None or self._prev_state is None or max(c) >= len(self._prev_state):
+                continue
+            a, b = self._prev2_state[c], self._prev_state[c]
+            if len(c) == 4 and a @ b < -np.cos(0.075) or len(c) == 3 and _same_turn(self.joint_names[j], (a, b)):
+                return True
+        return False
+
     def _check_joints(
         self, idx: int, rel_t: float, s: np.ndarray, a: np.ndarray | None
     ) -> list[Finding]:
@@ -250,6 +293,9 @@ class StreamingMonitor:
                     if j in self._spike_emitted:
                         continue
                     sc = max(float(self._joint_scale[j]), 1e-3)
+                    least = float(self._lo[j]) if self._lo is not None else 0.0
+                    if _full_turn(float(self._prev2_state[j]), float(self._prev_state[j]), least) or self._same_rotation(j):
+                        continue        # 179.99, -179.99, 179.99 degrees is one place
                     # Classic 1-frame glitch: jumps >= 15x p95 step and comes right back
                     if d_prev[j] > 15.0 * sc and d_curr[j] > 15.0 * sc and d_span[j] < 0.35 * d_prev[j]:
                         self._spike_emitted.add(j)
@@ -282,8 +328,14 @@ class StreamingMonitor:
                     self._zero_run[j] = 0
 
                 # Frozen encoder (skip grippers since blocked jaws are normal)
-                if not self._is_gripper_idx(j) and a is not None and j < len(a):
-                    cmd_away = abs(a[j] - s[j]) > max(5.0 * float(self._joint_scale[j]), 1.0)
+                # a speed or a step of 0 is no place far away from the reading
+                if j not in self._own:
+                    self._own[j] = own_command(j, self.joint_names, self.action_names)
+                c = self._own[j]
+                # (one that is given by its number too: that says which column it is, not which way it runs)
+                if not self._is_gripper_idx(j) and str(j) not in self.gripper_names and a is not None and c < len(a) and not (
+                        c < len(self.action_names) and no_place(self.action_names[c])):
+                    cmd_away = abs(a[c] - s[j]) > max(5.0 * float(self._joint_scale[j]), 1.0)
                     if step[j] == 0.0 and cmd_away:
                         if self._frozen_run[j] == 0:
                             self._frozen_start[j] = idx

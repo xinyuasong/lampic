@@ -89,11 +89,16 @@ Each finding in `quarantine.json` also says what that kind of fault did to train
 | no cost seen | within seed noise of clean | joint spikes, black frames, frozen camera, commands 0.3 s late |
 | not measured | not part of the lab test yet | everything else |
 
-The lab test trained ACT on `lerobot/aloha_sim_transfer_cube_human` (50 demos) with one fault in 10 of the 50,
-3 seeds, 100 sim rollouts each. Clean data scored 58.7%. A flipped gripper scored 38.3%, and leaving those 10 takes
-out gave 62.0%. It is one task and one policy, so "no cost seen" means not seen in that test. Holds don't change
-with the label. Faults that change what a signal means (a flipped gripper or command, mixed units or order, swapped
-cameras) are marked `"meaning": true` and listed first. `summary.hours` gives total, usable and held-back hours.
+The lab test trained ACT on `lerobot/aloha_sim_transfer_cube_human` (50 demos) with one fault in 10 of the 50. Each
+score comes from 3 trainings with 100 sim rollouts each. Clean data scored 58.7%. A flipped gripper scored 38.3%,
+and leaving those 10 takes out gave 62.0%. We then repeated the test for these three, with 200 rollouts per training,
+and got 51.3%, 30.0% and 59.3%. The flipped gripper was lowest both times. Clean data alone moved by 7.4 points between
+the two, so we can't say if leaving the 10 takes out beats it. It is one task and one policy, so "no cost seen" means
+not seen in that test. The same kind of fault can cost a lot when there is more of it. In another test of the same
+task, a camera was black for the whole take in 90% of the takes, and success fell from 56.3% to 13.2%. Lampic holds
+back the same recordings whatever this label says. Faults that change what a signal means (a flipped gripper or
+command, mixed units or order, swapped cameras) are marked `"meaning": true` and listed first.
+`summary.hours` gives total, usable and held-back hours.
 
 `export` never writes into the source dataset or a folder inside it, and refuses a folder that
 already has files unless you pass `--overwrite`. That replaces an earlier export or another dataset, once
@@ -334,8 +339,10 @@ not compare, or nothing differs but half or more of the settings could not be co
    moves (a policy thinking, an operator pausing) is flagged for trimming, not thrown out. One joint
    that moves on its own (a lift, a neck) or a base that drives counts as moving.
 9. **Stuck sensor.** A joint reading that stays on one value for 1 s or more while its command moves. A hand whose finger
-   readings hardly change in whole episodes, while their commands do.
-10. **Glitches.** One-to-three-frame spikes, exact-zero dropouts, all-zero frames, NaN or Inf values.
+   readings hardly change in whole episodes, while their commands do. An arm whose joint readings all stop changing for
+   1 s or more while its command keeps changing, and then jump from one row to the next.
+10. **Glitches.** One-to-three-frame spikes, exact-zero dropouts, all-zero frames, NaN or Inf values. Also rows in which every joint
+    of an arm reads exactly 0 while its gripper still has a normal reading.
     In hand-tracking data, zeros that a 0/1 column (such as `observation.hands.valid`) marks as "hand
     not found" are not called glitches. You get one line for the dataset instead.
 11. **Command and reading disagree.** The command and the measured joint move in opposite directions.

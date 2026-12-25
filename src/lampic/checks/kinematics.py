@@ -3,16 +3,20 @@ leader-follower calibration drift)."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import re
 
 import numpy as np
 
-from ..context import Context, is_gripper, is_rate
+from ..context import Context, base_columns, is_gripper, is_rate, no_place
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
 from ._util import (
+    _MOTOR,
+    _PLACE,
     _ROLE,
+    _SPEED,
     DELTA_NAME,
     GUESS,
     _corr,
@@ -27,7 +31,11 @@ from ._util import (
     orientation_channels,
     paired_spaces,
     quaternion_groups,
+    same_joints,
+    side_of,
 )
+from .gripper import gripper_joints
+from .poses import _AXIS, _BODY, _FEATURE, FINGER, SWITCH, _unturned, pose_groups
 
 
 def _zero_action_convention(ds: Dataset) -> tuple[bool, int, float]:
@@ -49,10 +57,12 @@ def _zero_action_convention(ds: Dataset) -> tuple[bool, int, float]:
     return (n_eps >= 3 and n_hit >= 0.5 * n_eps and share >= 0.01), n_hit, share
 
 
-def _moving_step_p99(ds: Dataset, ctx: Context, moving: float = 0.3, min_frames: int = 200) -> dict[str, np.ndarray]:
+def _moving_step_p99(ds: Dataset, ctx: Context, moving: float = 0.3, min_frames: int = 200,
+                     turns: dict[str, dict[int, float]] | None = None) -> dict[str, np.ndarray]:
     """Per feature and joint: the 99th percentile of |frame-to-frame change| over the frames where the
     robot moves. Only when there are enough moving frames, and only matters when the robot is still
-    for much of the time (else it is about the same as the all-frames p99)."""
+    for much of the time (else it is about the same as the all-frames p99). TURNS: a full turn for the columns whose
+    numbers start again after one, which is no step then."""
     out: dict[str, np.ndarray] = {}
     for feat in ("observation.state", "action"):
         parts = []
@@ -63,7 +73,10 @@ def _moving_step_p99(ds: Dataset, ctx: Context, moving: float = 0.3, min_frames:
                 continue
             mv = (m[1:] > moving) | (m[:-1] > moving)
             if mv.any():
-                parts.append(np.abs(np.diff(X, axis=0))[mv])
+                d = np.abs(np.diff(X, axis=0))[mv]
+                for j, full in (turns or {}).get(feat, {}).items():
+                    d[:, j] = np.minimum(d[:, j], np.abs(d[:, j] - full))
+                parts.append(d)
         if parts:
             D = np.concatenate(parts)
             if len(D) >= min_frames:
@@ -218,7 +231,243 @@ def _turned_over(a: np.ndarray, b: np.ndarray) -> bool:
     def quat(v):
         turn = np.linalg.norm(v)
         return np.r_[np.cos(turn / 2), v / max(turn, 1e-12) * np.sin(turn / 2)]
+    if np.abs(np.r_[a, b]).max() > 2 * np.pi + 0.1:     # degrees
+        return False
     return bool(np.linalg.norm(b - a) > np.pi and abs(quat(a) @ quat(b)) > np.cos(0.075))
+
+
+def _other_angles(a: np.ndarray, b: np.ndarray) -> bool:
+    """Three angles (rad) that change a lot while the rotation stays the same, to within 9 degrees. With the middle one near 90
+    degrees the first and the last turn about one axis, so only their sum or difference counts. At any angle, half a turn more
+    in both and the middle one mirrored is the same as well."""
+    d = np.abs(b - a).max()
+    if not (d > 0.15 and np.abs(np.r_[a, b]).max() <= np.pi + 0.01):
+        return False
+
+    def turn(k: int, angle: float) -> np.ndarray:
+        c, s, m, (u, v) = np.cos(angle), np.sin(angle), np.eye(3), ((1, 2), (2, 0), (0, 1))[k]
+        m[u, u], m[u, v], m[v, u], m[v, v] = c, -s, s, c
+        return m
+    x, y = ([turn(k, v) for k, v in enumerate(w)] for w in (a, b))
+    # roll, pitch and yaw about the axes of the room, or about those of the hand
+    apart = min(np.linalg.norm(p - q) / np.sqrt(2) for p, q in ((x[2] @ x[1] @ x[0], y[2] @ y[1] @ y[0]), (x[0] @ x[1] @ x[2], y[0] @ y[1] @ y[2])))
+    return bool(apart < min(0.15, 0.25 * d))
+
+
+def _rotations(names: list[str], rx: re.Pattern = _ROTVEC, parts: str | tuple[str, ...] = "xyz") -> list[list[int]]:
+    """The columns of each rotation in three numbers, in radians. 3.17, -3.17, 3.17 degrees is no half turn."""
+    return [c for c in _groups(names, rx, parts).values() if not any("deg" in str(names[k]).lower() for k in c)]
+
+
+def _same_turn(name: str, *pairs: tuple[np.ndarray, np.ndarray]) -> bool:
+    """Do the three numbers of each pair, one of them called NAME, say the same rotation? As a rotation vector or as three
+    angles, but all pairs in one way."""
+    return all(_turned_over(a, b) for a, b in pairs) or (
+        not re.search(r"rot_?vec|axis_?angle", str(name), re.I) and all(_other_angles(a, b) for a, b in pairs))
+
+
+@dataclasses.dataclass(frozen=True)
+class ArmStop:
+    """All joints of an arm read the same numbers in the rows FIRST to LAST. The next row is far away."""
+    first: int
+    last: int
+    side: str | None        # one arm of two, or None: the whole robot
+    cols: frozenset[int]    # its columns in observation.state
+    joint: str              # the joint that jumps the most
+    far: str                # how far, in words
+    size: float             # and by how many of its usual steps
+
+
+_FORCE = re.compile(r"(?:^|[^a-z])(?:ft|tare)(?:[^a-z]|$)|force|torque|wrench", re.I)     # ft.fx, wrist_ft_0, tool_force_x
+
+
+def _arm_columns(ds: Dataset, ctx: Context, feat: str) -> tuple[list[int], set[int]]:
+    """The columns of FEAT that say where the arm is, or where it should go: no gripper, base, switch or column that never
+    changes, and no reading of a speed or a force. The second set holds those that are part of a quaternion."""
+    mats = [e.signals[feat] for e in ds.episodes if e.signals.get(feat) is not None and len(e.signals[feat])]
+    names = next((e.names[feat] for e in ds.episodes if e.signals.get(feat) is not None and e.names.get(feat)), None)
+    sc = ctx.scales.get(feat, [])
+    if not mats or not names or len({m.shape[1] for m in mats}) > 1:
+        return [], set()
+    every = max(1, sum(map(len, mats)) // 50000)        # that many rows are enough to tell a switch from a joint
+    X = np.concatenate([m[::every] for m in mats])
+    other = {*gripper_joints(ds, names), *gripper_like_channels(ds, feat), *base_columns(names)}
+    told = next((e.names["action"] for e in ds.episodes if e.action is not None and e.names.get("action")), None)
+    if feat != "action" and told and same_joints(names, told):
+        other |= gripper_like_channels(ds, "action")        # told to open or close, and its reading is anything between
+    # by its own range: a step of 0.003 rad at 100 Hz is no switch
+    cols = [j for j in range(min(X.shape[1], len(sc), len(names))) if j not in other and sc[j].range > 1e-9
+            and not is_gripper(str(names[j])) and not discrete_channel(X[:, j] / min(sc[j].range, 1.0))
+            and (feat == "action" or not is_rate(str(names[j])) and not any(x.search(str(names[j])) for x in (_FORCE, _SEEN)))]
+    arm = [j for j in cols if not FINGER.search(str(names[j]))]     # a hand has a driver of its own
+    cols = arm if len(arm) >= 3 else cols
+    # the pose of a hand often comes from a driver of its own
+    own = {j for j in cols if not _BODY.search(str(names[j]))} - {j for c in pose_groups([str(n) for n in names]).values() for j in c}
+    cols = sorted(own) if len(own) >= 3 else cols
+    return cols, orientation_channels(np.nan_to_num(X), [])
+
+
+def _really_moved(p: np.ndarray, q: np.ndarray, top: np.ndarray) -> np.ndarray:
+    """Q - P for one row and the next, without what is only another way to write the same angle or rotation. TOP: how far away
+    from 0 each number gets. 6 degrees are no turn for one that reads 80 elsewhere."""
+    d = q - p
+    for full, fits in ((2 * np.pi, top <= 4 * np.pi + 0.1), (360.0, top > 4 * np.pi + 0.1)):
+        wraps = fits & (np.abs(np.abs(d) - full) < 0.05 * full)
+        d[wraps] -= np.sign(d[wraps]) * full
+    for k in range(len(d) - 2):
+        a, b = p[k: k + 3], q[k: k + 3]
+        if not np.abs(np.r_[a, b]).max() <= 2 * np.pi + 0.1:        # no rotation in radians, or not known
+            continue
+        # roll, pitch and yaw have two forms as well: both ends go half a turn, and the middle one is mirrored
+        half = np.abs(np.abs(b - a)[[0, 2]] - np.pi).max() < 0.15 and abs(abs(a[1] + b[1]) - np.pi) < 0.15
+        if half or _turned_over(a, b):
+            d[k: k + 3] = 0.0
+    return d
+
+
+_LINEAR = re.compile(r"lift$|torso|slide|rail|gantry|prismatic|linear|(?:^|[^a-z])(?:[mc]?m|met(?:er|re)s?|mil+imet\w+)(?:$|[^a-z])", re.I)
+
+
+def _how_far(ds: Dataset, ctx: Context, ep, cols: list[int], d: np.ndarray, size: np.ndarray) -> tuple[str, str]:
+    """The joint that jumps the most and how far, in degrees where the numbers surely are angles. SIZE: D by its usual step."""
+    names, sc = [str(ep.names["observation.state"][c]) for c in cols], ctx.scales["observation.state"]
+    turns = [k for k, n in enumerate(names) if _MOTOR.search(n) and not _PLACE.search(n) and not _LINEAR.search(n)]
+    if turns:
+        most = max(max(abs(sc[cols[k]].lo), abs(sc[cols[k]].hi)) for k in turns)
+        k = max(turns, key=lambda k: abs(d[k]))
+        # up to 1 or up to 100 can be a share of the way that a joint can go
+        said = re.search(r"deg|(?:^|[^a-z])rad(?:ians?)?(?:$|[^a-z])", names[k], re.I)
+        unit = 1.0 if 101 < most <= 720 else np.degrees(1) if 1.05 < most <= 6.6 else None
+        if said:
+            unit = 1.0 if said[0].lower() == "deg" else np.degrees(1)
+        if unit and size[k] >= 0.5 * size.max():
+            return names[k], f"{abs(d[k]) * unit:.0f} degrees"
+    k = int(np.argmax(size))
+    return names[k], f"by {abs(d[k]):.3g} ({100 * abs(d[k]) / sc[cols[k]].range:.0f}% of its range)"
+
+
+def _command_went_on(cmd: np.ndarray, usual: np.ndarray, fps: float, speeds: np.ndarray) -> bool:
+    """Does a command go somewhere in these rows? A hand that trembles on the leader arm, or a policy that is not quite sure,
+    changes the numbers in every row and stays in place. USUAL: the range of each command in the dataset. SPEEDS: which of
+    them say how fast to go. Those take the arm somewhere without a change."""
+    k = max(1, int(round(0.2 * fps)))
+    if len(cmd) < k + 1:
+        return False
+    went = np.ptp(np.lib.stride_tricks.sliding_window_view(cmd, k, axis=0).mean(axis=-1), axis=0)
+    step = np.abs(np.diff(cmd, axis=0))
+    step = np.array([np.median(x[x > 0]) if (x > 0).any() else 0.0 for x in step.T])
+    one_way = np.abs(np.median(cmd, axis=0)) if len(cmd) >= 0.5 * fps else np.zeros(len(usual))
+    # a command that is sent once or twice a second makes few and large steps, all in one direction
+    path, net = np.abs(np.diff(cmd, axis=0)).sum(axis=0), np.abs(np.median(cmd[-k:], axis=0) - np.median(cmd[:k], axis=0))
+    return bool(((went >= 0.005 * usual) & (went > 5 * step)).any() or ((net >= 0.05 * usual) & (net >= 0.7 * path)).any() or (speeds & (one_way >= 0.1 * usual)).any())
+
+
+def froze_then_jumped(ds: Dataset, ctx: Context) -> dict[int, list[ArmStop]]:
+    """Episode -> the stretches in which the readings of a whole arm stood still while the command went on, and after which
+    they jumped in one row to where the arm was by then. Seen in a public dataset of a real arm: 1 to 10 s, then 3 to 25
+    degrees. Its good recordings are full of stops as long as these, so all of this has to come together:
+    - every joint repeats its number to the last digit, for a second or more. A slow sensor or a coarse encoder repeats
+      it too, so the stop is also five times as long as what is usual in this episode;
+    - the command goes somewhere meanwhile. When it rests, the person paused;
+    - the first new row is further away than 99% of this robot's steps, and the steps after it are small beside it. An arm
+      that starts to move, however fast, goes on at that speed;
+    - it doesn't land where the episode began, which is a reset, and the command doesn't jump along, which is a cut.
+    With two arms, each has to show all of this by itself."""
+    cached = getattr(ds, "_froze_then_jumped", None)
+    if cached is not None:
+        return cached
+    out: dict[int, list[ArmStop]] = {}
+    with contextlib.suppress(AttributeError):
+        ds._froze_then_jumped = out
+    feat = "observation.state"
+    (arm, quats), (told, _) = _arm_columns(ds, ctx, feat), _arm_columns(ds, ctx, "action")
+    if len(arm) < 3 or not told or named_person(ds):        # trackers on a person have checks of their own
+        return out
+    names, anames = (next(e.names[f] for e in ds.episodes if e.signals.get(f) is not None and e.names.get(f)) for f in (feat, "action"))
+    groups: list[tuple[str | None, list[int], list[int]]] = []
+    for side in ("left", "right"):
+        groups.append((side, [c for c in arm if side_of(str(names[c])) == side], [c for c in told if side_of(str(anames[c])) == side]))
+    if any(len(cols) < 3 or not cmd for _, cols, cmd in groups):
+        groups = [(None, arm, told), *groups]
+    wide = [j for j, s in enumerate(ctx.scales[feat]) if s.range > 1e-9 and not (j < len(names) and _FORCE.search(str(names[j])))]
+    pairs = len(names) == len(anames) and paired_spaces(names, anames) and not action_is_delta(ds)
+    poses = {j for c in pose_groups([str(n) for n in names]).values() for j in c}
+    top = np.array([np.inf if j < len(names) and re.search("deg", str(names[j]), re.I) else max(abs(s.lo), abs(s.hi))
+                    for j, s in enumerate(ctx.scales[feat])])
+    # an arm can be told speeds for some joints and places for others, so the names count before what most of them do
+    speeds = {c for c, n in enumerate(anames) if no_place(str(n))} or {c for c in told if action_is_delta(ds)}
+    for ep in ds.episodes:
+        S, A = ctx.readings(ep, feat), ctx.readings(ep, "action")
+        if S is None or A is None or len(S) != len(A) or len(S) < 2 * ep.fps:
+            continue
+        seen = np.isfinite(S).any(axis=0)
+        with np.errstate(invalid="ignore"):
+            share = np.nan_to_num(np.abs(np.diff(S[:, wide], axis=0)) / [ctx.scales[feat][c].range for c in wide]).max(axis=1, initial=0.0)
+        # some drivers send nothing before one joint is a few percent of its way further
+        least_sent = float(np.percentile(share[share > 0], 5)) if (share > 0).any() else 0.0
+        switches = [X[:, j] for X, called in ((S, names), (A, anames)) for j, n in enumerate(called[:X.shape[1]]) if SWITCH.search(str(n))]
+        for side, cols, cmd in groups:
+            cols = [c for c in cols if seen[c]]
+            if len(cols) < 3 or not cmd:
+                continue
+            x, sc = S[:, cols], [ctx.scales[feat][c] for c in cols]
+            with np.errstate(invalid="ignore"):
+                d = np.diff(x, axis=0)
+            still = (d == 0).all(axis=1)
+            new = np.flatnonzero(~still)
+            if len(new) < 6:
+                continue
+            every = float(np.median(np.diff(new)))      # rows from one new reading to the next
+            least = max(10, round(ep.fps), 5 * every)
+            size = np.abs(d)
+            sent = np.nan_to_num(size).max(axis=1)      # and others before one is a degree further, whatever its way is
+            least_far = float(np.percentile(sent[sent > 0], 5)) if (sent > 0).any() else 0.0
+            tick = np.nanmin(np.where(size > 0, size, np.inf), axis=0)      # one count of a coarse encoder is no jump
+            brisk = np.array([max(s.dabs_p99, s.step, 0.01 * s.range, 3 * k) for s, k in zip(sc, tick, strict=True)])
+            for a, b in _runs(still):
+                i = b + 1           # the last row of the stop
+                # a stop at the very start or end is no jump in the middle: the first readings are old, or the stream ended
+                rows = max(b - a + 1, min(round((ep.t[min(i + 1, len(x) - 1)] - ep.t[a]) * ep.fps), 1.5 * (b - a + 1)))      # some may be lost
+                if rows < least or a < ep.fps or i + 3 >= len(x):
+                    continue
+                if any(s.first <= i and a <= s.last and None in (s.side, side) for s in out.get(ep.index, [])):
+                    continue        # the whole robot stopped, and that is said
+                if not x[i].any() or ep.t[i + 1] - ep.t[i] > 2.5 / ep.fps:
+                    continue        # a dropout, or rows that are gone: said elsewhere
+                jump = np.nan_to_num(_really_moved(S[i], S[i + 1], top))[cols]
+                size = np.abs(jump) / brisk
+                size[[c in quats for c in cols]] = 0.0          # q and -q are one rotation
+                if share[i] < 3 * least_sent or sent[i] < 3 * least_far or any(np.nanmax(v[max(a - int(0.5 * ep.fps), 0): i + 2]) != np.nanmin(v[max(a - int(0.5 * ep.fps), 0): i + 2]) for v in switches):
+                    continue        # an ordinary step of a driver like that, or the person let go of the arm, as a clutch says
+                later = [_really_moved(S[n], S[n + 1], top)[cols] for n in new[(new > i) & (new <= i + least)][:3]]
+                after = np.nan_to_num(np.abs(np.reshape(later, (-1, len(cols)))) / brisk).max(initial=0.0)
+                if size.max() < 1 or size.max() < 3 * after or np.sum(size >= 0.1) < 2:
+                    continue
+                away = np.abs(A[max(i - 2, a), cmd] - A[0, cmd]) / [max(ctx.scales["action"][c].range, 1e-9) for c in cmd]
+                if np.nanmax(np.abs(x[i + 1] - x[0]) / [s.range for s in sc]) <= 0.05 and np.nanmax(away) > 0.1:
+                    continue        # a reset. When the command was there before, the arm came home by itself
+                if pairs and S.shape[1] == A.shape[1]:
+                    # two recordings put together: the command jumps by about as much, and in the very same row. One that is
+                    # worked out from the reading sets out for the new place a row earlier
+                    way = jump / np.square([s.range for s in sc])
+                    before, along = (np.nansum(way * (A[k + 1] - A[k])[cols]) / (way @ jump) for k in (i - 1, i))
+                    if along > max(0.5, 2 * before):
+                        continue
+                # the command leaves before the arm does, so its last moments before the jump don't count
+                until = i + 1 - max(2, int(np.ceil(0.3 * ep.fps))) - int(every - 1)
+                if not _command_went_on(A[a: max(until, a)][:, cmd], np.array([ctx.scales["action"][c].range for c in cmd]), ep.fps,
+                                        np.array([c in speeds for c in cmd])):
+                    continue
+                same = [c for c in poses if c < S.shape[1] and side in (None, side_of(str(names[c]))) and (S[a: i + 1, c] == S[a, c]).all()]     # hung as well
+                stop = ArmStop(a, i, side, frozenset([*cols, *same]), *_how_far(ds, ctx, ep, cols, jump, size), float(size.max()))
+                said = out.setdefault(ep.index, [])
+                other = next((s for s in said if s.last == i and s.side != side and abs(s.first - a) <= max(2, 0.3 * ep.fps)), None)
+                if other:       # one driver for both arms
+                    said.remove(other)
+                    most = max(stop, other, key=lambda s: s.size)
+                    stop = dataclasses.replace(most, first=max(a, other.first), side=None, cols=stop.cols | other.cols)
+                said.append(stop)
+    return out
 
 
 def _jump_reason(ep, ctx: Context, feat: str, j: int, i: int, wrap: bool) -> str:
@@ -226,9 +475,12 @@ def _jump_reason(ep, ctx: Context, feat: str, j: int, i: int, wrap: bool) -> str
     if wrap:
         return "an angle wrapping around a full turn (unwrap it, e.g. np.unwrap, if a policy predicts it)"
     x = ep.signals[feat]
-    for cols in _groups(ep.names[feat], _ROTVEC, "xyz").values():
+    for cols in _rotations(ep.names[feat]):
         if j in cols and max(cols) < x.shape[1] and _turned_over(x[i, cols], x[i + 1, cols]):
             return ("the same rotation written the other way round (a rotation vector that changes by a full turn), so nothing "
+                    "moved. A policy that predicts these three numbers still sees a jump")
+        if j in cols and max(cols) < x.shape[1] and _same_turn(ep.names[feat][j], (x[i, cols], x[i + 1, cols])):
+            return ("the same rotation written in other numbers (three angles can say it in more than one way), so nothing "
                     "moved. A policy that predicts these three numbers still sees a jump")
     ref = "observation.state" if ep.state is not None else feat
     s, sc = ep.signals[ref], ctx.scales.get(ref, [])
@@ -310,6 +562,159 @@ def _only_gripper(ds: Dataset, feat: str, inferred: set[int]) -> bool:
                for j, x in enumerate(X.T) if (x != x[0]).any())
 
 
+_ANGLE = re.compile(r"(?:^|[^a-z])(?:r[xyz]|roll|pitch|yaw|rot\w*|orient\w*|ori|orn|euler|rpy|deg|rad)(?:$|[^a-z])", re.I)
+
+
+def _angle_turn(x: np.ndarray) -> float:
+    """A full turn in the unit of X (2 pi or 360) if X can be an angle that starts again after one: every value lies
+    within half a turn of 0, or between 0 and a full one, and the values reach both ends. Else 0."""
+    fin = x[np.isfinite(x)]
+    if not len(fin):
+        return 0.0
+    lo, hi = float(fin.min()), float(fin.max())
+    for full in (2 * np.pi, 200.0, 360.0):      # LeRobot writes the full turn of a wrist as -100 to 100
+        off = 0.002 * full      # -180.0 may be saved as -180.4 by a recorder that rounds
+        if hi - lo > 0.9 * full and (max(-lo, hi) <= full / 2 + off or (full != 200 and lo >= -off and hi <= full + off)):
+            return full
+    return 0.0
+
+
+def _at_an_end(x: np.ndarray, turn: float) -> np.ndarray:
+    """Exactly 0, or exactly the end of numbers that go round after TURN: also what a driver writes when a reading is lost."""
+    return np.isclose(np.asarray(x)[..., None], [0.0, turn / 2, -turn / 2, turn], rtol=0, atol=1e-9 * turn).any(axis=-1)
+
+
+def _jumps_along(stop: ArmStop, ep, ctx: Context, feat: str, j: int) -> set[int]:
+    """The rows in which column J of FEAT may jump as a part of STOP: it is a reading of that arm, or its command, which some
+    recorders work out from the reading. Then more than one command jumps with it."""
+    near = {i for i in (stop.last - 1, stop.last, stop.last + 1) if 0 <= i < ep.length - 1}
+    if feat == "observation.state":
+        return near if j in stop.cols else set()
+    mine = [c for c, n in enumerate(ep.names[feat][: len(ctx.scales[feat])]) if stop.side is None or side_of(str(n)) == stop.side]
+    # a lift or a head has a controller of its own, and its command is no part of this stop
+    plain = lambda n: _ROLE.sub("", _strip(str(n)))  # noqa: E731
+    stopped = {plain(n) for c, n in enumerate(ep.names["observation.state"]) if c in stop.cols}
+    mine = [c for c in mine if plain(ep.names[feat][c]) in stopped] or mine
+    if j not in mine:
+        return set()
+    size = [np.abs(ep.action[i + 1, mine] - ep.action[i, mine]) for i in sorted(near)]
+    usual = np.array([ctx.scales[feat][c].dabs_p99 for c in mine])
+    return {i for i, d in zip(sorted(near), size, strict=True) if (d > np.maximum(1.5 * usual, 1e-9)).sum() >= 2}
+
+
+_SEEN = re.compile(r"object|obj|cube|block|ball|target|goal|marker|tag|human|person|key_?point|tactile|touch", re.I)
+
+
+_ROBOT = re.compile(r"ee|tcp|effector|arm|hand|wrist|grip|pose|pos|state|robot|left|right|joint|motor|cart|tool|flange|tip|base|"
+                    r"(?:^|[._])[lr](?:$|[._])|\d", re.I)
+
+
+_WHEEL = re.compile(r"wheel|pwm", re.I)     # its angle, speed or power, and that is 0 whenever the robot stops
+
+
+_PAD = re.compile(r"press|taxel|fsr|contact|tof|proximity|distance|(?:^|[^a-z])(?:pad|range)(?:[^a-z]|$)", re.I)       # 0 is what they measure
+
+
+def _lost_rows(X: np.ndarray, names: list[str], fps: float, but: np.ndarray, gone: np.ndarray | None, fingers: set[int]) -> list[tuple[int, int, list[int]]]:
+    """(first row, last row, columns) where the joints of an arm all read exactly 0 for up to a second and are then back where
+    they were, while the gripper or another reading beside them goes on. BUT: rows that are said already. FINGERS: the columns
+    of grippers, whatever they are called."""
+    own = [j for j in range(min(X.shape[1], len(names))) if not is_rate(names[j]) and not any(x.search(names[j]) for x in (_FORCE, _SPEED, _WHEEL, FINGER, _SEEN, _PAD))]
+    posed = {j for c in pose_groups(names).values() for j in c}
+    own = [j for j in own if j in posed or _AXIS.search(names[j]) or j not in fingers and not is_gripper(names[j])]     # gripper_x is a place
+    # cup_x to cup_yaw say where a camera sees a thing, and are 0 while it doesn't
+    of = {j: _AXIS.sub("", _FEATURE.sub("", names[j])) for j in own if _AXIS.search(names[j])}
+    own = [j for j in own if not of.get(j) or _ROBOT.search(of[j])]
+    # valves, lamps and relays are 0 or 1 (or 255) and switch together
+    own = [j for j in own if len(on := np.unique(X[np.isfinite(X[:, j]) & (X[:, j] != 0), j])) != 1 or on[0] != round(on[0])]
+    if len(own) < 4 or len(X) < 5:
+        return []
+    Y = X[:, own]
+    zero = (Y == 0) & (True if gone is None else ~gone[:, own])
+    side = np.array([{"left": 1, "right": 2}.get(side_of(names[j]) or "", 0) for j in own])
+    usual, out, i = np.nanmedian(np.abs(np.diff(Y, axis=0)), axis=0), [], 1
+    fast = np.where(np.isfinite(np.diff(Y, axis=0)), _unturned(np.diff(Y, axis=0)), np.nan)       # 179 to -179 degrees is no fast step
+    if len(Y) >= 100:
+        fast = np.nanpercentile(np.where(zero[1:] | zero[:-1], np.nan, fast), 99, axis=0)
+    else:       # the median of the steps it makes: a slow driver repeats every number a few times
+        fast = np.array([np.median(v[v > 0]) if (v > 0).any() else 0.0 for v in fast.T])
+    while i < len(Y) - 1:
+        cols = np.flatnonzero(zero[i] & (Y[i - 1] != 0) & np.isfinite(Y[i - 1]))
+        if len(cols) < 4 or but[i]:
+            i += 1
+            continue
+        end = i
+        while end + 1 < len(Y) and zero[end + 1, cols].all():
+            end += 1
+        a, i = i, end + 1
+        if i >= len(Y) or end - a + 1 > max(1.0, fps):
+            continue
+        back = cols[(Y[i, cols] != 0) & np.isfinite(Y[i, cols])]
+        rest = (Y[a - 1] != 0) & np.isin(side, side[cols])
+        if len(back) < max(4, 0.9 * len(cols), 0.4 * rest.sum()):
+            continue
+        before, after = Y[a - 1, back], Y[i, back]
+        far = min(np.linalg.norm(before), np.linalg.norm(after))
+        if far < 3 * np.linalg.norm(np.nan_to_num(fast[back])):
+            continue        # a hand that opens to 0 gets there in steps it often makes
+        way = min(0.6 * far, (end - a + 2) * float(np.linalg.norm(np.nan_to_num(fast[back]))))      # an arm that moves is further by then
+        if np.linalg.norm(_unturned(after - before)) < max(0.25 * far, way) and far > 10 * np.linalg.norm(usual[back]):
+            out.append((a, end, [own[j] for j in back]))
+    # pads that hold nothing and the speed of a robot that stands are at 0 for good reasons, and then also for longer
+    return [r for r in out if not any(b - a + 1 > max(1.0, fps) for a, b in _runs((X[:, r[2]] == 0).all(axis=1)))]
+
+
+def _full_turns(ds: Dataset, angles: dict[str, set[int]]) -> dict[str, dict[int, float]]:
+    """feature -> column -> a full turn in its unit, for the columns that start again after one in some recording."""
+    out: dict[str, dict[int, float]] = {f: {} for f in angles}
+    for feat, cols in angles.items():
+        for e in ds.episodes:
+            X = e.signals.get(feat)
+            for j in cols - set(out[feat]):
+                if X is not None and X.ndim == 2 and j < X.shape[1] and (full := _angle_turn(X[:, j])):
+                    out[feat][j] = full
+    return out
+
+
+def _turning(ds: Dataset, feat: str) -> set[int]:
+    """The columns that surely are angles which start again after a full turn. A motor at 175 degrees that reads -180 for one
+    row lost a reading, and so did a place of 175 mm. So it is the roll, pitch or yaw of a pose, or it goes past that point
+    somewhere and turns on from there."""
+    out: set[int] = set()
+    names = next((list(map(str, e.names[feat])) for e in ds.episodes if e.signals.get(feat) is not None and e.names.get(feat)), [])
+    for cols in pose_groups(names).values():
+        out.update(c for c in cols if _ANGLE.search(names[c][-12:]))
+    numbered = [re.search(r"^(.*pose\D*)(\d+)\]?$", n, re.I) for n in names]
+    for j, m in enumerate(numbered):        # x, y, z and three angles
+        if m and int(m[2]) in (3, 4, 5) and {int(o[2]) for o in numbered if o and o[1] == m[1]} == set(range(6)):
+            out.add(j)
+    for e in ds.episodes:
+        X = e.signals.get(feat)
+        if X is None or X.ndim != 2 or len(X) < 20:
+            continue
+        for j in range(X.shape[1]):
+            x = X[:, j]
+            turn = 0.0 if j in out else _angle_turn(x)
+            if not turn:
+                continue
+            off, d = np.abs(np.abs(np.diff(x)) - turn), np.abs(np.diff(x))
+            way = np.minimum(off, d)        # how far it really went
+            step = float(np.median(way[way > 0])) if (way > 0).any() else 0.0
+            close = off <= min(max(0.0005 * turn, 3 * step), 0.005 * turn)
+            # the end itself only counts when it is the next number of a coarse angle: 359.9, 0.0, 359.9 degrees. From end
+            # to end exactly is what a cut-off reading does
+            tick = 1.5 * float(way[way > 0].min(initial=np.inf)) if turn != 200 and not (j < len(names) and _LINEAR.search(names[j])) else 0.0
+            if (close & (~(_at_an_end(x[1:], turn) | _at_an_end(x[:-1], turn)) | (off > 1e-9 * turn) & (off <= tick))).any():
+                out.add(j)      # from one end of its numbers to the other within a usual step
+                continue
+            for i in np.flatnonzero(off <= 0.05 * turn):
+                before, after = x[max(i - int(e.fps // 2), 0): i + 1], x[i + 1: i + 2 + int(e.fps // 2)]
+                if min(len(before), len(after)) >= 5 and all(np.ptp(y) < 0.4 * turn and len(np.unique(y)) >= 5 for y in (before, after)):
+                    out.add(j)
+                    break
+    return out
+
+
 def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
     guess = named_person(ds)
@@ -328,7 +733,16 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
     only_grip = {f: _only_gripper(ds, f, inferred_grip[f]) for f in ("observation.state", "action")}
     moving_p99 = _moving_step_p99(ds, ctx)
     marked = {f: marked_missing(ds, f)[0] for f in ("observation.state", "action")}
+    stops = froze_then_jumped(ds, ctx)
+    angles = {f: _turning(ds, f) for f in ("observation.state", "action")}
+    round_ = _full_turns(ds, angles)
+    fingers = inferred_grip["observation.state"] | set(gripper_joints(ds, next((list(map(str, e.names["observation.state"])) for e in ds.episodes if e.names.get("observation.state")), [])))
+    unturned = _moving_step_p99(ds, ctx, turns=round_) if any(round_.values()) else {}
     for ep in ds.episodes:
+        # the jump at the end of such a stop is part of that finding. Some recorders work the command out from the reading,
+        # and then it jumps along, a row before or after
+        ends = stops.get(ep.index, [])
+        beside = max(3, int(0.25 * ep.fps))     # rows in a quarter of a second
         for feat in ("observation.state", "action"):
             X = ep.signals.get(feat)
             sc = ctx.scales.get(feat)
@@ -355,7 +769,25 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                     out.append(Finding("spikes", "spikes.zero_frame", ERROR,
                                        f"{feat}: every joint reads exactly 0.0 for {b - a + 1} frame(s) between normal readings (dropped message)",
                                        episode=ep.index, frames=(a, b)))
+            # the same with a gripper, or anything else, that was read. They are so many in some datasets that each joint
+            # alone takes them for a usual step
+            lost = [] if feat == "action" or guess or only_grip[feat] else _lost_rows(X, [str(n) for n in nm], ep.fps, allzero, gone, fingers)
+            lost_at: dict[int, set[int]] = {}
+            for a, b, cols in lost:
+                for j in cols:
+                    lost_at.setdefault(j, set()).update(range(a - 1, b + 1))
+            arms: dict[frozenset, list[tuple[int, int, list[int]]]] = {}
+            for row in lost:        # each arm has a driver of its own
+                arms.setdefault(frozenset(side_of(str(nm[j])) for j in row[2]), []).append(row)
+            for rows in arms.values():
+                a, b, cols = rows[0]
+                often = f", {len(rows)} times in this episode" if len(rows) > 1 else ""
+                out.append(Finding("spikes", "spikes.zero_frame", ERROR,
+                                   f"{feat}: {len(cols)} of {X.shape[1]} readings ('{nm[cols[0]]}' to '{nm[cols[-1]]}') are exactly 0.0 for "
+                                   f"{b - a + 1} frame(s) between normal readings{often} (dropped message)",
+                                   episode=ep.index, frames=(a, b), value=float(len(rows))))
             orient = orientation_channels(X, nm)
+            vectors = [c for c in _rotations(nm) if max(c) < X.shape[1]]
             mp99 = moving_p99.get(feat)
             for j in range(min(X.shape[1], len(sc))):
                 x = X[:, j]
@@ -379,7 +811,26 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 # grippers snap open/shut in a frame or two by design (often binary commands)
                 thr = max(6.0 * p99, (0.25 if grip else 0.08) * s.range, 3.0 * tick)
                 big = np.nonzero(np.abs(d) > thr)[0]
-                reported = set()
+                reported = set(lost_at.get(j, ()))
+                turn, turns = (_angle_turn(x) if j in angles[feat] and not rate_like else 0.0), []
+                # an angle that often goes round has a usual step of a full turn, and nothing would ever be too large
+                full = 0.0 if rate_like else round_[feat].get(j, 0.0)
+                way = np.minimum(np.abs(d), np.abs(np.abs(d) - full)) if full else np.abs(d)     # how far it really went
+                least, some = thr, p99
+                if full:
+                    seen = way[np.isfinite(way)]
+                    usual = float(np.percentile(seen, 97)) if len(seen) else 0.0      # a lost row or two in a short take are no usual step
+                    some = min(p99, max(usual, float(unturned[feat][j]) if feat in unturned else 0.0))
+                    least = min(thr, max(6.0 * some, (0.25 if grip else 0.08) * s.range, 3.0 * tick))
+                    big = np.nonzero(np.abs(d) > least)[0]
+
+                def near(a: int, b: int, x=x, d=d, way=way, some=some, least=least, turn=turn, beside=beside) -> float:
+                    """How far the angle may be from the place where it starts again, before step A and after step B: one step
+                    that this joint often makes, or a few of those it makes just there. Slow where it turns back, it is close."""
+                    steps = np.where(np.abs(d) < 0.5 * turn, way, 0.0)[max(a - beside, 0): b + beside + 1]
+                    # 350, 0, 350 degrees is a lost reading. 179, -178, 179 is a small move, which is no glitch elsewhere either
+                    small = 0.005 if _at_an_end(x[a + 1: b + 1], turn).all() else 0.02
+                    return min(max(6 * float(np.nanmax(steps, initial=0.0)), some, small * turn), least, 0.1 * turn)
                 # short runs of exactly 0.0 between readings that are clearly away from zero
                 # (and on the same side of it): a dropped encoder read written as 0.0
                 away = max(3.0 * p99, 0.05 * s.range)
@@ -387,7 +838,9 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                     if b - a + 1 > 3 or a == 0 or b == len(x) - 1:
                         continue
                     l, r = x[a - 1], x[b + 1]
-                    if min(abs(l), abs(r)) > max(away, 2 * edge) and np.sign(l) == np.sign(r):
+                    if turn and turn - min(abs(l), abs(r)) <= near(a - 1, b):
+                        continue        # 359.99, 0, 359.99 degrees
+                    if a - 1 not in reported and min(abs(l), abs(r)) > max(away, 2 * edge) and np.sign(l) == np.sign(r):
                         out.append(Finding("spikes", "spikes.zero_dropout", ERROR,
                                            f"{feat} '{nm[j]}' reads exactly 0.0 for {b - a + 1} frame(s) between {l:.3g} and {r:.3g}: dropped encoder read",
                                            episode=ep.index, frames=(int(a), int(b)), joint=nm[j], value=float(l)))
@@ -399,19 +852,29 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                     for k in range(1, 4):
                         if i + k >= len(d):
                             break
-                        if np.abs(d[i + k]) > thr and np.sign(d[i + k]) != np.sign(d[i]):
+                        if np.abs(d[i + k]) > least and np.sign(d[i + k]) != np.sign(d[i]):
                             before, after = x[i], x[i + k + 1]
-                            if abs(after - before) < 0.25 * min(abs(d[i]), abs(d[i + k])) + (k + 1) * p99:
+                            if abs(after - before) < 0.25 * min(abs(d[i]), abs(d[i + k])) + (k + 1) * some:
                                 peak = x[i + 1: i + k + 1]
                                 zero = bool(np.all(peak == 0.0))
                                 if zero and min(abs(before), abs(after)) <= 2 * edge:
                                     continue
+                                if turn and max(way[i], way[i + k]) <= near(i, i + k) < abs(d[i]):
+                                    # 179, -179, 179 degrees: the angle moved by 2 and came back
+                                    if min(abs(d[i]), abs(d[i + k])) > thr:
+                                        turns.append((i, k, True))
+                                    reported.update(range(i, i + k + 1))
+                                    break
+                                if not zero and any(j in c and _same_turn(nm[j], (X[i, c], X[i + 1, c]), (X[i + k, c], X[i + k + 1, c])) for c in vectors):
+                                    turns.append((i, k, False))
+                                    reported.update(range(i, i + k + 1))
+                                    break
                                 code = "spikes.zero_dropout" if zero else "spikes.glitch"
                                 what = "drops to exactly 0.0" if zero else f"jumps by {d[i]:+.3g}"
                                 out.append(Finding("spikes", code, ERROR,
                                                    f"{feat} '{nm[j]}' {what} for {k} frame(s) and returns "
-                                                   + (f"({abs(d[i]) / p99:.0f}x its normal p99 step while moving)"
-                                                      if p99 > 0.01 * s.range else
+                                                   + (f"({abs(d[i]) / some:.0f}x its normal p99 step while moving)"
+                                                      if some > 0.01 * s.range else
                                                       f"({abs(d[i]) / s.range * 100:.0f}% of its range; it is usually still)"),
                                                    episode=ep.index, frames=(int(i + 1), int(i + k)), joint=nm[j],
                                                    value=float(d[i])))
@@ -423,18 +886,20 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                 # torque, velocity and current jump when a move starts or something is touched: that is
                 # physics, not a teleport
                 zr = zero_runs.get(feat, {}).get(ep.index, [])
-                skip = set()
+                # the jump at the end is part of that finding
+                skip = {i for s in ends for i in _jumps_along(s, ep, ctx, feat, j)}
                 for _g, a, b, _n in zr:
                     skip.update((a - 1, b))   # the jump onto the placeholder (frame a-1 -> a) and off it (b -> b+1)
                 steps = [] if (grip or rate_like) else [i for i in big if i not in reported and i not in skip
-                                                         and abs(d[i]) > max(10 * p99, 0.3 * s.range)]
+                                                         and abs(d[i]) > max(thr, 10 * p99, 0.3 * s.range)]
                 if feat == "action" and j in free:
                     # a stick or a trigger that is let go falls to exactly 0 at once, and is pushed as fast. A command
                     # that is back where it was within a second was lost
                     steps = [i for i in steps if x[i] != 0 and x[i + 1] != 0 or _lost_for_a_while(x, i, ep.fps)]
+                said = False
                 if steps:
                     i = steps[0]
-                    wrap = abs(abs(d[i]) - 2 * np.pi) < 0.3 or abs(abs(d[i]) - 360) < 15
+                    wrap = abs(abs(d[i]) - 2 * np.pi) < 0.3 or abs(abs(d[i]) - 360) < 15 or abs(abs(d[i]) - turn) <= min(thr, 0.1 * turn)
                     # Velocity/delta action channels are centred on zero and jump legitimately between commands
                     vel_like = False
                     if feat == "action" and not wrap and s.range > 0:
@@ -447,10 +912,17 @@ def check_spikes(ds: Dataset, ctx: Context) -> list[Finding]:
                                 and float(q95) > 0.05 * s.range
                             )
                     if not vel_like:
+                        said = wrap
                         why = _jump_reason(ep, ctx, feat, j, i, wrap)
                         out.append(Finding("spikes", "spikes.step", WARN,
                                            f"{feat} '{nm[j]}' jumps {d[i]:+.3g} in one frame ({len(steps)}x in episode; {abs(d[i]) / s.range * 100:.0f}% of its range) without returning: {why}",
                                            episode=ep.index, frames=(int(i), int(i + 1)), joint=nm[j], value=float(d[i])))
+                if turns and not said:
+                    i, k, wrap = turns[0]
+                    out.append(Finding("spikes", "spikes.step", WARN,
+                                       f"{feat} '{nm[j]}' jumps {d[i]:+.3g} in one frame and is back {k} frame(s) later "
+                                       f"({len(turns)}x in episode): {_jump_reason(ep, ctx, feat, j, i, wrap)}",
+                                       episode=ep.index, frames=(int(i), int(i + k + 1)), joint=nm[j], value=float(d[i])))
     return out
 
 
@@ -709,9 +1181,9 @@ def _lag_frames(a: np.ndarray, s: np.ndarray, lmax: int, signed: bool = True) ->
     n = len(a)
     best, bk = -2.0, 0
     for k in range(-lmax, lmax + 1):
-        x, y = (a[: n - k], s[k:]) if k >= 0 else (a[-k:], s[: n + k])
-        if len(x) < 10:
+        if n - abs(k) < 10:
             continue
+        x, y = (a[: n - k], s[k:]) if k >= 0 else (a[-k:], s[: n + k])
         sx, sy = x.std(), y.std()
         if sx < 1e-12 or sy < 1e-12:
             continue
