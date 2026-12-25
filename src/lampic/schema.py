@@ -140,6 +140,7 @@ class VideoFeatures:
     changing: float | None = None         # share of pixels whose brightness changes over the episode
                                           # (fixed camera: the arm's region; camera on the arm: ~all)
     own_fps: float | None = None          # the camera's rate, when it isn't one picture per data row
+    same_since: np.ndarray | None = None  # (n,) the first frame of the stretch in which nothing in the picture changes, see video_decode
 
 
 def declared_camera_fps(features: dict[str, Any], camera: str) -> float | None:

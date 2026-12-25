@@ -186,7 +186,7 @@ def _lag_chart(result: AuditResult) -> str:
 # heading of a group of held episodes -> the findings that belong under it. A finding that isn't here goes under the
 # name of its check, which says enough for a late camera.
 _HEADINGS = {
-    "Robot never moved": ("idle.dead_episode",),
+    "Robot never moved": ("idle.dead_episode", "idle.command_ignored"),
     "Mostly waiting": ("idle.mostly_still",),
     "Something moved while robot was still": ("video.scene_change",),
     "Frames lost while recording": ("video.missing_frames", "video.dropped_frames"),
@@ -203,7 +203,7 @@ _HEADINGS = {
     "Hand tracking frozen or lost without a mark": ("integrity.hands_held", "integrity.hands_unmarked",
                                                     "integrity.pose_held"),
     "Sensor log empty or unreadable": ("integrity.sensor_empty", "integrity.sensor_unreadable"),
-    "One arm's joints stopped updating while its camera shows it moving": ("integrity.arm_stopped_updating",),
+    "One arm's joints stopped updating while the arm moves or should move": ("integrity.arm_stopped_updating",),
     "One arm's joints stopped updating": ("integrity.arm_frozen",),
     "Copies of another episode": ("integrity.duplicate_episode",),
     "Inverted joint or gripper sign": ("sign.inverted", "gripper.polarity_flip"),
@@ -284,16 +284,19 @@ def _finding_li(f: Finding) -> str:
             f'{" <span class=muted>(" + _e(", ".join(loc)) + ")</span>" if loc else ""}</li>')
 
 
+_VERDICT = {"quarantine": "keep out of training", "warn": "worth a look"}
+
+
 def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str, det_idx: dict[tuple[int, str], dict] | None = None) -> str:
     ds = result.dataset
     ep = next((e for e in ds.episodes if e.index == ei), None)
     label = ds.episode_labels.get(ei)
     if ep is None:  # listed in metadata, no data rows
-        return (f'<div class="card q" id="ep{ei}"><h3>Episode {ei} <span class="verdict fail">{verdict}</span>'
+        return (f'<div class="card q" id="ep{ei}"><h3>Episode {ei} <span class="verdict fail">{_VERDICT.get(verdict, verdict)}</span>'
                 f' <span class="muted">no data rows</span></h3><ul>'
                 + "".join(_finding_li(f) for f in fs) + "</ul></div>")
     head = (f'<div class="card {"q" if verdict == "quarantine" else "w"}" id="ep{ei}"><h3>Episode {ei}'
-            f'{" · " + _e(label) if label else ""} <span class="verdict {"fail" if verdict == "quarantine" else "warnb"}">{verdict}</span>'
+            f'{" · " + _e(label) if label else ""} <span class="verdict {"fail" if verdict == "quarantine" else "warnb"}">{_VERDICT.get(verdict, verdict)}</span>'
             f' <span class="muted">{ep.length} frames · {ep.length / ep.fps:.1f} s</span></h3>')
     body = ["<ul>" + "".join(_finding_li(f) for f in sorted(fs, key=lambda f: f.severity != ERROR)) + "</ul>"]
     # evidence thumbnails from findings
@@ -340,6 +343,14 @@ def _episode_card(result: AuditResult, ei: int, fs: list[Finding], verdict: str,
     return head + "".join(body) + "</div>"
 
 
+def export_hint(fmt: str, held: int, checked: int) -> tuple[str, str]:
+    """(command, what to know about it) that writes the good episodes. Empty when there are none, or no joints to write."""
+    if not held or held >= checked or fmt == "webdataset":
+        return "", ""
+    return "lampic export YOUR_DATASET --out clean", (
+        "Add the audit's --fps, --gripper, --episodes, --max-episodes or topic options. --no-video leaves the cameras out")
+
+
 def render(result: AuditResult, doc: dict, detections: dict | None = None) -> str:
     ds = result.dataset
     s = doc["summary"]
@@ -348,17 +359,21 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
     worn = ds.fmt == "webdataset"
     checks = [(k, _WORN_LABELS.get(k, v) if worn else v) for k, v in CHECKS]
     against = "gyroscope" if worn else "joint"
-    rows = []
+    rows, quiet = [], []
     for key, label in checks:
         c = s["checks"][key]
         if not c["ran"]:
             why = "no robot data" if worn and key not in ("video", "lag") else "no video"
             rows.append(f"<tr><td>{_e(label)}</td><td colspan=3 class=muted>not run ({why})</td></tr>")
             continue
+        if not (c["episodes_error"] or c["episodes_warn"] or c["dataset_findings"]):
+            quiet.append(label)
+            continue
         rows.append(f"<tr><td>{_e(label)}</td><td class='{'sev-error' if c['episodes_error'] else ''}'>{c['episodes_error']}</td>"
                     f"<td class='{'sev-warn' if c['episodes_warn'] else ''}'>{c['episodes_warn']}</td><td>{c['dataset_findings']}</td></tr>")
     ds_f = [f for f in result.findings if f.episode is None]
-    ds_rows = "".join(_finding_li(f) for f in sorted(ds_f, key=lambda f: -{"error": 2, "warn": 1, "info": 0}[f.severity]))
+    ds_rows = "".join(_finding_li(f) for f in sorted(ds_f, key=lambda f: f.severity != ERROR) if f.severity != "info")
+    notes = "".join(_finding_li(f) for f in ds_f if f.severity == "info")
     per_ep: dict[int, list[Finding]] = {}
     for f in result.findings:
         if f.episode is not None:
@@ -384,6 +399,14 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
             cards.append(_episode_card(result, ei, per_ep.get(ei, []), "warn", det_idx=det_idx))
             shown += 1
     more = len(q) + len(w) - shown
+    n = s["quarantined"]
+    verdict = (("PASS: nothing to keep out of training" if not n else f"PASS, with {n} to keep out of training") if passed else
+               f"FAIL: {n} episode{'s' if n != 1 else ''} to keep out of training" if n else "FAIL: see what was found below")
+    command, know = export_hint(ds.fmt, n, s["episodes_checked"])
+    next_step = ("" if not command else "<p>Next: look at the episodes below. Then write only the good ones with "
+                 f'<span class="mono">{command}</span>. {know}. Or skip the episodes that quarantine.json lists.</p>')
+    table = (f"<table><tr><th>Check</th><th>Keep out</th><th>Worth a look</th><th>In the whole dataset</th></tr>{''.join(rows)}</table>"
+             if rows else "<p class=muted>Nothing.</p>")
     toc = " ".join(f'<a class="mono" href="#ep{i}">{i}</a>' for i in q[:400])
     checks_plain_footer = ", ".join(_e(label) for _, label in checks)
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -391,22 +414,25 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
 <style>{CSS}</style></head><body><main>
 <h1>Episode Autopsy</h1>
 <div class="muted mono">{_e(doc['source'])} · {_e(ds.fmt)} {_e(ds.version)} ·{' ' + _e(ds.robot_type) + ' ·' if ds.robot_type else ''} {ds.fps:g} fps · lampic {_e(doc['tool_version'])} · {_e(doc['created_utc'])}</div>
-<p><span class="verdict {'pass' if passed else 'fail'}">{'GATE PASSED' if passed else 'GATE FAILED'}</span></p>
+<p><span class="verdict {'pass' if passed else 'fail'}">{verdict}</span></p>
 <div class="kpis">
 <div class="kpi"><b>{s['episodes_checked']}</b>episodes checked</div>
-<div class="kpi"><b class="sev-error">{s['quarantined']}</b>quarantined ({s['quarantined_pct']}%)</div>
-<div class="kpi"><b class="sev-warn">{s['warned']}</b>warnings only</div>
+<div class="kpi"><b class="{'sev-error' if q else ''}">{s['quarantined']}</b>keep out of training ({s['quarantined_pct']}%)</div>
+<div class="kpi"><b class="{'sev-warn' if w else ''}">{s['warned']}</b>worth a look, can still train on</div>
 <div class="kpi"><b>{s['seconds']} s</b>run time</div></div>
-<h2>Checks</h2><table><tr><th>Check</th><th>Episodes quarantined</th><th>Episodes warned</th><th>Dataset-level findings</th></tr>{''.join(rows)}</table>
-<h2>Dataset-level findings</h2>{'<ul>' + ds_rows + '</ul>' if ds_rows else '<p class=muted>None.</p>'}
-<h2>Camera-to-{against} lag</h2>{_lag_chart(result) or '<p class=muted>No camera with measurable lag.</p>'}
-<h2>Flagged episodes</h2>
-{'<p class="toc">Quarantined: ' + toc + '</p>' if toc else '<p class=muted>No quarantined episodes.</p>'}
+{next_step}
+<h2>What was found</h2>{table}
+{f'<p class=muted>Nothing found: {_e(", ".join(x[0].lower() + x[1:] for x in quiet))}.</p>' if quiet else ''}
+{'<h2>In the whole dataset</h2><ul>' + ds_rows + '</ul>' if ds_rows else ''}
+<h2>Episodes</h2>
+{'<p class="toc">Keep out of training: ' + toc + '</p>' if toc else '<p class=muted>No episode has to stay out of training.</p>'}
 {''.join(cards)}
-{f'<p class=muted>{more} more flagged episodes are listed in quarantine.json.</p>' if more > 0 else ''}
+{f'<p class=muted>{more} more episodes are listed in quarantine.json.</p>' if more > 0 else ''}
+<h2>Camera delay against the {against + 's' if against == 'joint' else against}</h2>{_lag_chart(result) or '<p class=muted>No camera whose delay could be measured.</p>'}
+{'<h2>Good to know</h2><ul>' + notes + '</ul>' if notes else ''}
 <div class="muted" style="margin-top:30px">
-<p>Quarantine = at least one error-level finding. Lag is estimated by cross-correlating
-optical-flow magnitude with {against} speed; treat values with low match r as rough. Thresholds are in quarantine.json.</p>
+<p>An episode stays out of training when it has at least one error. The delay of a camera is estimated by comparing the motion
+in the picture with the {against} speed; r says how well the two match, and a low r is a rough estimate. The thresholds are in quarantine.json.</p>
 <p>Checks in lampic: {checks_plain_footer}.</p>
 </div>
 </main></body></html>"""

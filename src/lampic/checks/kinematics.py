@@ -4,6 +4,7 @@ leader-follower calibration drift)."""
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import re
 
 import numpy as np
@@ -479,6 +480,47 @@ def _one_sided_quaternions(eps: list, sn: list[str], an: list[str]) -> list:
     return out
 
 
+def _turns(eps: list) -> dict[int, tuple[int, ...]]:
+    """column -> the six columns of the rotation it belongs to: two directions of length 1 at a right angle, which is how
+    many arms write the pose of the hand. Found by the values, and only where the command usually is where the hand is."""
+    fits: list[tuple[float, list[int]]] = []
+    some = eps[:: max(1, len(eps) // 20)]
+    S, A = (np.concatenate([x[:: max(1, len(x) // 200)] for x in xs]) for xs in ([e.state for e in some], [e.action for e in some]))
+    ok = np.isfinite(S).all(axis=1) & np.isfinite(A).all(axis=1)
+    S, A = S[ok], A[ok]
+    for k in range(S.shape[1] - 5 if len(S) else 0):
+        for u, v in (((k, k + 1, k + 2), (k + 3, k + 4, k + 5)), ((k, k + 2, k + 4), (k + 1, k + 3, k + 5))):
+            U, V, six = S[:, list(u)], S[:, list(v)], [*u, *v]
+            off = float(max(np.abs((U * U).sum(axis=1) - 1).max(), np.abs((V * V).sum(axis=1) - 1).max(), np.abs((U * V).sum(axis=1)).max()))
+            if off < 0.02 and np.median(np.linalg.norm(A[:, six] - S[:, six], axis=1)) < 0.1:
+                fits.append((off, six))
+    out: dict[int, tuple[int, ...]] = {}
+    for _, six in sorted(fits):         # beside a level hand, a height near 0 and five of the six numbers fit nearly as well
+        if not out.keys() & set(six):
+            out.update(dict.fromkeys(six, tuple(six)))
+    return out
+
+
+def _only_behind(e, j: int, six: tuple[int, ...], a0: int, a1: int, delay: int) -> bool:
+    """A hand that turns slower than its command is still on the way while the command turns back, so the two run against each
+    other for a moment. A sign that is wrong gives itself away: with the sign put right, the command lies on the reading."""
+    A, S = e.action[a0:a1 - delay if a1 == e.length else a1, list(six)], e.state[a0 + delay:a1 + delay, list(six)]
+    if np.nanmax(np.abs((A[:, :3] * A[:, 3:]).sum(axis=1)), initial=0) > 0.02:
+        return False        # one wrong sign in it, and the command is no rotation any more
+    c = six.index(j)
+    # only where this number is away from where it mostly is: a hand that is level nearly all the time shows its sign when it tilts
+    out = np.maximum(*(np.abs(x[:, c] - np.nanmedian(x[:, c])) for x in (A, S)))
+    far = out >= 0.5 * np.nanmax(out)
+    A, S = A[far], S[far]
+    # an angle with the wrong sign, or a mirrored frame, turns several of the six at once, and the command is a rotation still
+    wrong = (np.array(m) for m in itertools.product((1, -1), repeat=6) if m[c] < 0)
+
+    def apart(signs) -> float:
+        return float(np.nanmedian(np.linalg.norm(A * signs - S, axis=1)))
+
+    return min(map(apart, wrong)) > apart(1) / 4
+
+
 def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
     out = []
     eps = [e for e in ds.episodes if e.state is not None and e.action is not None
@@ -495,6 +537,8 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
     corr = np.full((len(eps), D), np.nan)
     offs = np.full((len(eps), D), np.nan)
     wins: list[list[list[tuple[int, int, float]]]] = [[[] for _ in range(D)] for _ in eps]
+    turns = {} if steps else _turns(eps)
+    delays: dict[int, float] = {}
     for r, e in enumerate(eps):
         for j in range(D):
             a, s = e.action[:, j], e.state[:, j]
@@ -503,7 +547,7 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
             offs[r, j] = np.nanmedian(a - s)
     for j in range(min(D, len(sc))):
         vel = [(_velocity(e.action[:, j]), _velocity(e.state[:, j])) for e in eps]
-        delay_s = _follow_delay(vel, [e.fps or ctx.fps or 30.0 for e in eps])
+        delay_s = delays[j] = _follow_delay(vel, [e.fps or ctx.fps or 30.0 for e in eps])
         for r, e in enumerate(eps):
             fps = e.fps or ctx.fps or 30.0
             wins[r][j] = _window_corr(e.action[:, j], e.state[:, j], fps, sc[j].range,
@@ -545,15 +589,19 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
                   or (split and pos > neg))
         if tracks:
             for r in range(len(eps)):
-                bad = [(a0, a1) for a0, a1, c in wins[r][j] if c <= -0.5]
-                whole = bool(ok[r] and col[r] < -0.5)
-                if whole and pos < neg:
-                    continue   # most episodes run the other way: the convention question is a dataset one
                 e = eps[r]
                 fps = e.fps or ctx.fps or 30.0
+                mine, whole = wins[r][j], bool(ok[r] and col[r] < -0.5)
+                if j in turns:
+                    late = int(round(delays.get(j, 0.0) * fps))
+                    mine = [w for w in mine if w[2] > -0.5 or not _only_behind(e, j, turns[j], w[0], w[1], late)]
+                    whole = whole and not _only_behind(e, j, turns[j], 0, e.length, late)
+                bad = [(a0, a1) for a0, a1, c in mine if c <= -0.5]
+                if whole and pos < neg:
+                    continue   # most episodes run the other way: the convention question is a dataset one
                 # one clearly reversed stretch is enough at 20 fps and up; below that a 2 s stretch
                 # holds few frames, so ask for two
-                strong = fps >= 20 and any(c <= -0.7 for _, _, c in wins[r][j])
+                strong = fps >= 20 and any(c <= -0.7 for _, _, c in mine)
                 if not whole and (not (len(bad) >= 2 or strong) or wagree < SIGN_TRACKS):
                     continue
                 if whole:
@@ -561,10 +609,9 @@ def check_sign(ds: Dataset, ctx: Context) -> list[Finding]:
                            f"(r above 0.5 in {pos} of {int(ok.sum())} episodes)")
                     val = float(col[r])
                 else:
-                    runs = _merge_runs([(a0, a1) for a0, a1, c in wins[r][j] if c <= -0.5]
-                                       or [min(wins[r][j], key=lambda w: w[2])[:2]])
+                    runs = _merge_runs(bad)
                     a0, a1 = max(runs, key=lambda x: x[1] - x[0])
-                    worst = min(c for _, _, c in wins[r][j])
+                    worst = min(c for _, _, c in mine)
                     more = f" and {len(runs) - 1} more stretch{'es' if len(runs) > 2 else ''}" if len(runs) > 1 else ""
                     msg = (f"{label} '{sn[j]}' command runs opposite to the measured position from {a0 / fps:.1f} s to "
                            f"{a1 / fps:.1f} s{more} (r={worst:.2f}; this joint follows its command in "

@@ -128,5 +128,6 @@ def load(path: str, episodes=None, max_episodes=None, **opts) -> Dataset:
         return load_hdf5(path, episodes=episodes, max_episodes=max_episodes, fps=opts.get("fps"))
     if is_webdataset(path):
         return load_webdataset(path, episodes=episodes, max_episodes=max_episodes, video=opts.get("video", True))
-    raise ValueError(f"{path}: not a LeRobot dataset (meta/info.json), and no .mcap, .hdf5/.h5, RLDS .tfrecord, "
-                     f"Zarr replay buffer or WebDataset .tar shards found")
+    from .unknown import explain
+
+    raise ValueError(explain(path))

@@ -28,6 +28,16 @@ from lampic.live import (
 )
 
 
+def _replace(tmp: str, path: str) -> None:
+    """os.replace, tried again for up to 2 s: Windows refuses it at the moment somebody has the old file open."""
+    for _ in range(200):
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:
+            time.sleep(0.01)
+    os.replace(tmp, path)
+
+
 class _SimulatedLeRobotRecorder:
     """Writes LeRobot v2.1 episodes incrementally to disk, one episode per save_episode()."""
 
@@ -68,13 +78,13 @@ class _SimulatedLeRobotRecorder:
         tmp = os.path.join(self.root, "meta", "info.json.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(info, f)
-        os.replace(tmp, os.path.join(self.root, "meta", "info.json"))
+        _replace(tmp, os.path.join(self.root, "meta", "info.json"))
 
         ep_tmp = os.path.join(self.root, "meta", "episodes.jsonl.tmp")
         with open(ep_tmp, "w", encoding="utf-8") as f:
             for row in self._episodes_jsonl:
                 f.write(json.dumps(row) + "\n")
-        os.replace(ep_tmp, os.path.join(self.root, "meta", "episodes.jsonl"))
+        _replace(ep_tmp, os.path.join(self.root, "meta", "episodes.jsonl"))
 
     def add_frame(self, frame: dict) -> None:
         # Accepted for LeRobotDataset API parity.
@@ -99,7 +109,7 @@ class _SimulatedLeRobotRecorder:
         })
         ppath = os.path.join(self.root, "data", "chunk-000", f"episode_{idx:06d}.parquet")
         pq.write_table(table, ppath + ".tmp")
-        os.replace(ppath + ".tmp", ppath)
+        _replace(ppath + ".tmp", ppath)
 
         self._total_frames += len(st)
         self.num_episodes += 1

@@ -76,8 +76,8 @@ def format_one_line(f: Finding, fps: float) -> str:
     if f.frames is not None and fps > 0 and f.frames[1] > f.frames[0]:
         dur = f" {(f.frames[1] - f.frames[0] + 1) / fps:.1f} s"
 
-    if f.code == "video.frozen" and cam:
-        return f"{cam} cam froze{dur}{at}"
+    if f.code == "video.frozen":
+        return f"{cam + ' cam' if cam else 'all cameras'} froze{dur}{at}"
     if f.code == "video.black" and cam:
         return f"{cam} cam black/blank{dur}{at}"
     if f.code == "video.dropped_frames" and cam:
@@ -101,6 +101,8 @@ def format_one_line(f: Finding, fps: float) -> str:
         return f"{f.joint or 'signal'} NaN/Inf{at}"
     if f.code in ("idle.dead_episode", "idle.leading", "idle.trailing", "idle.live_stretch"):
         return f"idle{dur}{at}"
+    if f.code == "idle.command_ignored":
+        return "robot never moved, but its command did"
     if f.code in ("spikes.glitch", "spikes.zero_dropout", "spikes.step"):
         return f"{f.joint or 'joint'} spike/dropout{at}"
     if f.code in ("schema.camera_swap", "schema.camera_role_swap"):
@@ -332,8 +334,9 @@ class LiveSupervisor:
             if vf.camera not in sees and len(vf.diff) > 1 and float((vf.diff > self.th.frozen_diff).mean()) > 0.3:
                 sees[vf.camera] = True
         checks.run("video", video_checks.check_video, ds, ctx, videos, self.th, sees)
+        checks.run("video", video_checks.check_hung_cameras, ds, ctx, videos, self.th, checks.findings)
         if len(videos) >= 2:
-            checks.run("video", video_checks.check_camera_swap, videos)
+            checks.run("video", video_checks.check_camera_swap, videos, ds=ds)
         roles, rf = checks.value("video", video_checks.check_camera_roles, videos, otherwise=({}, []))
         checks.findings += rf
         checks.findings += checks.value("lag", sync.check_lag, ds, ctx, videos, self.th, roles, otherwise=([], []))[0]

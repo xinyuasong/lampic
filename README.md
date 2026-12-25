@@ -1,5 +1,24 @@
 # lampic
 
+Lampic is a free, open source tool by [Interlap](https://interlap.xinyuasong.com). It checks robot recordings before you
+train on them and finds faults such as a frozen camera, a sensor that dropped out or a gripper that reads backwards.
+
+Have a question about a result? [Open an issue](https://github.com/xinyuasong/lampic/issues) or
+[write to us](https://interlap.xinyuasong.com/#start). Asking is free.
+
+## Check your recordings
+
+```bash
+pip install "lampic[all]"
+lampic audit ./my_dataset
+```
+
+`my_dataset` is a folder with a LeRobot dataset, `.mcap` or `.hdf5` files, or [another format](#audit-a-whole-dataset-lampic-audit), or the
+name of a dataset on Hugging Face. Lampic says which episodes to keep out of training and why, and writes a report with plots
+and pictures. Your recordings stay on your computer. ROS 1 bags have to become `.mcap` first, and Lampic prints the commands for that.
+
+## Check your gripper before you train OpenVLA
+
 Does the gripper in this robot dataset fit your training code? Run this inside your
 OpenVLA or OpenVLA-OFT checkout:
 
@@ -21,7 +40,7 @@ to change ([what it doesn't see](#what-an-ok-does-not-cover)). No GPU, no Tensor
 
 ## Audit a whole dataset (`lampic audit`)
 
-`lampic audit` is a pre-training data-quality gate for robot learning datasets. Point it at a LeRobot dataset
+Point `lampic audit` at a LeRobot dataset
 (local folder or Hugging Face id), a folder of MCAP teleop recordings, HDF5 episodes
 (ALOHA / robomimic style), an RLDS / Open X-Embodiment TFRecord dataset (no TensorFlow needed),
 a Zarr replay buffer (Diffusion Policy / UMI), or WebDataset `.tar` shards of video recordings from

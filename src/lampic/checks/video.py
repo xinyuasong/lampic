@@ -12,9 +12,9 @@ import re
 import numpy as np
 
 from ..config import Thresholds
-from ..context import Context, parked_sides, position_columns
+from ..context import Context, is_gripper, is_rate, parked_sides, position_columns
 from ..schema import ERROR, INFO, WARN, Dataset, Finding, VideoFeatures
-from ._util import _runs
+from ._util import _runs, side_of
 
 
 def _thumbs(vf: VideoFeatures, frames: list[int]) -> list[tuple[int, bytes]]:
@@ -117,6 +117,75 @@ def another_changes(vfs: list[VideoFeatures], vf: VideoFeatures, when: np.ndarra
         if v2 is not vf and len(v2.t) >= 3 and np.mean(v2.diff[_robot_frame(v2.t, when)] > 2 * th.frozen_diff) >= 0.8:
             return v2.camera
     return None
+
+
+def _stretches(vf: VideoFeatures) -> list[tuple[int, int]]:
+    """(first, last) frame of each stretch in which nothing in the picture changes, see video_decode.same_since."""
+    if vf.same_since is None or not len(vf.same_since):
+        return []
+    a = np.unique(vf.same_since)
+    return list(zip(a.tolist(), [*(a[1:] - 1).tolist(), len(vf.same_since) - 1], strict=True))
+
+
+HUNG_S = 2.0     # every camera of an episode shows one picture for this long while the robot moves
+DIM_STD = 5.0    # gray-level std below this = so dark that a moving arm changes no more than the video compression does
+
+
+def _travels(ep, ctx: Context, rows: np.ndarray, least: float = 0.15) -> bool:
+    """Do two or more joints really go somewhere in these rows? Noise in a speed, a column with the time, or one finger that
+    closes also count as motion elsewhere, and a camera need not see them."""
+    key = "observation.state" if ep.state is not None else "action"
+    x, sc = ep.signals.get(key), ctx.scales.get(key, [])
+    k = max(1, int(round(0.5 * ep.fps)))
+    if x is None or len(rows) < 2 * k:
+        return False
+    x = x[rows[: len(rows) // k * k]]
+    with np.errstate(all="ignore"):
+        way = np.ptp(np.nan_to_num(x[:, : len(sc)]).reshape(-1, k, min(x.shape[1], len(sc))).mean(axis=1), axis=0)
+    return int(sum(w >= least * s.range > 0 for w, s in zip(way, sc, strict=False))) >= min(2, x.shape[1])
+
+
+def check_hung_cameras(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]], th: Thresholds,
+                       known: list[Finding]) -> list[Finding]:
+    """Every camera shows one still picture while the robot moves. One camera alone may look at nothing that moves, or repeat
+    pictures all the time because it is slower than the rows, so check_video leaves it alone then. All of them can't, but an arm
+    can start or reach outside every picture. Held back only when it lasts for the whole episode: those pictures teach nothing."""
+    out: list[Finding] = []
+    eps = {e.index: e for e in ds.episodes}
+    for ei, vfs in videos.items():
+        ep = eps[ei]
+        cams = [v for v in vfs if len(v.t) and "depth" not in v.camera.lower() and float(np.median(v.luma_std)) >= th.uniform_std]
+        dim = [float(np.median(v.luma_std)) < DIM_STD for v in cams]
+        said = {f.camera for f in known if f.episode == ei and f.code == "video.frozen"}
+        if len(cams) < 2 or said >= {v.camera for v in cams} or not ep.length or all(dim):
+            continue
+        common = [(-np.inf, np.inf)]
+        for v in cams:
+            # a camera that works has some noise, so a picture of a scene at rest is seldom an exact repeat
+            own = [(v.t[a], v.t[b]) for a, b in _stretches(v) if b > a and (v.diff[a + 1:b + 1] <= th.frozen_diff).mean() >= 0.4]
+            common = [(max(a, c), min(b, d)) for a, b in common for c, d in own if min(b, d) - max(a, c) >= HUNG_S]
+        motion, busy = ctx.motion.get(ei), ctx.busy.get(ei)
+        if motion is None or len(motion) != ep.length:
+            continue
+        moves = (motion > th.moving) | (busy if busy is not None and len(busy) == ep.length else False)
+        hung = []
+        for a, b in common:
+            rows = np.nonzero((ep.t >= a) & (ep.t <= b))[0]
+            if len(rows) and moves[rows].mean() >= 0.5 and _travels(ep, ctx, rows) and not _command_holds(ep, ctx, rows):
+                hung.append((float(a), float(b)))
+        if not hung:
+            continue
+        a, b = max(hung, key=lambda x: x[1] - x[0])
+        v = cams[0]
+        i, j = (int(np.argmin(np.abs(v.t - x))) for x in (a, b))
+        total = sum(y - x for x, y in hung)
+        most = total >= 0.9 * float(ep.t[-1] - ep.t[0]) and not any(dim)      # a dark one may have seen the arm
+        out.append(Finding("video", "video.frozen", ERROR if most else WARN,
+                           f"all {len(cams)} cameras show one still picture for {total:.1f} s "
+                           f"({_clock(a)} to {_clock(b)}{', and more' if len(hung) > 1 else ''}) while the robot is moving "
+                           f"({', '.join(x.camera for x in cams)}){'' if most else '. Look at the video: did they hang, or was the robot out of view?'}",
+                           episode=ei, frames=(i, j), value=float(j - i + 1), thumbs=_thumbs(v, [i, (i + j) // 2, j])))
+    return out
 
 
 def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
@@ -518,12 +587,53 @@ def check_frame_rate(ds: Dataset, videos: dict[int, list[VideoFeatures]]) -> lis
     return out
 
 
-def check_camera_swap(videos: dict[int, list[VideoFeatures]], min_episodes: int = 5) -> list[Finding]:
+def _working_arms(ds: Dataset) -> dict[int, str]:
+    """The side that does the task while the other one rests, in the episodes where that is clear. An arm rests when none of
+    its joints covers a tenth of what it covers in another episode, so an arm that never works never counts as resting."""
+    eps = [e for e in ds.episodes if e.state is not None and len(e.state) > 1]
+    cols: dict[str, list[int]] = {}
+    for j, n in enumerate((eps[0].names.get("observation.state") or []) if eps else []):
+        if (sd := side_of(str(n))) and not is_gripper(str(n)) and not is_rate(str(n)):
+            cols.setdefault(sd, []).append(j)
+    eps = [e for e in eps if e.names.get("observation.state") == eps[0].names.get("observation.state")]
+    if set(cols) != {"left", "right"}:
+        return {}
+    # how far each joint travels in each episode. A joint without a single reading says nothing about its arm there: NaN
+    moved = np.full((len(eps), max(map(max, cols.values())) + 1), np.nan)
+    for i, e in enumerate(eps):
+        for j in (j for c in cols.values() for j in c if j < e.state.shape[1]):
+            x = e.state[np.isfinite(e.state[:, j]), j]
+            if len(x) > 1:
+                moved[i, j] = np.percentile(x, 99) - np.percentile(x, 1)
+    top = np.max(np.nan_to_num(moved), axis=0)
+    share = moved / np.maximum(top, 1e-9)
+    # a joint that no episode uses has only its noise, and that is as large in one as in the next. Its travel is tiny also
+    # beside that of the others, but 18 cm are no noise beside 40 degrees
+    most = {sd: share[:, [j for j in c if top[j] >= min(0.02 * top[c].max(), 0.01)]].max(axis=1) for sd, c in cols.items()}
+    return {e.index: sd for i, e in enumerate(eps) for sd, other in (("left", "right"), ("right", "left"))
+            if most[other][i] < 0.1 < most[sd][i]}
+
+
+def _other_arm_works(arms: dict[int, str], ei: int, usual: list[int], a: VideoFeatures, b: VideoFeatures) -> bool:
+    """Do two wrist cameras look like each other's usual picture because the arms took turns? Then this episode is done by the
+    arm that rests in most of the USUAL ones, and its camera is the one that sees everything move."""
+    sides = {side_of(v.camera): v.changing for v in (a, b) if MOUNTED.search(v.camera)}
+    busy = arms.get(ei)
+    if busy is None or set(sides) != {"left", "right"} or None in sides.values():
+        return False
+    rest = "right" if busy == "left" else "left"
+    turns = [arms.get(i) == rest for i in usual]
+    return bool(turns) and float(np.mean(turns)) > 0.5 and sides[busy] > sides[rest] + 0.3
+
+
+def check_camera_swap(videos: dict[int, list[VideoFeatures]], min_episodes: int = 5, ds: Dataset | None = None) -> list[Finding]:
     """Camera keys swapped in some episodes (wrist stream saved under the top-camera key, etc.).
 
     Each camera gets a fingerprint: the median of its per-episode average picture (16x12 colour).
-    An episode whose camera X looks much more like camera Y's fingerprint than X's own is swapped.
+    An episode whose camera X looks much more like camera Y's fingerprint than X's own is swapped. Two wrist cameras also
+    look like that when the other arm does the task this time, and then the joints of DS clear them.
     """
+    arms: dict[int, str] | None = None
     out: list[Finding] = []
     per_cam: dict[str, dict[int, np.ndarray]] = {}
     for ei, vfs in videos.items():
@@ -543,6 +653,11 @@ def check_camera_swap(videos: dict[int, list[VideoFeatures]], min_episodes: int 
                     continue
                 d_other = float(np.abs(img - ref[o]).mean())
                 if own[ei] > 3 * typical and d_other < 0.5 * own[ei] and d_other < 2 * typical + 5:
+                    arms = arms if arms is not None else _working_arms(ds) if ds is not None else {}
+                    seen = {vf.camera: vf for vf in videos[ei]}
+                    usual = [i for i, d in own.items() if d <= 3 * typical]
+                    if o in seen and _other_arm_works(arms, ei, usual, seen[c], seen[o]):
+                        break
                     out.append(Finding("schema", "schema.camera_swap", ERROR,
                                        f"camera '{c}' in this episode looks like '{o}' (picture distance {d_other:.1f} vs {own[ei]:.1f} to its own key; typical {typical:.1f}): camera keys swapped",
                                        episode=ei, camera=c, value=d_other))

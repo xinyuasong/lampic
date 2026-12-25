@@ -6,9 +6,9 @@ import dataclasses
 
 import numpy as np
 
-from ..context import Context, lone_motion, position_columns, travelling
+from ..context import Context, is_gripper, lone_motion, position_columns, travelling
 from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding
-from ._util import _runs, model_input
+from ._util import _runs, action_is_delta, model_input, paired_spaces
 from .person import carried, person_data
 
 
@@ -164,12 +164,41 @@ def _extent(ep: Episode, ctx: Context, travels: dict[str, np.ndarray]) -> float:
     return float(max(far, default=0.0))
 
 
+def _ignored(ep: Episode, ctx: Context, travels: dict[str, np.ndarray]) -> tuple[int, float, float] | None:
+    """A robot that stands still for the whole episode while its command goes somewhere: which joint is told to go furthest,
+    how far, and how far the busiest joint went, as a share of its range. None when any joint moves, a gripper included."""
+    S, A = ctx.readings(ep, "observation.state"), ctx.readings(ep, "action")
+    sc, ac = ctx.scales.get("observation.state", []), ctx.scales.get("action", [])
+    if S is None or A is None or S.shape != A.shape or not len(sc) == len(ac) == S.shape[1]:
+        return None
+    names = ep.names.get("observation.state")
+    cols = np.nonzero(travels["observation.state"] & position_columns(names, S.shape[1]))[0]
+    arm = [j for j in cols if ac[j].range > 0 and not (names and is_gripper(str(names[j])))]
+    if not arm or not np.isfinite(S[:, cols]).all() or not np.isfinite(A[:, arm]).all():
+        return None     # what is missing may have been the movement
+    # an open-or-closed gripper that snaps shut in one row doesn't travel, and the robot did something all the same
+    hands = [j for j in range(S.shape[1]) if names and sc[j].range > 0 and is_gripper(str(names[j]))]
+    went = max(float(np.ptp(S[np.isfinite(S[:, j]), j])) / sc[j].range for j in {*cols, *hands} if np.isfinite(S[:, j]).any())
+    told = np.abs(A[:, arm] - A[0, arm]) / np.array([ac[j].range for j in arm])
+    j = int(np.argmax(told.max(axis=0)))
+    # a robot that follows, however late, gets further than this. The command must stay away for a moment: one wrong row is no order
+    if went >= 0.01 or told[:, j].max() < max(0.015, 4 * went) or np.sum(told[:, j] >= 0.01) < max(3, 0.2 * ep.fps):
+        return None
+    asked = float(np.abs(A[:, arm[j]] - A[0, arm[j]]).max())
+    if np.ptp(S[:, arm[j]]) >= 0.5 * asked:
+        return None     # a small order that the joint did carry out
+    return arm[j], asked, went
+
+
 def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: float = 2.0,
                min_tail_frac: float = 0.25, max_idle_share: float = 0.5) -> list[Finding]:
     out = []
     person = person_data(ds)
     n_idle = n_all = 0
     travels = {f: travelling(ds, ctx, f) for f in ("observation.state", "action") if f in ctx.scales}
+    first = next((e for e in ds.episodes if e.state is not None and e.action is not None), None)
+    obeys = (first is not None and not person and not action_is_delta(ds)
+             and paired_spaces(first.names.get("observation.state") or [], first.names.get("action") or []))
     for ep in ds.episodes:
         m = ctx.motion.get(ep.index)
         if m is None or ep.length < 5 or (ep.state is None and ep.action is None):
@@ -208,6 +237,17 @@ def check_idle(ds: Dataset, ctx: Context, deadband: float = 0.05, min_tail_s: fl
             out.append(Finding("idle", "idle.dead_episode", ERROR,
                                f"robot is still for {100 * frac_idle:.0f}% of the episode: nothing was demonstrated",
                                episode=ep.index, value=frac_idle))
+            continue
+        lost = _ignored(ep, ctx, travels) if obeys and not (base is not None and np.any(base)) else None
+        if lost:
+            j, far, went = lost
+            name = (ep.names.get("observation.state") or [])[j: j + 1]
+            out.append(Finding("idle", "idle.command_ignored", WARN,
+                               f"the robot never moves in this episode, although its command does: '{name[0] if name else j}' is told to go "
+                               f"{far:.3g} from where it started, and no joint moves more than {100 * went:.1f}% of its range. Look at "
+                               f"the video: when the robot stands still there too, it was stopped or in a fault, and the episode shows nothing. "
+                               f"Leave it out then",
+                               episode=ep.index, joint=name[0] if name else None, value=far))
             continue
         if frac_idle > 0.9:
             # long episodes where the robot waits between short moves (a policy thinking, an operator

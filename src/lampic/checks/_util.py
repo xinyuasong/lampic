@@ -19,6 +19,18 @@ def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     return list(zip(starts.tolist(), ends.tolist(), strict=False))
 
 
+def _ranges(ids: list[int]) -> str:
+    """Sorted episode numbers as text: 0-5, 7, 9-12."""
+    out, a = [], None
+    for j, x in enumerate(ids):
+        if a is None:
+            a = x
+        if j + 1 == len(ids) or ids[j + 1] != x + 1:
+            out.append(str(a) if a == x else f"{a}-{x}")
+            a = None
+    return ", ".join(out)
+
+
 def _corr(a: np.ndarray, b: np.ndarray) -> float:
     ok = np.isfinite(a) & np.isfinite(b)
     if ok.sum() < 5:
@@ -37,6 +49,11 @@ def _strip(name: str) -> str:
     for p in ("observation.state.", "action.", "main_", "follower_", "leader_"):
         name = name.replace(p, "")
     return name.lower()
+
+
+def joint_of(name: str) -> str:
+    """The joint that a reading or a command belongs to: 'elbow' for 'elbow.pos', 'follower_elbow.pos' and 'elbow_cmd'."""
+    return _ROLE.sub("", _strip(name))
 
 
 def same_joints(state_names, action_names) -> bool:

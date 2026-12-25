@@ -34,7 +34,7 @@ import numpy as np
 
 from ..context import Context, is_gripper
 from ..schema import ERROR, INFO, WARN, Dataset, Finding
-from ._util import _corr, _strip, discrete_channel, gripper_like_channels
+from ._util import _corr, _runs, _strip, discrete_channel, gripper_like_channels
 
 
 @dataclass(frozen=True)
@@ -101,12 +101,20 @@ class Vote:
     at_end: float = 0.0  # share of those frames where the gripper sits at its own travel limit in
                          # the voted closing direction (an end stop, not an object)
     where: float = 0.0   # median position of the gripper on those frames
+    # when the frames in which the jaws stand at their end were left out of the vote: where that is, and how far the
+    # command stood past it (share of the span)
+    end: float | None = None
+    past: float = 0.0
+    asked: float = 0.0      # and the command while something else held the jaws
 
 
-def _vote(x: np.ndarray, u: np.ndarray, span: float, travel: tuple[float, float] | None = None) -> Vote | None:
+def _vote(x: np.ndarray, u: np.ndarray, span: float, travel: tuple[float, float] | None = None, fps: float | None = None) -> Vote | None:
     """TRAVEL: the ends that the command U was mapped onto. Jaws that stand at one end and are told to go to the other
     haven't started yet. When every object stops them at the same place, that is all there is to see, and it points the
-    wrong way."""
+    wrong way.
+
+    FPS: leave out the frames in which the jaws stand at an end of their travel with the command a little past it, when it is
+    also much further past them somewhere else for 0.7 s. None when the episode doesn't show both."""
     ok = np.isfinite(x) & np.isfinite(u)
     if ok.sum() < 20 or span <= 0:
         return None
@@ -117,13 +125,55 @@ def _vote(x: np.ndarray, u: np.ndarray, span: float, travel: tuple[float, float]
     if travel:
         near = 0.1 * (travel[1] - travel[0])
         m &= ~((err > 0) & (x <= travel[0] + near) | (err < 0) & (x >= travel[1] - near))
+    stood, past, asked, where = None, 0.0, 0.0, None
+    if fps:
+        k = max(1, round(0.1 * fps))
+        pad = np.pad(x, k, mode="edge")
+        rests = m & (np.abs(pad[2 * k:] - pad[:-2 * k]) < 0.02 * span)      # slow jaws hardly move from one frame to the next
+        low, high = x <= float(np.min(x)) + 0.05 * span, x >= float(np.max(x)) - 0.05 * span
+        for way, at_end in ((1, high), (-1, low)):
+            weak, strong = rests & (err * way > 0), rests & (err * way < 0) & ~at_end
+            a, b = max(_runs(strong), key=lambda r: r[1] - r[0], default=(0, -1))
+            if (b - a + 1 >= 0.7 * fps and weak.sum() > strong.sum() and np.mean(at_end[weak]) >= 0.95
+                    and 3 * np.median(np.abs(err[weak])) < np.median(np.abs(err[strong]))):
+                stood, past = float(np.median(x[weak])), float(np.median(np.abs(err[weak])))
+                where, asked = float(np.median(x[a: b + 1])), float(np.median(u[a: b + 1]))
+                m &= ~(err * way > 0)
+                break
+        else:
+            return None
     if m.sum() < 5:
         return None
     e = err[m]
     d = 1 if np.median(e) > 0 else -1
     end = float(np.nanmax(x)) if d > 0 else float(np.nanmin(x))
     at_end = float(np.mean(np.abs(x[m] - end) <= 0.05 * span))
-    return Vote(-1, d, int(m.sum()), float(np.mean(np.sign(e) == d)), float(np.median(np.abs(e))), at_end, float(np.median(x[m])))
+    return Vote(-1, d, int(m.sum()), float(np.mean(np.sign(e) == d)), float(np.median(np.abs(e))), at_end,
+                float(np.median(x[m])) if where is None else where, stood, past, asked)
+
+
+def _ends_apart(grasps: list[Vote], votes: list[Vote], spans: dict[int, tuple[float, float]]) -> list[Vote]:
+    """A command that stands a little past open for most of an episode outvotes its grasps in VOTES. GRASPS leave those frames
+    out. Are they right? The jaws end at the same place in every episode, and objects stop them now here and now there, while
+    the command asks for the same. When both places are the same every time, or the command makes the difference, nobody can
+    say which one is the end."""
+    if len(grasps) < 3:
+        return []
+    span = float(np.median([spans[v.episode][1] - spans[v.episode][0] for v in grasps]))
+    at = float(np.median([v.end for v in grasps]))
+    good = [v for v in grasps if abs(v.end - at) <= 0.02 * span]
+    wide, asked = (float(np.ptp(np.percentile([getattr(v, k) for v in good], [10, 90]))) if good else 0.0 for k in ("where", "asked"))
+    if len(good) < 0.8 * len(grasps) or wide < 0.05 * span or asked > 0.5 * wide:
+        return []
+    # one that ends at the other side may be flipped. Or its jaws hold gently at the closed end, and what looks like its
+    # grasp is the usual open end
+    past = float(np.median([v.past for v in good]))
+    out = good + [v for v in grasps if abs(v.end - at) > 0.02 * span and v.strength > 3 * past
+                  and abs(v.where - at) > 0.05 * span]
+    # the same weak push at the other end in as many episodes: half of the set may be flipped, and that is not for us to say
+    rest = {v.episode for v in out}
+    other = [v for v in votes if v.episode not in rest and v.at_end >= 0.5 and v.strength <= 3 * past and abs(v.where - at) > 0.5 * span]
+    return out if 3 * len(other) < len(out) else []
 
 
 def _fix(conv: Convention, lo: float, hi: float, flip: bool) -> str:
@@ -209,6 +259,9 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
         if j >= len(sc):
             continue
         ja = _action_index(ds, j, names, anames) if anames else None
+        told = [e for e in eps if ja is not None and e.action is not None and ja < e.action.shape[1]]
+        if not told:
+            ja = None       # the command has a name and no column
         if ja is not None and ja in used:
             continue  # second finger of the same gripper: one command, report it once
         if ja is not None:
@@ -222,12 +275,13 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
             same_units = (abs(xs_lo - us_lo) < 0.5 * w and abs(xs_hi - us_hi) < 0.5 * w
                           and 0.33 < (us_hi - us_lo + 1e-12) / (xs_hi - xs_lo + 1e-12) < 3)
         votes: list[Vote] = []
+        grasps: list[Vote] = []     # of the episodes that show the end of the travel and a grasp, see _ends_apart
         spans: dict[int, tuple[float, float]] = {}
         cmd_spans: dict[int, tuple[float, float]] = {}
         sign, guess = 1, False
         if ja is not None and not same_units:
-            xs = np.concatenate([e.state[:, j] for e in eps if e.action is not None])
-            us = np.concatenate([e.action[:, ja] for e in eps if e.action is not None])
+            xs = np.concatenate([e.state[:, j] for e in told])
+            us = np.concatenate([e.action[:, ja] for e in told])
             c = _corr(us, xs)
             sign = -1 if np.isfinite(c) and c < 0 else 1
             # A command that is only open or closed marks the ends of the travel. One that takes every position is on a
@@ -271,10 +325,14 @@ def infer(ds: Dataset, ctx: Context, explicit: list[str] | None = None) -> dict[
                 u = lo + f * (hi - lo)
                 if guess:
                     u = np.where((f <= 0.05) | (f >= 0.95), u, np.nan)
-            v = _vote(x, u, hi - lo, ends)
-            if v:
-                v.episode = e.index
-                votes.append(v)
+            for found, fps in ((votes, None), (grasps, e.fps)):
+                v = _vote(x, u, hi - lo, ends, fps)
+                if v:
+                    v.episode = e.index
+                    found.append(v)
+        clear = {v.episode: v for v in _ends_apart(grasps, votes, spans)}
+        votes = [clear.pop(v.episode, v) for v in votes]
+        votes = sorted([*votes, *clear.values()], key=lambda v: v.episode)
         strong = [v for v in votes if v.agree >= 0.7]
         up = sum(1 for v in strong if v.closing > 0)
         down = len(strong) - up
@@ -477,7 +535,7 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
         used = [mags[k] for k in widths if not _cmd_still(g, k)]
         if typical > 0 and len(widths) >= 4:
             for k, w in widths.items():
-                if len(used) >= 2 and _cmd_still(g, k) and mags[k] > 10 * float(np.median(used)) and not _reached(
+                if len(used) >= 2 and np.median(used) > 0 and _cmd_still(g, k) and mags[k] > 10 * float(np.median(used)) and not _reached(
                         mags[k], _peers(read, k, mags, high=10 * float(np.median(used)))):
                     out.append(Finding("gripper", "gripper.scale_mixed", ERROR,
                                        f"gripper '{label_name}' rests at {g['spans'][k][0]:.3g}..{g['spans'][k][1]:.3g} here, "
@@ -562,10 +620,10 @@ def check_gripper(ds: Dataset, ctx: Context, target: str | None = None,
                     # the gripper barely moves here (a short piece cut mid-grasp, or one held open):
                     # no grasp to read the direction from, and the stall test turns jitter into votes
                     continue
-                if v.at_end >= 0.5:
+                if v.at_end >= 0.5 and v.end is None:
                     # the jaws stand at their own travel limit while the command pushes past it: the
                     # other episodes' OPEN end stop (a piece that starts or ends mid-grasp sees only
-                    # the opening), not an object stopping a flipped close
+                    # the opening), not an object stopping a flipped close. An episode that showed both ends has told them apart
                     continue
                 out.append(Finding("gripper", "gripper.polarity_flip", ERROR,
                                    f"gripper '{label_name}' closes the other way in this episode: on {v.frames} stalled frames the "
