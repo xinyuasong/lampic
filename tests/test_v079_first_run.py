@@ -58,7 +58,31 @@ def test_a_file_ending_is_never_a_line_of_its_own(tmp_path, name):
 
 def test_a_folder_of_datasets_names_them(tmp_path):
     text = said(put(tmp_path, "cups/meta/info.json", "towels/meta/info.json"))
-    assert "2 LeRobot datasets" in text and str(tmp_path / "cups") in text
+    assert "2 datasets in subfolders" in text and str(tmp_path / "cups") in text
+
+
+def test_a_dataset_one_or_two_levels_down_is_named(tmp_path):
+    import json
+
+    put(tmp_path, "toy/1.0.0/toy-train.tfrecord-00000-of-00001")
+    (tmp_path / "toy" / "1.0.0" / "features.json").write_text(json.dumps({}))
+    for start in (tmp_path, tmp_path / "toy"):
+        text = said(str(start))
+        assert f"lampic audit {unknown._quote(str(tmp_path / 'toy' / '1.0.0'))}" in text and "HDF5" not in text
+
+
+@pytest.mark.parametrize("inside", ["data", "data/chunk-000", "videos"])
+def test_a_folder_inside_a_dataset_leads_to_the_dataset(tmp_path, inside):
+    put(tmp_path, "set/meta/info.json", "set/data/chunk-000/episode_000000.parquet", "set/videos/a.mp4")
+    text = said(str(tmp_path / "set" / inside))
+    assert text.endswith(f"lampic audit {unknown._quote(str(tmp_path / 'set'))}")
+
+
+def test_a_lerobot_folder_without_its_info_file(tmp_path):
+    text = said(put(tmp_path, "data/chunk-000/episode_000000.parquet", "meta/episodes.jsonl"))
+    assert "meta/info.json is missing" in text and "one .hdf5 file" not in text
+    (tmp_path / "other").mkdir()
+    assert "found 1 .parquet" in said(put(tmp_path / "other", "table.parquet"))
 
 
 @pytest.mark.parametrize("files, words", [([], "no files found in this folder"), (["a.npz", "b.npz", "c.csv"], "found 2 .npz, 1 .csv")])
@@ -79,7 +103,7 @@ def test_after_a_hold_the_next_step_is_there(tmp_path, capsys):
     page = (tmp_path / "out" / "autopsy.html").read_text(encoding="utf-8")
     assert "lampic export YOUR_DATASET --out clean" in capsys.readouterr().out
     assert "FAIL: 1 episode to keep out of training" in page and "lampic export YOUR_DATASET --out clean" in page
-    assert "add the same --fps" in page        # the file has no rate, so export would write its own guess
+    assert "--no-video leaves the cameras out" in page and "--max-episodes or topic options" in page      # export runs the audit again
     assert "quarantined" not in page and "Nothing found:" in page
 
 
@@ -87,3 +111,19 @@ def test_after_a_hold_the_next_step_is_there(tmp_path, capsys):
 def test_no_export_is_offered_that_would_write_nothing(fmt, held, checked, there):
     from lampic.report.html_report import export_hint
     assert bool(export_hint(fmt, held, checked)[0]) == there
+
+
+def test_a_folder_that_was_not_read_to_the_end_claims_nothing_about_the_rest(tmp_path):
+    for k in range(9):
+        (tmp_path / f"{k}.png").write_bytes(b"x")
+    assert "in the first 9 files" in unknown.explain(str(tmp_path), most=5)
+    assert "nothing here that Lampic can read" in unknown.explain(str(tmp_path))
+
+
+def test_a_meta_folder_that_may_not_be_opened_is_not_called_missing(tmp_path, monkeypatch):
+    (tmp_path / "meta").mkdir()
+    (tmp_path / "data" / "chunk-000").mkdir(parents=True)
+    (tmp_path / "data" / "chunk-000" / "episode_000000.parquet").write_bytes(b"x")
+    assert "meta/info.json is missing" in unknown.explain(str(tmp_path))
+    monkeypatch.setattr("os.access", lambda *a, **k: False)
+    assert "no permission to open its meta folder" in unknown.explain(str(tmp_path))

@@ -403,17 +403,33 @@ def frame_signals(dec: Decoded):
     return luma, lstd, diff, flow, cells, coh
 
 
-def same_since(gray, level: int = 10, few: int = 3) -> np.ndarray:
+def same_since(gray, level: int = 10, few: int = 3, block: int = 10, drift: float = 4.0,
+               patch: float = 1 / 240) -> np.ndarray:
     """Per frame: the first frame of the stretch it belongs to, in which the picture stays what it was at the start. A
     video with a key frame every second frame compresses one and the same picture again and again, and each time it comes
-    out a little different (up to 5 gray levels here), so a camera that hangs isn't always an exact repeat. An arm that
-    moves changes some pixels by far more, however slowly, because each picture is compared with the first."""
+    out a little different (5 gray levels here is common, 10 in a small file), so a camera that hangs isn't always an exact
+    repeat. An arm that moves changes some pixels by far more, however slowly, because each picture is compared with the
+    first. A small or pale arm may not, but what it changes stays: the mean of BLOCK pictures doesn't come back as after a
+    shimmer. The encoder also settles over the first seconds, which moves that mean by 4 to 6 levels, on a few pixels here
+    and there (up to 12 of 4,800 in films of real robot cells, crf 30). The smallest arm we drew took 33: hence PATCH."""
     out = np.zeros(len(gray), dtype=np.int64)
-    first = None
+    first = start = None                        # the picture at the beginning of this stretch, and its first block's mean
+    total, n = None, 0
     for i, g in enumerate(gray):
         g = cv2.blur(g, (3, 3))
         if first is None or int((cv2.absdiff(g, first) > level).sum()) > few:
-            first, a = g, i
+            first, a, start, total, n = g, i, None, np.zeros(g.shape, np.float32), 0
+        total += g
+        n += 1
+        if n == block:
+            mean = total / block
+            if start is None:
+                start = mean
+            elif float((np.abs(mean - start) > drift).mean()) > patch:
+                a = i - block + 1
+                first, start = g, mean
+                out[a:i] = a
+            total, n = np.zeros(g.shape, np.float32), 0
         out[i] = a
     return out
 

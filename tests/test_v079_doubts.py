@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from lampic.checks.gripper import check_gripper
-from lampic.checks.integrity import check_frozen_encoder
+from lampic.checks.integrity import _some, _told_to_move, check_frozen_encoder
 from lampic.context import build_context
 from lampic.engine import run_audit
 from lampic.live.supervisor import LiveSupervisor
@@ -244,6 +244,85 @@ def test_on_a_base_that_drives_the_picture_says_nothing_about_the_arm():
         eps.append(ep)
     res = run_audit(_ds(eps, 10.0), video_episodes=1, workers=1)
     assert 1 not in res.videos and 1 not in res.quarantined
+
+
+def _on_wheels(still, drive, told=False, film=True, off=0, name="base_vx", noise=.002, jump=None):
+    """Five episodes of a robot with two arms on a base. In the one numbered STILL the left arm reads the same row throughout."""
+    eps, k = [], np.arange(60)
+    for i in range(5):
+        r = np.random.default_rng(i)
+        way = np.outer(np.where(k < 15, 0, np.sin((k - 15) / 9 + i) - np.sin(i)), [.5, .4, .3, .5, .4, .3]) + [.2, .4, .6, .1, .2, .3]
+        q = way + r.normal(0, noise, way.shape)
+        if i in still:
+            q[:, :3] = [.2 + .01 * i, .4, .6]
+            way[:, :3] = way[:, :3] if told else q[:, :3] + off
+            if jump == "last row":
+                way[-1, :3] = 0
+            elif jump == "world":
+                way[:, 0] += k / 60
+        base = drive * (np.sin(k / 9) if np.ndim(drive) == 0 else 1) + (r.normal(0, 1e-3, 60) if np.ndim(drive) == 0 else 0)
+        eps.append(_ep(i, 10.0, q, SIDES, np.column_stack([way, base]), [*SIDES, name],
+                       [_film("left_wrist", _slide(60, i))] if film else []))
+    return {(f.episode, f.code.split(".")[1], f.severity) for f in run_audit(_ds(eps, 10.0), workers=1).findings
+            if f.code in ("integrity.arm_stopped_updating", "integrity.arm_frozen", "integrity.arm_parked")}
+
+
+def test_a_base_that_only_has_noise_does_not_drive():
+    assert _on_wheels([3], 0) == {(3, "arm_stopped_updating", "error")}
+
+
+_K = np.arange(60)
+_NOISE = np.random.default_rng(7).normal(0, 1, 60)
+
+
+@pytest.mark.parametrize("name, column", [
+    ("base_height", .7 + 0 * _K), ("base_x", 1.2 + 0 * _K), ("torso_pitch", .1 + .005 * _NOISE), ("waist_yaw", .01 * np.sin(_K / 9)),
+    ("base_vx", .01 * _NOISE), ("lift_height", np.where(_K == 0, 0, .4)), ("lift_height", np.where(_K == 30, np.nan, .4)),
+    ("base_yaw", np.pi * (-1.0) ** _K), ("lift_mm", 400 + .5 * _NOISE),
+    ("base_timestamp", _K / 10), ("base_mode", _K // 30), ("waist_yaw.tau", 3 * _NOISE), ("base_imu_acc_x", _NOISE), ("baseline_progress", _K / 60)])
+def test_noise_sag_and_columns_that_are_no_movement_carry_no_arm(name, column):
+    found = _on_wheels([3], column, name=name)
+    assert (3, "arm_stopped_updating", "error") in found and len(found) == 1
+
+
+def test_a_noisy_command_is_no_order_to_move():
+    """The other arm mostly holds, so the noise of a leader arm is as large as what its joints usually do."""
+    r = np.random.default_rng(3)
+    a = np.column_stack([.4 + r.normal(0, .0015, (60, 3)), np.sin(_K / 9), .3 + .0001 * _K, .2 + r.normal(0, .0015, 60)])
+    ep = _ep(0, 10.0, np.column_stack([np.full((60, 3), .4), a[:, 3:]]), SIDES, a)
+    assert not _told_to_move(ep, "left")
+
+
+@pytest.mark.parametrize("name", ["base_vx", "chassis_vx", "lift_height", "torso_pitch", "cmd_vel.linear_x"])
+def test_an_arm_that_is_told_to_move_and_reads_nothing_new_is_dead_also_on_a_robot_that_carries_it(name):
+    assert _on_wheels([3], .3, told=True, name=name) == {(3, "arm_stopped_updating", "error")}
+    assert _on_wheels([3], .3, told=True, name=name, film=False) == {(3, "arm_stopped_updating", "error")}
+
+
+@pytest.mark.parametrize("name", ["base_vx", "chassis_vx", "lift_height", "torso_pitch", "cmd_vel.linear_x"])
+def test_on_a_robot_that_carries_it_the_camera_of_a_still_arm_proves_nothing(name):
+    """Both stand still, and the other arm flickers or the command says something else: a warning. As in a simulator: a note."""
+    assert _on_wheels([3], .3, name=name) == {(3, "arm_frozen", "warn")}
+    assert _on_wheels([3], .3, name=name, noise=0, off=.5) == {(3, "arm_frozen", "warn")}
+    assert _on_wheels([3], .3, name=name, noise=0) == {(None, "arm_parked", "info")}
+    assert _on_wheels([], .3, name=name) == set()
+
+
+@pytest.mark.parametrize("jump", ["last row", "world"])
+def test_a_command_that_jumps_once_or_in_one_channel_is_no_order_to_move(jump):
+    assert _on_wheels([3], .3, jump=jump, film=False) == set()
+    assert _on_wheels([3], .3, jump=jump) == {(3, "arm_frozen", "warn")}
+
+
+def test_an_angle_at_rest_beside_pi_is_no_order_to_move():
+    k = np.arange(60)
+    ep = _ep(0, 10.0, np.ones((60, 6)), SIDES, np.column_stack([np.pi * (-1.0) ** k, 0 * k, 0 * k, *[np.sin(k / 9)] * 3]))
+    assert not _told_to_move(ep, "left")
+
+
+def test_the_list_of_parked_episodes_stays_short():
+    assert _some([0, 1, 2, 5]) == "0-2, 5"
+    assert _some(list(range(0, 1000, 2))) == ", ".join(map(str, range(0, 24, 2))) + ", ..."
 
 
 @pytest.mark.parametrize("first", [0, 1])
@@ -488,7 +567,7 @@ def test_a_short_drive_is_a_drive_and_a_film_of_it_is_not_read():
         ep.signals[STATE][:, 0] += .01 * i
         ep.signals[ACTION], ep.names[ACTION] = np.column_stack([ep.signals[STATE], .2 * drive]), [*SIDES, "base_vx"]
         eps.append(ep)
-    assert _held(eps)[0] == []
+    assert not [f for f in run_audit(_ds(eps, 10.0), workers=1).findings if f.severity == "error" and "arm_" in f.code]
 
 
 def test_a_hole_of_less_than_a_second_can_hide_a_reach():

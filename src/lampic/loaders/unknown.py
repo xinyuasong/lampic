@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import os
 import re
 import shlex
@@ -27,25 +28,59 @@ def _quote(path: str) -> str:
     return shlex.quote(path)
 
 
+def _readable(folder: str, names: list[str]) -> bool:
+    """Is this folder by itself something that Lampic reads? NAMES are its files, so only a likely folder is opened."""
+    from .rlds_loader import is_rlds
+    from .webdataset_loader import is_webdataset
+    from .zarr_loader import is_zarr
+
+    if os.path.isfile(os.path.join(folder, "meta", "info.json")):
+        return True
+    with contextlib.suppress(Exception):        # a file that can't be read is no reason to name its folder
+        return ("features.json" in names and is_rlds(folder)) or (bool({".zgroup", ".zattrs", "zarr.json"} & set(names)) and is_zarr(folder)) \
+            or (any(n.endswith(".tar") for n in names) and is_webdataset(folder))
+    return False
+
+
+def _broken_lerobot(path: str, files: list[str]) -> str:
+    """What to say when it looks like a LeRobot dataset without its meta/info.json, or like a folder inside of one."""
+    up = os.path.abspath(path)
+    for _ in range(4):
+        up = os.path.dirname(up)
+        if os.path.isfile(os.path.join(up, "meta", "info.json")):
+            return f"this is a part of a LeRobot dataset. Name the folder that holds meta/ and data/:\n  lampic audit {_quote(up)}"
+    meta = os.path.join(path, "meta")
+    if os.path.isdir(meta) and not os.access(meta, os.R_OK | os.X_OK):
+        return "this looks like a LeRobot dataset, but you have no permission to open its meta folder"
+    parts = [os.path.relpath(f, path).replace(os.sep, "/") for f in files if f.lower().endswith((".parquet", ".jsonl"))]
+    if any(re.search(r"(^|/)(data/)?(chunk-\d+/)?(episode_|file-)\d+\.parquet$|(^|/)meta/(episodes|tasks)", x) for x in parts):
+        return ("this looks like a LeRobot dataset, but its meta/info.json is missing. Name the folder that holds meta/ and data/. "
+                "If this is that folder, the download or the recording stopped halfway: get the dataset again")
+    return ""
+
+
 def explain(path: str, most: int = 20000) -> str:
     """At most MOST files are looked at, so a wrong path to a whole disk gets its answer too."""
+    cut = False
     if os.path.isfile(path):
         files, sets = [path], []
     else:
         files, sets = [], []
         for folder, subs, names in os.walk(path):
             subs[:] = sorted(s for s in subs if not s.startswith("."))
-            if folder != path and os.path.isfile(os.path.join(folder, "meta", "info.json")):
+            if folder != path and _readable(folder, names):
                 sets.append(folder)
                 subs[:] = []
                 continue
             files += [os.path.join(folder, n) for n in sorted(names) if not n.startswith(".")]
-            if len(files) >= most:
+            if cut := len(files) >= most:
                 break
     if sets:
         some = " ".join(_quote(s) for s in sets[:3])
-        return (f"this folder holds {len(sets)} LeRobot dataset{'s' if len(sets) > 1 else ''} in subfolders. Name the one to check, or "
-                f"several at once:\n  lampic audit {some}")
+        if len(sets) == 1:
+            return f"{'a' if cut else 'the'} dataset is in a subfolder. Name that one:\n  lampic audit {some}"
+        return (f"this folder holds {len(sets)}{' or more' if cut else ''} datasets in subfolders. Name the one to check, or several at once:\n  lampic audit {some}"
+                + (f"\nand {len(sets) - 3} more" if len(sets) > 3 else ""))
     kinds = collections.Counter(end if len(end) <= 12 and re.fullmatch(r"\.\w+", end) else "without a usual ending"
                                 for end in (os.path.splitext(f)[1].lower() for f in files))
     for end, what in ((".bag", "ROS 1 bag"), (".db3", "ROS 2 bag of the older .db3 kind")):
@@ -65,5 +100,8 @@ def explain(path: str, most: int = 20000) -> str:
                     f"Convert to .mcap first{more}:\n  pip install rosbags\n  {steps}\n  lampic audit converted")
     if not files:
         return f"no files found in this folder (links to other folders and folders that can't be opened are left out). {READS}"
+    if broken := _broken_lerobot(path if os.path.isdir(path) else os.path.dirname(path) or ".", files):
+        return broken
     found = ", ".join(f"{n} {end}" for end, n in kinds.most_common(4))
-    return f"nothing here that Lampic can read (found {found}). {READS}\n{HDF5}"
+    where = f"nothing that Lampic can read in the first {len(files):,} files" if cut else "nothing here that Lampic can read"
+    return f"{where} (found {found}). {READS}\n{HDF5}"

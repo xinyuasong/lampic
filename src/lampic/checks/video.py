@@ -128,6 +128,7 @@ def _stretches(vf: VideoFeatures) -> list[tuple[int, int]]:
 
 
 HUNG_S = 2.0     # every camera of an episode shows one picture for this long while the robot moves
+DIM_STD = 5.0    # gray-level std below this = so dark that a moving arm changes no more than the video compression does
 
 
 def _travels(ep, ctx: Context, rows: np.ndarray, least: float = 0.15) -> bool:
@@ -154,8 +155,9 @@ def check_hung_cameras(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFe
     for ei, vfs in videos.items():
         ep = eps[ei]
         cams = [v for v in vfs if len(v.t) and "depth" not in v.camera.lower() and float(np.median(v.luma_std)) >= th.uniform_std]
+        dim = [float(np.median(v.luma_std)) < DIM_STD for v in cams]
         said = {f.camera for f in known if f.episode == ei and f.code == "video.frozen"}
-        if len(cams) < 2 or said >= {v.camera for v in cams} or not ep.length:
+        if len(cams) < 2 or said >= {v.camera for v in cams} or not ep.length or all(dim):
             continue
         common = [(-np.inf, np.inf)]
         for v in cams:
@@ -177,7 +179,7 @@ def check_hung_cameras(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFe
         v = cams[0]
         i, j = (int(np.argmin(np.abs(v.t - x))) for x in (a, b))
         total = sum(y - x for x, y in hung)
-        most = total >= 0.9 * float(ep.t[-1] - ep.t[0])
+        most = total >= 0.9 * float(ep.t[-1] - ep.t[0]) and not any(dim)      # a dark one may have seen the arm
         out.append(Finding("video", "video.frozen", ERROR if most else WARN,
                            f"all {len(cams)} cameras show one still picture for {total:.1f} s "
                            f"({_clock(a)} to {_clock(b)}{', and more' if len(hung) > 1 else ''}) while the robot is moving "

@@ -203,7 +203,7 @@ _HEADINGS = {
     "Hand tracking frozen or lost without a mark": ("integrity.hands_held", "integrity.hands_unmarked",
                                                     "integrity.pose_held"),
     "Sensor log empty or unreadable": ("integrity.sensor_empty", "integrity.sensor_unreadable"),
-    "One arm's joints stopped updating while its camera shows it moving": ("integrity.arm_stopped_updating",),
+    "One arm's joints stopped updating while the arm moves or should move": ("integrity.arm_stopped_updating",),
     "One arm's joints stopped updating": ("integrity.arm_frozen",),
     "Copies of another episode": ("integrity.duplicate_episode",),
     "Inverted joint or gripper sign": ("sign.inverted", "gripper.polarity_flip"),
@@ -347,7 +347,8 @@ def export_hint(fmt: str, held: int, checked: int) -> tuple[str, str]:
     """(command, what to know about it) that writes the good episodes. Empty when there are none, or no joints to write."""
     if not held or held >= checked or fmt == "webdataset":
         return "", ""
-    return "lampic export YOUR_DATASET --out clean", " (add the same --fps if you gave one here)" if fmt in ("hdf5", "zarr") else ""
+    return "lampic export YOUR_DATASET --out clean", (
+        "Add the audit's --fps, --gripper, --episodes, --max-episodes or topic options. --no-video leaves the cameras out")
 
 
 def render(result: AuditResult, doc: dict, detections: dict | None = None) -> str:
@@ -403,7 +404,7 @@ def render(result: AuditResult, doc: dict, detections: dict | None = None) -> st
                f"FAIL: {n} episode{'s' if n != 1 else ''} to keep out of training" if n else "FAIL: see what was found below")
     command, know = export_hint(ds.fmt, n, s["episodes_checked"])
     next_step = ("" if not command else "<p>Next: look at the episodes below. Then write only the good ones with "
-                 f'<span class="mono">{command}</span>{know}, or skip the episodes that quarantine.json lists.</p>')
+                 f'<span class="mono">{command}</span>. {know}. Or skip the episodes that quarantine.json lists.</p>')
     table = (f"<table><tr><th>Check</th><th>Keep out</th><th>Worth a look</th><th>In the whole dataset</th></tr>{''.join(rows)}</table>"
              if rows else "<p class=muted>Nothing.</p>")
     toc = " ".join(f'<a class="mono" href="#ep{i}">{i}</a>' for i in q[:400])

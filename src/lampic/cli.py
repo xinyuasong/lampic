@@ -796,7 +796,8 @@ def _summary_text(doc: dict, hpath: str, qpath: str, dpath: str | None = None) -
 
         command, know = export_hint(doc.get("format", ""), len(q), n_eps)
         if command:
-            out.append(f"                    {command}   writes only the good episodes{know}")
+            out.append(f"                    {command}   writes only the good episodes")
+            out.append(f"                    {know}")
 
     if q:
         from .report.html_report import group_holds
@@ -942,6 +943,8 @@ def _run_export_cmd(args, log) -> int:
         if summary["dropped_episodes"]:
             ids = summary["dropped_episodes"]
             print(f"  dropped: {ids[:30]}{' ...' if len(ids) > 30 else ''}")
+        if args.no_video:
+            print("  without camera pictures, because of --no-video")
         for fx in summary.get("video_length_fixes", [])[:10]:
             print(f"  episode {fx['episode']} {fx['camera']}: {fx['frames']} pictures for {fx['rows']} rows, "
                   "so each row got the picture nearest in time")

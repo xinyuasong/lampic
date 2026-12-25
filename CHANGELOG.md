@@ -7,17 +7,20 @@ little past open for most of the episode, 0.7.8 and older could print the direct
 
 New faults it finds:
 
-- Every camera of an episode shows one still picture for 2 seconds or longer while the robot moves. A camera that hung was
+- With two or more cameras: all of them show one still picture for 2 seconds or longer while the robot moves. A camera that hung was
   missed when the video was compressed again afterwards, or when the cameras are slower than the joints and repeat
   pictures all the time. It is an error when it lasts for the whole episode. A shorter stretch is a warning, because the
-  robot may just have been out of view.
+  robot may just have been out of view. So is a hang in very small or heavily compressed video (160x120, crf 30 and up),
+  where the pictures never come out alike.
 - A robot that ignores its command for the whole episode (`idle.command_ignored`, a warning): the command goes somewhere, and
   no joint moves by even 1% of its range. Before, such an episode was fine, or got "still at the start, trim it". That is 7
   of the first 1,500 episodes of `lerobot/droid_1.0.1`.
 - An arm that reads the same values for a whole episode while the other arm works. The audit now looks at that arm's own wrist
   camera in every such episode, also in those that the video sample leaves out. When nobody could look at the camera
   (`--no-video`, no video reader, a broken file), it is a warning that names the camera and the episodes. An arm
-  that the camera shows at rest is no longer reported.
+  that the camera shows at rest is no longer reported. On a robot that drives, or has a lift or a waist that moves,
+  the picture changes with the arm at rest too. There the arm is an error when its command clearly moves, a warning when
+  the picture changes, and a note when everything looks like a simulator's parked arm.
 
 Good episodes that are no longer held back:
 
@@ -39,9 +42,11 @@ Good episodes that are no longer held back:
 Easier to use:
 
 - A folder that Lampic can't read gets an answer that helps. ROS 1 bags and the older ROS 2 `.db3` bags are named, with the
-  commands that turn them into `.mcap`. A folder that holds several LeRobot datasets lists them. For other files, it says
-  what Lampic reads and how to bring in a format of your own.
-- After an audit that holds episodes back, the terminal and the report name the command that writes only the good ones.
+  commands that turn them into `.mcap`. When the dataset is in a subfolder, or one level up, it names that folder. A LeRobot
+  dataset without its `meta/info.json` is called incomplete. For other files, it says what Lampic reads and how to bring in
+  a format of your own.
+- After an audit that holds episodes back, the terminal and the report name the command that writes only the good ones, and the
+  options it needs. `lampic export --no-video` now says that the copy is without camera pictures.
 - `autopsy.html` starts with what was found and what to do next, in the words of the terminal: "keep out of training" and
   "worth a look". Checks that found nothing are one line. The layout of `quarantine.json` hasn't changed.
 - The delay of a camera is said in plain words: how much later or earlier the picture is than in the other episodes, and

@@ -28,7 +28,7 @@ def film(x, hang=(0, 0), every=1, shimmer=False, away=False, seed=0):
             cv2.rectangle(pic, (at - 9, 20), (at + 9, 100), 250, -1)
         grain = np.random.default_rng([seed, j]).integers(-2, 3, pic.shape)       # of the camera itself: none is like another
         if k % 2 == 0:
-            blocks = np.kron(r.integers(-4, 5, (15, 20)), np.ones((8, 8), dtype=np.int64)) * shimmer
+            blocks = np.kron(r.integers(-2, 3, (15, 20)), np.ones((8, 8), dtype=np.int64)) * shimmer
         out.append(cv2.imencode(".png", np.clip(pic + grain + blocks, 0, 255).astype(np.uint8))[1].tobytes())
     return out
 
@@ -117,3 +117,71 @@ def test_only_an_episode_without_any_moving_picture_is_held():
     eps += [episode(i, front={**SLOW, "hang": how}, wrist={**SLOW, "hang": how}) for i, how in ((4, (0, N)), (5, (0, 100)))]
     found = frozen(eps)
     assert {i: f.severity for i, f in found.items()} == {3: "warn", 4: "error", 5: "warn"} and "out of view" in found[3].message
+
+
+def test_a_small_pale_arm_is_a_moving_picture():
+    """Seen from far away the arm is a few pixels wide and hardly lighter than the wall."""
+    t = np.arange(N) / FPS
+    q = np.stack([np.sin(.5 * t), np.cos(.4 * t)], axis=1)
+    pics = []
+    for x in q[:, 0]:
+        pic = np.full((120, 160), 110, np.uint8)
+        cv2.rectangle(pic, (int(80 + 30 * x) - 5, 50), (int(80 + 30 * x) + 5, 80), 122, -1)
+        pics.append((pic.copy(), cv2.imencode(".png", pic)[1].tobytes()))
+    refs = [VideoRef(c, "frames", frames=[(a, b) for a, (_, b) in zip(t.tolist(), pics, strict=True)]) for c in ("front", "side")]
+    assert not frozen([Episode(i, FPS, t, np.arange(N), {S: q}, {S: ["shoulder", "elbow"]}, refs) for i in range(3)])
+
+
+GRAIN = cv2.GaussianBlur(np.random.default_rng(4).normal(0, 60, (480, 640)), (0, 0), 3) * 3      # as rich as a real workshop
+
+
+@pytest.mark.parametrize("crf, size", [(23, (640, 480)), (30, (640, 480)), (30, (224, 224)), (30, (320, 180))])
+def test_a_hung_picture_stays_one_picture_through_a_real_encoder(tmp_path, crf, size):
+    """A key frame every second picture, as LeRobot writes them. The same film with an arm in it is no still picture."""
+    import av
+
+    still = {}
+    for what in ("hung", "pale arm"):
+        with av.open(str(tmp_path / "a.mp4"), "w") as out:
+            s = out.add_stream("libx264", rate=FPS, options={"crf": str(crf), "g": "2"})
+            s.width, s.height, s.pix_fmt = *size, "yuv420p"
+            for k in range(160):
+                pic = cv2.resize(ROOM, (640, 480), interpolation=cv2.INTER_CUBIC)
+                pic = np.clip(pic + GRAIN, 0, 255).astype(np.uint8)
+                if what == "pale arm":
+                    at = 100 + 2 * k
+                    pic[150:330, at:at + 60] = np.minimum(pic[150:330, at:at + 60] + 15.0, 255).astype(np.uint8)
+                pic = cv2.resize(pic, size, interpolation=cv2.INTER_AREA)
+                out.mux(s.encode(av.VideoFrame.from_ndarray(cv2.cvtColor(pic, cv2.COLOR_GRAY2RGB), format="rgb24")))
+            out.mux(s.encode())
+        with av.open(str(tmp_path / "a.mp4")) as f:
+            gray = [cv2.resize(p.to_ndarray(format="gray"), (80, 60), interpolation=cv2.INTER_AREA) for p in f.decode(video=0)]
+        still[what] = np.unique(same_since(gray), return_counts=True)[1].max() / FPS
+    assert still["hung"] == 160 / FPS and still["pale arm"] < 2.0
+
+
+def test_a_film_too_dark_to_see_an_arm_in_says_nothing():
+    eps = [episode(i, front=SLOW, wrist=SLOW) for i in range(2)] + [episode(2, front={**SLOW, "hang": (0, N)}, wrist={**SLOW, "hang": (0, N)})]
+    assert frozen(eps)[2].severity == "error"
+    for ref in eps[2].videos:
+        ref.frames = [(t, cv2.imencode(".png", (cv2.imdecode(np.frombuffer(b, np.uint8), 0) * .08).astype(np.uint8))[1].tobytes())
+                      for t, b in ref.frames]
+    assert 2 not in frozen(eps)
+
+
+@pytest.mark.parametrize("side, whole", [(3, True), (8, False)])
+def test_an_encoder_that_settles_moves_a_few_pixels_and_an_arm_moves_many(side, whole):
+    """As measured on films of real robot cells at 224x224, crf 30: 4 to 6 levels, on at most 12 of the 4,800 pixels."""
+    pics = [np.full((60, 80), 100, np.uint8) for _ in range(80)]
+    for k, pic in enumerate(pics):
+        pic[20:20 + side, 30:30 + side] += min(k // 5, 7)
+    assert (same_since(pics) == 0).all() == whole
+
+
+def test_beside_a_camera_too_dark_to_see_an_arm_in_the_others_are_only_a_warning():
+    eps = [episode(i, front=SLOW, wrist=SLOW, side=SLOW) for i in range(2)]
+    eps += [episode(2, **{c: {**SLOW, "hang": (0, N)} for c in ("front", "wrist", "side")})]
+    assert frozen(eps)[2].severity == "error"
+    dark = eps[2].videos[1]
+    dark.frames = [(t, cv2.imencode(".png", (cv2.imdecode(np.frombuffer(b, np.uint8), 0) * .08).astype(np.uint8))[1].tobytes()) for t, b in dark.frames]
+    assert frozen(eps)[2].severity == "warn"

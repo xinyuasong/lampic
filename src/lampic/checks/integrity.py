@@ -7,7 +7,7 @@ import re
 
 import numpy as np
 
-from ..context import Context, base_columns, base_moving, is_gripper, is_rate
+from ..context import Context, base_columns, is_gripper, is_rate
 from ..schema import ERROR, INFO, WARN, Dataset, Episode, Finding
 from ._util import (
     GUESS,
@@ -501,6 +501,8 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
     commands: dict[int, tuple[int, float, float, list[int]] | None] = {}        # joint -> the command that says when it is at 0, see _told_zero
     beside: dict[int, tuple] = {}       # joint -> its episodes and readings, and what stands next to a 0 there. Filled when needed
 
+    known_rest: dict[tuple, bool] = {}      # what _rests_at_zero said, or a big dataset is read again for each of its episodes
+
     def rests(j: int, ep: Episode, a: int, b: int) -> bool:
         """Did the joint really stand at 0 in frames A to B? Only when the other episodes show how it gets there."""
         if j not in beside:
@@ -535,8 +537,13 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
         if nb and not _glides(x, a, b):
             return False
         need = 1 if both else 3
+        long = max(10, int(round(ep.fps)))
         for i, v, gone in cols:
-            need -= i != ep.index and _rests_at_zero(v, gone, band, max(10, int(round(ep.fps))), not both)
+            if i != ep.index:
+                key = j, i, band, long, both
+                if key not in known_rest:
+                    known_rest[key] = _rests_at_zero(v, gone, band, long, not both)
+                need -= known_rest[key]
             if need == 0:
                 return True
         return False
@@ -865,10 +872,45 @@ def rides_on(camera: str, side: str) -> bool:
     return (side_of(camera) or side_of(camera.rsplit(".", 1)[-1])) == side and _MOUNTED_CAM.search(camera) is not None
 
 
-def base_drives(ep: Episode, ctx: Context) -> bool:
-    """Does the robot drive at any moment? The 'left_base_joint' of an arm is no wheel."""
-    names = [str(n) for n in ep.names.get("action") or []]
-    return bool(base_moving(ep, ctx, cols=[j for j in base_columns(names) if side_of(names[j]) is None]).any())
+# what the arms stand on, and with them the cameras at their wrists: its speeds, places and angles, and what is neither
+_BODY = re.compile(r"base|chassis|mobile|wheel|torso|waist|trunk|spine|lift|height|column|elevator|nav|odom|rail|gantry", re.I)
+_SPEED = re.compile(r"vel|twist|(?:^|[^a-z]|nav)(?:v|w|omega)(?:[xyzw]|yaw)?(?:$|[^a-z])|(?:^|[^a-z])dq(?:$|[^a-z])", re.I)
+_NO_PLACE = re.compile(r"baseline|tau|torque|effort|current|volt|power|imu|acc|gyro|time|stamp|mode|temp|flag|status|progress", re.I)
+
+
+def _way(x: np.ndarray) -> np.ndarray:
+    """How far each column goes, 2nd to 98th percentile. A quaternion that flips its sign, or an angle beside pi, goes nowhere."""
+    return np.min([np.subtract(*np.nanpercentile(y, [98, 2], axis=0)) for y in (x, np.abs(x))], axis=0)
+
+
+def _goes(x: np.ndarray) -> np.ndarray:
+    """The same without noise: that spans 4.3 of its own usual step."""
+    way = _way(x)
+    return np.where(way >= 6 * np.nan_to_num(np.nanmedian(np.abs(np.diff(x, axis=0)), axis=0)), way, 0.0)
+
+
+def arms_carried(ep: Episode) -> bool:
+    """Does the robot carry its arms about: does it drive, or go up, down or round under them, at any moment? Noise and
+    sag are no movement, and the 'left_base_joint' of an arm is no wheel."""
+    S = ep.state
+    go = np.ptp(S[:, [j for j, n in enumerate(ep.names["observation.state"][: S.shape[1]]) if side_of(str(n))]], axis=0)
+    # from here on the wrist cameras show it: 5% of what a joint of the arm that works does, in its own unit
+    far = max(0.02, 0.05 * float(np.median(go[go > 0]))) if (go > 0).any() else 0.02
+    for feat in ("action", "observation.state"):
+        x, names = ep.signals.get(feat), [str(n) for n in ep.names.get(feat) or []]
+        if x is None or x.ndim != 2 or not len(x):
+            continue
+        drives = base_columns(names)
+        for j, n in enumerate(names[: x.shape[1]]):
+            if side_of(n) or not (j in drives or _BODY.search(n)) or _NO_PLACE.search(n) or not np.isfinite(x[:, j]).any():
+                continue
+            if not _SPEED.search(n):
+                if _goes(x[:, j]) >= far:
+                    return True
+            # a measured speed is noisy, a commanded one is mostly not: 2 cm, or a degree, are a way to go
+            elif feat == "action" and np.ptp(np.cumsum(np.nan_to_num(x[:, j]))) / ep.fps >= 0.02 and np.nanmax(np.abs(x[:, j])) >= 0.01:
+                return True
+    return False
 
 
 def _arm_moved(vfs: list, seconds: float) -> tuple[str, float] | None:
@@ -907,11 +949,14 @@ def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None, came
         ep = by_index[ei]
         twins = len(same[(sd, vec)]) - 1
         mine = [vf for vf in videos.get(ei, []) if rides_on(vf.camera, sd)]
-        # on a base that drives, the picture changes also with the arm at rest
-        drives = base_drives(ep, ctx)
-        cam_seen = None if drives else _arm_moved(mine, len(ep.t) / ep.fps)
+        cam_seen = _arm_moved(mine, len(ep.t) / ep.fps)
+        # on a robot that drives, its picture changes also with the arm at rest: the arm moved, or the robot under it
+        carried = arms_carried(ep)
+        either = carried and cam_seen is not None and cam_seen[1] >= CAMERA_MOVES
+        if either:
+            cam_seen = None
         name = next((vf.camera for vf in mine), None) or next((c for c in cameras or [] if rides_on(c, sd)), None)
-        unread = "" if name is None or drives else f"'{name}' " + (
+        unread = "" if name is None or carried else f"'{name}' " + (
             "could not show it" if mine else "was not looked at. Run the audit again with video, so without --no-video and "
             "with lampic[video] installed" if not videos else "could not be read")
         again = (f"; the same values appear frozen in {twins} other episode{'s' if twins != 1 else ''}"
@@ -924,26 +969,62 @@ def check_frozen_arm(ds: Dataset, ctx: Context, videos: dict | None = None, came
                 f"camera ~20%): the joint data does not match the video, so a policy would learn that this arm "
                 f"stays still{again}",
                 episode=ei, camera=cam_seen[0], value=cam_seen[1]))
+        elif carried and _told_to_move(ep, sd):
+            out.append(Finding(
+                "integrity", "integrity.arm_stopped_updating", ERROR,
+                f"the {sd} arm's joint readings never change for the whole episode, although its command moves: the readings "
+                f"stopped updating or the arm didn't follow, and a policy would learn that this arm stays still{again}",
+                episode=ei))
         # a simulator, or an arm with coarse encoders, reads the same number again and again whenever it rests, and then
         # the arm that works does it too, for a second or more. Where that one flickers, readings without any flicker are odd
         elif cam_seen is None and _command_at_rest(ep, sd) and _rests_exactly(ep, "right" if sd == "left" else "left"):
             parked.setdefault((sd, unread), []).append(ei)
-        elif cam_seen is None and twins >= 2:
+        elif cam_seen is None and (twins >= 2 or either):
             look = f"Its wrist camera {unread}" if unread else "Check its wrist camera"
             out.append(Finding(
                 "integrity", "integrity.arm_frozen", WARN,
                 f"the {sd} arm reads exactly the same values on every frame (no sensor noise at all){again}: "
-                f"its readings likely stopped updating. {look}: if the arm moves there, the joint data "
+                f"its readings likely stopped updating. {look}: if the arm moves there"
+                f"{', and not only the robot that carries it' if carried else ''}, the joint data "
                 f"does not match the video",
                 episode=ei))
     for (sd, unread), eis in sorted(parked.items()):
         # with a camera that nobody looked at this is an open question, not a fact about the simulator
         out.append(Finding("integrity", "integrity.arm_parked", WARN if unread else INFO,
-                           f"the {sd} arm is not used in {len(eis)} episode{'s' if len(eis) != 1 else ''} ({_ranges(sorted(eis))}): its command "
+                           f"the {sd} arm is not used in {len(eis)} episode{'s' if len(eis) != 1 else ''} ({_some(sorted(eis))}): its command "
                            f"and its readings never change. That is normal for a parked arm in simulation. On a real robot it "
                            f"can also mean that both streams stopped, and its wrist camera tells which"
                            + (f". Here {unread}" if unread else ""), value=float(len(eis))))
     return out
+
+
+def _some(eis: list[int], most: int = 12) -> str:
+    parts = _ranges(eis).split(", ")
+    return ", ".join(parts[:most]) + (", ..." if len(parts) > most else "")
+
+
+def _told_to_move(ep: Episode, side: str) -> bool:
+    """Do the commands of the arm on this SIDE clearly go somewhere? At least half of its joints are sent a quarter as far
+    as the other arm's joints usually go, and the other arm does what its commands say. One channel that jumps, a hand
+    target in a room through which the robot drives, or a row of zeros at the end is no order to move."""
+    A, S = ep.action, ep.state
+    if A is None or A.ndim != 2 or len(A) != len(S):
+        return False
+    told, read = [str(n) for n in ep.names.get("action") or []][: A.shape[1]], [str(n) for n in ep.names["observation.state"]][: S.shape[1]]
+    pairs = {}
+    for sd in ("left", "right"):
+        a, b = ([j for j, n in enumerate(names) if side_of(n) == sd] for names in (told, read))
+        if len(a) != len(b):
+            both = {told[j] for j in a} & {read[j] for j in b}
+            a, b = [j for j in a if told[j] in both], [j for j in b if read[j] in both]
+        if len(a) < 3 or not np.isfinite(A[:, a]).all():
+            return False
+        pairs[sd] = a, b
+
+    a, b = pairs["right" if side == "left" else "left"]
+    usual = float(np.median(_way(A[:, a])))
+    follows = np.median(np.abs(A[:, a] - S[:, b]), axis=0) <= 0.25 * np.ptp(S[:, b], axis=0)
+    return usual > 0 and bool(follows.mean() > 0.5) and bool((_goes(A[:, pairs[side][0]]) >= 0.25 * usual).mean() >= 0.5)
 
 
 def _rests_exactly(ep: Episode, side: str) -> bool:

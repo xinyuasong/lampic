@@ -279,7 +279,8 @@ def test_unreadable_episodes_count_as_dropped(tmp_path, capsys):
     assert main(["export", src, "--out", str(tmp_path / "out"), "--no-video"]) == 0
     m = json.loads((tmp_path / "out" / "meta" / "lampic_export.json").read_text())
     assert m["kept_original_episodes"] == [0, 2] and m["dropped_original_episodes"] == [1]
-    assert "1 dropped" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "1 dropped" in said and "without camera pictures, because of --no-video" in said
 
 
 def test_verdicts_of_another_dataset_are_refused(tmp_path, capsys):

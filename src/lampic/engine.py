@@ -569,7 +569,7 @@ def run_audit(ds: Dataset, th: Thresholds | None = None, workers: int | None = N
         # The sample may have missed the episode, so look at them now
         ask, by_index = [], {ep.index: ep for ep in ds.episodes}
         for ei, (side, _) in checks.value("integrity", integrity.still_arms, ds, otherwise={}).items():
-            if not (integrity.base_drives(by_index[ei], ctx) or any(integrity.rides_on(vf.camera, side) for vf in videos.get(ei, []))):
+            if not (integrity.arms_carried(by_index[ei]) or any(integrity.rides_on(vf.camera, side) for vf in videos.get(ei, []))):
                 ask += [(ei, (ref, by_index[ei].fps)) for ref in by_index[ei].videos if integrity.rides_on(ref.key, side)]
         got = _map_jobs(_look_job, [job for _, job in ask], workers or max(1, min(os.cpu_count() or 1, 8)))
         for (ei, _), (vf, _) in zip(ask, got, strict=True):
