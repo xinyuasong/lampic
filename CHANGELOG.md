@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.11
+
+A wrist camera that is dead for most of an episode is found in more datasets (`video.frozen`, an error). In a dataset whose
+cameras repeat pictures all the time, also when all is well, Lampic didn't look for a camera that is stuck, unless every camera
+was. So an episode whose wrist camera showed one picture from start to end passed. Now it is held when a wrist camera gives the
+very same picture for half the episode or longer while its own arm moves and another camera goes on. This works for cameras and
+joints that both say left or right in their names, and another episode has to show that the camera works.
+
+A joint that is parked in the whole dataset, for example a wrist roll at the end of its range, was an error (a frozen sensor)
+when its command wandered by a degree or two and the servo didn't follow. That held back 37 of the 71 episodes of a small
+two-arm robot. It is a warning now (`integrity.at_limit`).
+
 ## 0.7.10
 
 New faults it finds:

@@ -498,6 +498,18 @@ def _arm_froze(ep: Episode, stops: list[ArmStop]) -> list[Finding]:
                     episode=ep.index, frames=(worst.first, worst.last), joint=worst.joint, value=float(at[worst.last + 1] - at[worst.first]))]
 
 
+def _mates_range(names: list[str], scales: list, j: int) -> float:
+    """How far the other joints of J's arm usually go (the middle one of them), in degrees or in percent of what they can.
+    0 when the names show no such arm, and for radians: jaws in meters look like a parked joint beside those."""
+    odd = re.compile(_BODY.pattern + r"|eef|tcp|ee_|pose|cart|(?:^|[_.])[xyz](?:$|[_.])|linear|quat|rpm|(?:^|_)q[wxyz](?:$|_)", re.I)
+    if odd.search(names[j]):
+        return 0.0          # another unit than the joints
+    arm = [scales[k].range for k, n in enumerate(names[: len(scales)])
+           if k != j and side_of(n) == side_of(names[j]) and not is_gripper(n) and not is_rate(n) and not odd.search(n)]
+    usual = float(np.median(arm)) if len(arm) >= 3 else 0.0
+    return usual if usual > 20 else 0.0
+
+
 def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
     """A joint reads exactly the same value for >= 1 s while its command moves, or all joints of an arm do and then jump."""
     stops = froze_then_jumped(ds, ctx)
@@ -706,6 +718,15 @@ def check_frozen_encoder(ds: Dataset, ctx: Context) -> list[Finding]:
                                 continue
                         if abs(x[a] - stop) <= 0.02 * sc[j].range:
                             continue
+                        mates = _mates_range(sn, sc, j)
+                        if sc[j].range < 0.01 * mates and 0.3 < travel < 0.05 * mates:
+                            # parked in the whole dataset, for example a wrist roll at its end. A small servo gives way by a
+                            # degree or two then, and nobody can see from the numbers whether its sensor works
+                            out.append(Finding("integrity", "integrity.at_limit", WARN,
+                                               f"'{sn[j]}' stands still at {x[a]:g} for {dur / ep.fps:.1f} s while its command is up to "
+                                               f"{travel:.3g} away. It hardly moves in the whole dataset, so it is probably parked and too "
+                                               f"weak for such a small move", episode=ep.index, frames=(c, b), joint=sn[j], value=travel))
+                            break
                         if b + 1 >= len(x) and np.ptp(x[:a + 1]) > 0.05 * sc[j].range and (np.diff(S[a: b + 1], axis=0) != 0).any():
                             # the episode ends before the joint could show where it is. One short push that it did not
                             # follow, after which the command came back to where it stands and stayed there for half a
