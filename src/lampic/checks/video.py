@@ -131,9 +131,9 @@ HUNG_S = 2.0     # every camera of an episode shows one picture for this long wh
 DIM_STD = 5.0    # gray-level std below this = so dark that a moving arm changes no more than the video compression does
 
 
-def _travels(ep, ctx: Context, rows: np.ndarray, least: float = 0.15) -> bool:
-    """Do two or more joints really go somewhere in these rows? Noise in a speed, a column with the time, or one finger that
-    closes also count as motion elsewhere, and a camera need not see them."""
+def _travels(ep, ctx: Context, rows: np.ndarray, least: float = 0.15, only: list[int] | None = None) -> bool:
+    """Do two or more joints (of ONLY these columns) really go somewhere in these rows? Noise in a speed, a column with the
+    time, or one finger that closes also count as motion elsewhere, and a camera need not see them."""
     key = "observation.state" if ep.state is not None else "action"
     x, sc = ep.signals.get(key), ctx.scales.get(key, [])
     k = max(1, int(round(0.5 * ep.fps)))
@@ -142,7 +142,10 @@ def _travels(ep, ctx: Context, rows: np.ndarray, least: float = 0.15) -> bool:
     x = x[rows[: len(rows) // k * k]]
     with np.errstate(all="ignore"):
         way = np.ptp(np.nan_to_num(x[:, : len(sc)]).reshape(-1, k, min(x.shape[1], len(sc))).mean(axis=1), axis=0)
-    return int(sum(w >= least * s.range > 0 for w, s in zip(way, sc, strict=False))) >= min(2, x.shape[1])
+    goes = [w >= least * s.range > 0 for w, s in zip(way, sc, strict=False)]
+    if only is not None:
+        return sum(goes[j] for j in only if j < len(goes)) >= 2
+    return int(sum(goes)) >= min(2, x.shape[1])
 
 
 def check_hung_cameras(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]], th: Thresholds,
@@ -185,7 +188,74 @@ def check_hung_cameras(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFe
                            f"({_clock(a)} to {_clock(b)}{', and more' if len(hung) > 1 else ''}) while the robot is moving "
                            f"({', '.join(x.camera for x in cams)}){'' if most else '. Look at the video: did they hang, or was the robot out of view?'}",
                            episode=ei, frames=(i, j), value=float(j - i + 1), thumbs=_thumbs(v, [i, (i + j) // 2, j])))
-    return out
+    return out + _hung_wrists(ctx, eps, videos, th, [*known, *out])
+
+
+# the joints that carry a wrist camera, and what else can stand under such a name
+_CARRIES = re.compile(r"joint|shoulder|elbow|waist", re.I)
+_NO_JOINT = re.compile(r"grip|hand|finger|thumb|jaw|claw|leg|hip|knee|ankle|tau|torque|effort|force|(?:^|[_.])ft(?:$|[_.\d])|wrench|load|current|volt|"
+                       r"temp|vel|speed|rpm|acc|gyro|imu|pose|quat|(?:^|[_.])[xyz](?:$|[_.])|time|stamp|status|err|obj|target|goal", re.I)
+
+
+def _carrier(ep, ctx: Context, cam: str) -> list[int]:
+    """The joints of the arm that CAM sits on. Only for a wrist camera and joints that both say left or right: without that,
+    nobody can tell a camera on an arm from one beside it, or one arm from the other. And only when that arm is used: one
+    that is parked in every recording still drifts a little."""
+    name = cam.rsplit(".", 1)[-1]
+    own, scales = side_of(name), ctx.scales.get("observation.state", [])
+    if ep.state is None or own is None or "wrist" not in name.lower() or "depth" in name.lower():
+        return []
+    names = [str(n) for n in ep.names.get("observation.state") or []][: min(ep.state.shape[1], len(scales))]
+    joints = [j for j, n in enumerate(names) if side_of(n) and _CARRIES.search(n) and not _NO_JOINT.search(n) and not is_rate(n)]
+    if not joints:
+        return []
+    least = max(0.05, 0.25 * float(np.percentile([scales[j].range for j in joints], 75)))
+    return [j for j in joints if side_of(names[j]) == own and scales[j].range >= least]
+
+
+def _stands(vf: VideoFeatures, a: float, b: float) -> float:
+    """The part of the time from A to B in which VF shows one picture for a second or more, or has none at all."""
+    t = vf.t[np.isfinite(vf.t)]
+    if not len(t) or vf.same_since is None or b <= a:
+        return 1.0
+    still = [(vf.t[i], vf.t[j]) for i, j in _stretches(vf) if vf.t[j] - vf.t[i] >= 1.0]
+    none = (b - a) - max(0.0, min(b, float(t.max())) - max(a, float(t.min())))
+    return (none + sum(max(0.0, min(b, d) - max(a, c)) for c, d in still)) / (b - a)
+
+
+def _hung_wrists(ctx: Context, eps: dict, videos: dict[int, list[VideoFeatures]], th: Thresholds, known: list[Finding]) -> list[Finding]:
+    """A wrist camera that gives one and the same picture for half the episode or longer, while its own arm travels and another
+    camera goes on. check_video says nothing about a camera that repeats pictures all the time, and this one can't look at
+    nothing that moves: it moves itself. Another recording has to show that its picture changes when the arm moves."""
+    said = {(f.episode, c) for f in known if f.code == "video.frozen" and (f.camera or f.severity == ERROR)
+            for c in ([f.camera] if f.camera else [v.camera for v in videos.get(f.episode, [])])}
+    hung, works = [], set()
+    for ei, vfs in videos.items():
+        ep = eps[ei]
+        for v in vfs:
+            if len(v.t) < 3 or not np.isfinite(v.t).all() or v.t[-1] - v.t[0] < HUNG_S or not ep.length:
+                continue
+            arm = _carrier(ep, ctx, v.camera)
+            if not arm or float(np.median(v.luma_std)) < DIM_STD:
+                continue
+            a, b = max(_stretches(v), key=lambda s: v.t[s[1]] - v.t[s[0]], default=(0, 0))
+            t0, t1, long = float(v.t[a]), float(v.t[b]), float(v.t[b] - v.t[a])
+            if long < 0.5 * float(v.t[-1] - v.t[0]):
+                if _stands(v, float(v.t[0]), float(v.t[-1])) < 0.5 and _travels(ep, ctx, np.arange(ep.length), only=arm):
+                    works.add(v.camera)
+                continue
+            # one that hangs repeats its picture to the last bit, one that sees something faint go by doesn't
+            if long < HUNG_S or (v.diff[a + 1:b + 1] == 0).mean() < 0.9 or (ei, v.camera) in said:
+                continue
+            rows = np.nonzero((ep.t >= t0) & (ep.t <= t1))[0]
+            other = next((w.camera for w in vfs if w is not v and len(w.t) > 2 and "depth" not in w.camera.lower() and _stands(w, t0, t1) < 0.5), None)
+            if other and _travels(ep, ctx, rows, only=arm) and not _command_holds(ep, ctx, rows):
+                hung.append((ei, v, a, b, other))
+    return [Finding("video", "video.frozen", ERROR,
+                    f"{v.camera}: one still picture for {v.t[b] - v.t[a]:.1f} s ({_clock(float(v.t[a]))} to {_clock(float(v.t[b]))}) "
+                    f"while the arm it sits on moves and {other} goes on",
+                    episode=ei, camera=v.camera, frames=(int(a), int(b)), value=float(b - a + 1), thumbs=_thumbs(v, [a, (a + b) // 2, b]))
+            for ei, v, a, b, other in hung if v.camera in works]
 
 
 def check_video(ds: Dataset, ctx: Context, videos: dict[int, list[VideoFeatures]],
