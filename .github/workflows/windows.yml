@@ -1,0 +1,25 @@
+name: windows
+on:
+  push:
+    branches: [windows-tests]
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: What is tested
+        shell: bash
+        run: |
+          git rm -q --cached .github/workflows/windows.yml
+          echo "tree $(git write-tree)"
+          git reset -q
+          systeminfo | grep -E "^OS (Name|Version)"
+          python -V
+      - run: pip install -e ".[dev]"
+      - run: pip freeze
+      - run: python -m pytest -v -p no:warnings tests
